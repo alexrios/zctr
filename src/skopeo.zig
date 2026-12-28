@@ -234,7 +234,7 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
     if (signing) {
         if (mem.startsWith(u8, ref.selector, "sha256:")) return error.TagRequired;
         const kp = try trust.parsePrivateKey(arena, pem);
-        const claimed = try arena.print("{s}/{s}:{s}", .{ ref.host, ref.repository, ref.selector });
+        const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(ref.host), ref.repository, ref.selector });
         const att_digest = try trust.publishAttachment(&client, kp, claimed, digest);
         return files.stdout(init, "{s}\n", .{att_digest});
     }
@@ -325,24 +325,70 @@ fn executeCopy(init: std.process.Init, src: Endpoint, dst: Endpoint, opt: CopyOp
 
 const Ingested = struct { digest: Bytes, src_ref: ?registry.Reference = null };
 
+fn endpointPolicyScopes(init: std.process.Init, ep: Endpoint) ![]const Bytes {
+    const arena = init.arena.allocator();
+    var list: std.ArrayList(Bytes) = .empty;
+    if (ep.kind == .storage) {
+        if (registry.Reference.parse(arena, ep.path)) |r| {
+            try list.append(arena, try arena.print("{s}/{s}{c}{s}", .{
+                trust.publicHost(r.host),
+                r.repository,
+                if (mem.startsWith(u8, r.selector, "sha256:")) @as(u8, '@') else ':',
+                r.selector,
+            }));
+            try list.append(arena, try r.canonical(arena));
+            try list.append(arena, try arena.print("{s}/{s}", .{ trust.publicHost(r.host), r.repository }));
+            try list.append(arena, r.repository);
+        } else |_| {}
+        try list.append(arena, ep.path);
+        return list.items;
+    }
+    const clean = if (ep.path.len > 1) mem.trimEnd(u8, ep.path, "/") else ep.path;
+    const real = Dir.cwd().realPathFileAlloc(init.io, clean, arena) catch null;
+    if (ep.tag) |t| {
+        try list.append(arena, try arena.print("{s}:{s}", .{ clean, t }));
+        if (real) |rp| if (!eq(rp, clean)) try list.append(arena, try arena.print("{s}:{s}", .{ rp, t }));
+    }
+    try list.append(arena, clean);
+    if (real) |rp| if (!eq(rp, clean)) try list.append(arena, rp);
+    return list.items;
+}
+
 fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingested {
     const arena = init.arena.allocator();
     switch (src.kind) {
         .docker => {
             const ref = try registry.Reference.parse(arena, src.path);
+            const need_sig = try trust.precheckPolicy(init, opt.policy, "docker", ref, &.{});
             const cfg = try @import("auth.zig").config(init, ref.host);
             var client = registry.Client.init(init, ref, cfg);
             defer client.http.deinit();
             const top = try client.get(.manifests, ref.selector, null, image.max_json);
             const top_digest = try arena.dupe(u8, &top.content.digest);
-            try trust.checkPolicy(init, opt.policy, "docker", ref, &client, top_digest);
+            if (mem.startsWith(u8, ref.selector, "sha256:") and !eq(ref.selector, top_digest)) return error.DigestMismatch;
 
             var store = try image.Store.open(init, src.path, .always);
             defer store.close();
             store.publish_reference = false;
             store.quiet = true;
-            try store.save(try store.blobPath(top_digest), top.data);
             const doc = try store.document(top.data);
+            const selected_entry: ?image.Descriptor = if (doc.manifests) |entries|
+                (if (opt.all) null else try image.Document.select(entries, opt.platform orelse image.Platform{}))
+            else
+                null;
+            if (need_sig) {
+                try trust.verifyPolicy(
+                    init,
+                    opt.policy,
+                    "docker",
+                    ref,
+                    &client,
+                    top_digest,
+                    if (selected_entry) |sel| sel.digest else null,
+                    &.{},
+                );
+            }
+            try store.save(try store.blobPath(top_digest), top.data);
             if (doc.manifests) |entries| {
                 if (opt.all) {
                     for (entries) |entry| {
@@ -355,8 +401,8 @@ fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingest
                     }
                     return .{ .digest = top_digest, .src_ref = ref };
                 }
+                const selected = selected_entry.?;
                 store.target = opt.platform orelse image.Platform{};
-                const selected = try image.Document.select(entries, store.target.?);
                 const sub = try client.get(.manifests, selected.digest, null, image.max_json);
                 try sub.content.check(selected.digest, selected.size);
                 try store.save(try store.blobPath(selected.digest), sub.data);
@@ -370,7 +416,7 @@ fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingest
             return .{ .digest = img.manifest_digest, .src_ref = ref };
         },
         .storage => {
-            try trust.checkPolicy(init, opt.policy, "containers-storage", null, null, "");
+            _ = try trust.precheckPolicy(init, opt.policy, "containers-storage", null, try endpointPolicyScopes(init, src));
             var store = try @import("distribution.zig").local(init, src.path);
             defer store.close();
             if (opt.all and opt.platform == null) {
@@ -387,13 +433,13 @@ fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingest
             return .{ .digest = img.manifest_digest };
         },
         .oci, .oci_archive, .docker_archive => {
-            try trust.checkPolicy(init, opt.policy, src.policyTransport(), null, null, "");
+            _ = try trust.precheckPolicy(init, opt.policy, src.policyTransport(), null, try endpointPolicyScopes(init, src));
             const target_plat: ?image.Platform = if (opt.all) null else (opt.platform orelse image.Platform{});
-            const digest = try transport.loadIntoStore(init, src.path, target_plat);
+            const digest = try transport.loadIntoStore(init, src.path, src.tag, target_plat);
             return .{ .digest = digest };
         },
         .dir => {
-            try trust.checkPolicy(init, opt.policy, "dir", null, null, "");
+            _ = try trust.precheckPolicy(init, opt.policy, "dir", null, try endpointPolicyScopes(init, src));
             return .{ .digest = try ingestDir(init, src.path, opt) };
         },
     }
@@ -500,7 +546,7 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
                 const cfg = try @import("auth.zig").config(init, dst_ref.host);
                 var client = registry.Client.init(init, dst_ref, cfg);
                 defer client.http.deinit();
-                const claimed = try arena.print("{s}/{s}:{s}", .{ dst_ref.host, dst_ref.repository, dst_ref.selector });
+                const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(dst_ref.host), dst_ref.repository, dst_ref.selector });
                 _ = try trust.publishAttachment(&client, kp, claimed, digest);
             } else if (!opt.remove_signatures and src.kind == .docker) {
                 try copyRegistrySignatures(init, store, src.path, dst_ref, digest);
@@ -512,7 +558,11 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
             try store.tag(ref, digest);
             return digest;
         },
-        .oci, .oci_archive, .docker_archive => {
+        .oci => {
+            try emitOciLayout(init, store, dst.path, dst.tag, digest);
+            return digest;
+        },
+        .oci_archive, .docker_archive => {
             if (dst.kind == .docker_archive) {
                 const doc = try store.document(try store.metadata(.manifests, digest, null));
                 if (doc.manifests != null) return error.DockerArchiveRequiresSingleImage;
@@ -523,12 +573,7 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
                 "local/export:latest";
             const temp_ref = try registry.Reference.parse(arena, ref_str);
             try store.tag(temp_ref, digest);
-            const fmt_flag: Bytes = switch (dst.kind) {
-                .oci => "oci-dir",
-                .oci_archive => "oci",
-                .docker_archive => "docker",
-                else => unreachable,
-            };
+            const fmt_flag: Bytes = if (dst.kind == .oci_archive) "oci" else "docker";
             _ = try transport.run(init, "save", &.{ "--format", fmt_flag, "-o", dst.path, try temp_ref.canonical(arena) });
             return digest;
         },
@@ -587,13 +632,20 @@ fn copySingleSignature(arena: mem.Allocator, src_client: *registry.Client, dst_c
     };
     const doc = try std.json.parseFromSliceLeaky(image.Document, arena, att_man.data, .{ .ignore_unknown_fields = true });
     if (doc.config) |c_desc| {
+        try Content.validate(c_desc.digest);
         const c_blob = try src_client.get(.blobs, c_desc.digest, null, 65536);
-        _ = try uploadRawBlob(dst_client, dst_base, c_desc.digest, c_blob.data);
+        try c_blob.content.check(c_desc.digest, c_desc.size);
+        _ = try trust.uploadBytes(dst_client, dst_base, c_blob.data);
     }
-    if (doc.layers) |layers| for (layers) |l_desc| {
-        const l_blob = try src_client.get(.blobs, l_desc.digest, null, 65536);
-        _ = try uploadRawBlob(dst_client, dst_base, l_desc.digest, l_blob.data);
-    };
+    if (doc.layers) |layers| {
+        if (layers.len > 64) return error.TooManySignatures;
+        for (layers) |l_desc| {
+            try Content.validate(l_desc.digest);
+            const l_blob = try src_client.get(.blobs, l_desc.digest, null, 65536);
+            try l_blob.content.check(l_desc.digest, l_desc.size);
+            _ = try trust.uploadBytes(dst_client, dst_base, l_blob.data);
+        }
+    }
     const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ dst_base, sig_tag }));
     const put = try dst_client.request(.PUT, uri, .{ .data = att_man.data }, doc.mediaType orelse oci_manifest_mime, false);
     if (put.status != .created) return error.RegistryManifestUploadFailed;
@@ -620,28 +672,133 @@ fn copyRegistrySignatures(init: std.process.Init, store: *image.Store, src_raw: 
     try copySingleSignature(arena, &src_client, &dst_client, dst_base, digest);
 }
 
-fn uploadRawBlob(client: *registry.Client, base: Bytes, digest: Bytes, data: Bytes) !void {
-    const arena = client.arena;
-    const head_uri = try std.Uri.parse(try arena.print("{s}/blobs/{s}", .{ base, digest }));
-    if ((try client.request(.HEAD, head_uri, null, "", false)).status == .ok) return;
-    const post_uri = try std.Uri.parse(try arena.print("{s}/blobs/uploads/", .{base}));
-    const post = try client.request(.POST, post_uri, .{ .data = "" }, "application/octet-stream", false);
-    if (post.status != .accepted) return error.RegistryUploadRejected;
-    const loc = post.location orelse return error.MissingUploadLocation;
-    const target = try arena.print("{s}{c}digest={s}", .{ loc, if (mem.findScalar(u8, loc, '?') != null) @as(u8, '&') else '?', digest });
-    var buf = try arena.alloc(u8, target.len + 4096);
-    @memcpy(buf[0..target.len], target);
-    const put_uri = try post_uri.resolveInPlace(target.len, &buf);
-    if ((try client.request(.PUT, put_uri, .{ .data = data }, "application/octet-stream", false)).status != .created) {
-        return error.RegistryBlobUploadFailed;
+const LayoutAnnotations = struct {
+    @"org.opencontainers.image.ref.name": ?Bytes = null,
+};
+
+const LayoutDescriptor = struct {
+    mediaType: Bytes,
+    digest: Bytes,
+    size: usize,
+    platform: ?image.Platform = null,
+    annotations: ?LayoutAnnotations = null,
+};
+
+const LayoutIndex = struct {
+    schemaVersion: u8 = 2,
+    mediaType: Bytes = oci_index_mime,
+    manifests: []const LayoutDescriptor,
+};
+
+fn emitOciLayoutBlobs(io: Io, store: *image.Store, blobs_dir: Dir, digest: Bytes, seen: *std.StringHashMap(void)) !void {
+    var reader = store.*;
+    reader.target = null;
+    const img = try reader.inspect(digest);
+    if (!(try seen.getOrPut(img.manifest_digest)).found_existing) {
+        const m_raw = try reader.metadata(.manifests, img.manifest_digest, null);
+        try files.atomic(io, blobs_dir, img.manifest_digest[7..], m_raw);
     }
+    if (!(try seen.getOrPut(img.config_digest)).found_existing) {
+        try copyCacheBlobToDir(io, store, blobs_dir, img.config_digest);
+    }
+    for (img.layers) |l| {
+        if ((try seen.getOrPut(l.digest)).found_existing) continue;
+        try copyCacheBlobToDir(io, store, blobs_dir, l.digest);
+    }
+}
+
+fn populateOciLayoutDir(io: Io, store: *image.Store, out_dir: Dir, digest: Bytes, tag: ?Bytes, existing_entries: []const LayoutDescriptor) !void {
+    const arena = store.arena;
+    try files.atomic(io, out_dir, "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}\n");
+    const blobs_dir = try files.private(io, out_dir, "blobs/sha256");
+    defer blobs_dir.close(io);
+
+    const top_raw = try store.metadata(.manifests, digest, null);
+    const top_doc = try store.document(top_raw);
+    var seen = std.StringHashMap(void).init(arena);
+    _ = try seen.put(digest, {});
+    try files.atomic(io, blobs_dir, digest[7..], top_raw);
+    var item_plat: ?image.Platform = null;
+    if (top_doc.manifests) |entries| {
+        for (entries) |entry| try emitOciLayoutBlobs(io, store, blobs_dir, entry.digest, &seen);
+    } else {
+        var reader = store.*;
+        reader.target = null;
+        item_plat = (try reader.inspect(digest)).platform;
+        try emitOciLayoutBlobs(io, store, blobs_dir, digest, &seen);
+    }
+
+    var merged: std.ArrayList(LayoutDescriptor) = .empty;
+    for (existing_entries) |prev| {
+        if (tag) |t| {
+            const prev_tag = if (prev.annotations) |a| a.@"org.opencontainers.image.ref.name" else null;
+            if (prev_tag != null and eq(prev_tag.?, t)) continue;
+        }
+        try merged.append(arena, prev);
+    }
+    try merged.append(arena, .{
+        .mediaType = top_doc.mediaType orelse (if (top_doc.manifests != null) oci_index_mime else oci_manifest_mime),
+        .digest = digest,
+        .size = top_raw.len,
+        .platform = if (top_doc.manifests == null and tag == null) item_plat else null,
+        .annotations = if (tag) |t| .{ .@"org.opencontainers.image.ref.name" = t } else null,
+    });
+    const idx_bytes = try std.json.Stringify.valueAlloc(arena, LayoutIndex{ .manifests = merged.items }, .{ .emit_null_optional_fields = false });
+    try files.atomic(io, out_dir, "index.json", idx_bytes);
+}
+
+fn emitOciLayout(init: std.process.Init, store: *image.Store, path: Bytes, tag: ?Bytes, digest: Bytes) !void {
+    const io = init.io;
+    const arena = store.arena;
+    const parent = try files.outputParent(init, path, true);
+    defer parent.close(io);
+    const name = std.fs.path.basename(path);
+
+    if (parent.openDir(io, name, .{ .follow_symlinks = false })) |existing| {
+        defer existing.close(io);
+        const lay_raw = files.readRegular(init, existing, "oci-layout", 4096) catch return error.PathAlreadyExists;
+        const ver = std.json.parseFromSliceLeaky(struct { imageLayoutVersion: Bytes }, arena, lay_raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidLayout;
+        if (!eq(ver.imageLayoutVersion, "1.0.0")) return error.InvalidLayout;
+        const idx_raw = try files.readRegular(init, existing, "index.json", image.max_json);
+        const parsed = std.json.parseFromSliceLeaky(LayoutIndex, arena, idx_raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidLayout;
+        try populateOciLayoutDir(io, store, existing, digest, tag, parsed.manifests);
+        return;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    const stage = try arena.print("{s}.partial-{s}", .{ name, try files.nonce(init) });
+    try parent.createDir(io, stage, .fromMode(0o700));
+    errdefer parent.deleteTree(io, stage) catch {};
+    const out = try parent.openDir(io, stage, .{ .follow_symlinks = false });
+    defer out.close(io);
+    try populateOciLayoutDir(io, store, out, digest, tag, &.{});
+    try parent.renamePreserve(stage, parent, name, io);
+}
+
+fn verifyOverwritableDir(io: Io, parent: Dir, name: Bytes) !bool {
+    const existing = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer existing.close(io);
+    if (existing.access(io, "version", .{})) |_| return true else |_| {}
+    if (existing.access(io, "manifest.json", .{})) |_| return true else |_| {}
+    var it = existing.iterate();
+    if ((try it.next(io)) != null) return error.PathAlreadyExists;
+    return true;
 }
 
 fn emitDir(init: std.process.Init, store: *image.Store, path: Bytes, digest: Bytes) !void {
     const io = init.io;
-    const parent = try files.outputParent(init, path, false);
+    const parent = try files.outputParent(init, path, true);
     defer parent.close(io);
     const name = std.fs.path.basename(path);
+    const parent_real = try parent.realPathFileAlloc(io, ".", store.arena);
+    const dest_real = try std.fs.path.join(store.arena, &.{ parent_real, name });
+    const cwd_real = try Dir.cwd().realPathFileAlloc(io, ".", store.arena);
+    if (eq(cwd_real, dest_real) or mem.startsWith(u8, cwd_real, try store.arena.print("{s}/", .{dest_real}))) {
+        return error.InvalidHostPath;
+    }
+    const existed = try verifyOverwritableDir(io, parent, name);
     const stage = try store.arena.print("{s}.partial-{s}", .{ name, try files.nonce(init) });
     try parent.createDir(io, stage, .fromMode(0o700));
     errdefer parent.deleteTree(io, stage) catch {};
@@ -662,7 +819,7 @@ fn emitDir(init: std.process.Init, store: *image.Store, path: Bytes, digest: Byt
     } else {
         try emitDirSingleBlobs(io, store, out, digest, &seen);
     }
-    parent.deleteTree(io, name) catch {};
+    if (existed) try parent.deleteTree(io, name);
     try parent.renamePreserve(stage, parent, name, io);
 }
 

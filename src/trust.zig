@@ -14,6 +14,11 @@ const Options = @import("options.zig");
 const eq = Options.eq;
 
 const max_index_entries: usize = 256;
+const max_sig_layers: usize = 64;
+
+pub fn publicHost(host: Bytes) Bytes {
+    return if (eq(host, "registry-1.docker.io")) "docker.io" else host;
+}
 
 const spki_p256_prefix = [_]u8{
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
@@ -119,12 +124,14 @@ pub fn keygen(init: std.process.Init, args: []const Bytes) !u8 {
     const priv_pem = try arena.print("{s}\n{s}\n{s}\n", .{ priv_header, priv_b64, priv_footer });
     defer std.crypto.secureZero(u8, @constCast(priv_pem));
 
+    const priv_base = std.fs.path.basename(priv_path);
     const priv_parent = try files.outputParent(init, priv_path, false);
     defer priv_parent.close(io);
-    var priv_tmp = try priv_parent.createFileAtomic(io, std.fs.path.basename(priv_path), .{ .replace = false, .permissions = .fromMode(0o600) });
+    var priv_tmp = try priv_parent.createFileAtomic(io, priv_base, .{ .replace = false, .permissions = .fromMode(0o600) });
     defer priv_tmp.deinit(io);
     try priv_tmp.file.writeStreamingAll(io, priv_pem);
     try priv_tmp.link(io);
+    errdefer priv_parent.deleteFile(io, priv_base) catch {};
 
     const pub_parent = try files.outputParent(init, pub_path, false);
     defer pub_parent.close(io);
@@ -158,7 +165,7 @@ pub fn signPayload(arena: mem.Allocator, io: Io, kp: Ecdsa.KeyPair, docker_ref: 
     return .{ .payload = payload, .signature_b64 = sig_b64 };
 }
 
-fn uploadBytes(client: *registry.Client, base: Bytes, data: Bytes) !struct { digest: Bytes, size: usize } {
+pub fn uploadBytes(client: *registry.Client, base: Bytes, data: Bytes) !struct { digest: Bytes, size: usize } {
     const arena = client.arena;
     const hash = Content.hash(data);
     const digest = try arena.dupe(u8, &hash);
@@ -182,17 +189,55 @@ fn uploadBytes(client: *registry.Client, base: Bytes, data: Bytes) !struct { dig
     return .{ .digest = digest, .size = data.len };
 }
 
+const SigLayer = struct {
+    mediaType: Bytes,
+    digest: Bytes,
+    size: usize,
+    annotations: ?struct {
+        @"dev.cosignproject.cosign/signature": ?Bytes = null,
+    } = null,
+};
+
 fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_ref: Bytes, manifest_digest: Bytes) !Bytes {
     std.debug.assert(docker_ref.len > 0);
     try Content.validate(manifest_digest);
     const arena = client.arena;
     const signed = try signPayload(arena, client.process.io, kp, docker_ref, manifest_digest);
     const base = try arena.print("{s}/v2/{s}", .{ try client.cfg.url(arena), client.ref.repository });
+    const sig_tag = try arena.print("sha256-{s}.sig", .{manifest_digest[7..]});
+
+    var layers: std.ArrayList(SigLayer) = .empty;
+    var diff_ids: std.ArrayList(Bytes) = .empty;
+    if (client.get(.manifests, sig_tag, null, 256 * 1024)) |prev_att| {
+        const PrevDoc = struct { layers: ?[]const SigLayer = null };
+        if (std.json.parseFromSliceLeaky(PrevDoc, arena, prev_att.data, .{ .ignore_unknown_fields = true })) |prev| {
+            if (prev.layers) |existing| {
+                if (existing.len >= max_sig_layers) return error.TooManySignatures;
+                for (existing) |item| {
+                    Content.validate(item.digest) catch continue;
+                    try layers.append(arena, item);
+                    try diff_ids.append(arena, item.digest);
+                }
+            }
+        } else |_| {}
+    } else |err| switch (err) {
+        error.RegistryObjectNotFound => {},
+        else => return err,
+    }
+
     const layer_blob = try uploadBytes(client, base, signed.payload);
+    try layers.append(arena, .{
+        .mediaType = simplesigning_mime,
+        .digest = layer_blob.digest,
+        .size = layer_blob.size,
+        .annotations = .{ .@"dev.cosignproject.cosign/signature" = signed.signature_b64 },
+    });
+    try diff_ids.append(arena, layer_blob.digest);
+
     const cfg_obj = .{
         .architecture = "",
         .os = "",
-        .rootfs = .{ .type = "layers", .diff_ids = &[_]Bytes{layer_blob.digest} },
+        .rootfs = .{ .type = "layers", .diff_ids = diff_ids.items },
     };
     const cfg_bytes = try std.json.Stringify.valueAlloc(arena, cfg_obj, .{});
     const cfg_blob = try uploadBytes(client, base, cfg_bytes);
@@ -200,16 +245,10 @@ fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_r
         .schemaVersion = @as(u8, 2),
         .mediaType = oci_manifest_mime,
         .config = .{ .mediaType = oci_config_mime, .digest = cfg_blob.digest, .size = cfg_blob.size },
-        .layers = &.{.{
-            .mediaType = simplesigning_mime,
-            .digest = layer_blob.digest,
-            .size = layer_blob.size,
-            .annotations = .{ .@"dev.cosignproject.cosign/signature" = signed.signature_b64 },
-        }},
+        .layers = layers.items,
     };
-    const att_raw = try std.json.Stringify.valueAlloc(arena, att_manifest, .{});
+    const att_raw = try std.json.Stringify.valueAlloc(arena, att_manifest, .{ .emit_null_optional_fields = false });
     const att_digest = Content.hash(att_raw);
-    const sig_tag = try arena.print("sha256-{s}.sig", .{manifest_digest[7..]});
     const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, sig_tag }));
     const reply = try client.request(.PUT, uri, .{ .data = att_raw }, oci_manifest_mime, false);
     if (reply.status != .created) return error.RegistryManifestUploadFailed;
@@ -233,14 +272,7 @@ pub fn publishAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_ref
 }
 
 const SigManifest = struct {
-    layers: []const struct {
-        mediaType: Bytes,
-        digest: Bytes,
-        size: usize,
-        annotations: ?struct {
-            @"dev.cosignproject.cosign/signature": ?Bytes = null,
-        } = null,
-    },
+    layers: []const SigLayer,
 };
 
 const SimpleSigningDoc = struct {
@@ -266,28 +298,49 @@ pub fn verifyPayloadBytes(arena: mem.Allocator, pub_key: Ecdsa.PublicKey, payloa
     try checkSignedIdentity(arena, parsed.critical.identity.@"docker-reference", identity, req_ref);
 }
 
+fn validateIdentityPolicy(arena: mem.Allocator, identity: SignedIdentity) !void {
+    if (eq(identity.type, "matchRepository") or eq(identity.type, "matchExact") or eq(identity.type, "matchRepoDigestOrExact")) {
+        return;
+    }
+    if (eq(identity.type, "exactReference")) {
+        _ = registry.Reference.parse(arena, identity.dockerReference orelse return error.InvalidTrustPolicy) catch return error.InvalidTrustPolicy;
+        return;
+    }
+    if (eq(identity.type, "exactRepository")) {
+        _ = registry.Reference.parse(arena, identity.dockerRepository orelse return error.InvalidTrustPolicy) catch return error.InvalidTrustPolicy;
+        return;
+    }
+    return error.UnsupportedIdentityPolicy;
+}
+
+fn canonicalPublicRef(arena: mem.Allocator, r: registry.Reference) !Bytes {
+    const sep: u8 = if (mem.startsWith(u8, r.selector, "sha256:")) '@' else ':';
+    return arena.print("{s}/{s}{c}{s}", .{ publicHost(r.host), r.repository, sep, r.selector });
+}
+
 fn checkSignedIdentity(arena: mem.Allocator, claimed_raw: Bytes, identity: SignedIdentity, req_ref: registry.Reference) !void {
+    try validateIdentityPolicy(arena, identity);
     const claimed = registry.Reference.parse(arena, claimed_raw) catch return error.SignatureIdentityMismatch;
-    const claimed_repo = try arena.print("{s}/{s}", .{ claimed.host, claimed.repository });
-    const req_repo = try arena.print("{s}/{s}", .{ req_ref.host, req_ref.repository });
+    const claimed_repo = try arena.print("{s}/{s}", .{ publicHost(claimed.host), claimed.repository });
+    const req_repo = try arena.print("{s}/{s}", .{ publicHost(req_ref.host), req_ref.repository });
     if (eq(identity.type, "matchRepository")) {
         if (!eq(claimed_repo, req_repo)) return error.SignatureIdentityMismatch;
     } else if (eq(identity.type, "matchExact")) {
         if (mem.startsWith(u8, req_ref.selector, "sha256:")) return error.SignatureIdentityMismatch;
-        if (!eq(try claimed.canonical(arena), try req_ref.canonical(arena))) return error.SignatureIdentityMismatch;
+        if (!eq(try canonicalPublicRef(arena, claimed), try canonicalPublicRef(arena, req_ref))) return error.SignatureIdentityMismatch;
     } else if (eq(identity.type, "matchRepoDigestOrExact")) {
         if (mem.startsWith(u8, req_ref.selector, "sha256:")) {
             if (!eq(claimed_repo, req_repo)) return error.SignatureIdentityMismatch;
-        } else if (!eq(try claimed.canonical(arena), try req_ref.canonical(arena))) {
+        } else if (!eq(try canonicalPublicRef(arena, claimed), try canonicalPublicRef(arena, req_ref))) {
             return error.SignatureIdentityMismatch;
         }
     } else if (eq(identity.type, "exactReference")) {
         const want = registry.Reference.parse(arena, identity.dockerReference orelse return error.InvalidTrustPolicy) catch return error.InvalidTrustPolicy;
-        if (!eq(try claimed.canonical(arena), try want.canonical(arena))) return error.SignatureIdentityMismatch;
+        if (!eq(try canonicalPublicRef(arena, claimed), try canonicalPublicRef(arena, want))) return error.SignatureIdentityMismatch;
     } else if (eq(identity.type, "exactRepository")) {
         const want_str = identity.dockerRepository orelse return error.InvalidTrustPolicy;
         const want = registry.Reference.parse(arena, want_str) catch return error.InvalidTrustPolicy;
-        const want_repo = try arena.print("{s}/{s}", .{ want.host, want.repository });
+        const want_repo = try arena.print("{s}/{s}", .{ publicHost(want.host), want.repository });
         if (!eq(claimed_repo, want_repo)) return error.SignatureIdentityMismatch;
     } else return error.UnsupportedIdentityPolicy;
 }
@@ -295,29 +348,55 @@ fn checkSignedIdentity(arena: mem.Allocator, claimed_raw: Bytes, identity: Signe
 fn verifySingleAttachment(client: *registry.Client, pub_key: Ecdsa.PublicKey, expected_digest: Bytes, identity: SignedIdentity, req_ref: registry.Reference) !void {
     const arena = client.arena;
     try Content.validate(expected_digest);
+    try validateIdentityPolicy(arena, identity);
     const sig_tag = try arena.print("sha256-{s}.sig", .{expected_digest[7..]});
     const raw_att = client.get(.manifests, sig_tag, null, 256 * 1024) catch |err| switch (err) {
         error.RegistryObjectNotFound => return error.SignatureRequired,
         else => return err,
     };
     const doc = std.json.parseFromSliceLeaky(SigManifest, arena, raw_att.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidImageSignature;
+    if (doc.layers.len > max_sig_layers) return error.TooManySignatures;
     var last_err: anyerror = error.SignatureRequired;
     for (doc.layers) |l| {
         if (!eq(l.mediaType, simplesigning_mime) or l.size > 65536) continue;
         const sig_b64 = if (l.annotations) |a| a.@"dev.cosignproject.cosign/signature" orelse continue else continue;
-        try Content.validate(l.digest);
-        const blob = try client.get(.blobs, l.digest, null, 65536);
-        try blob.content.check(l.digest, l.size);
+        Content.validate(l.digest) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        const blob = client.get(.blobs, l.digest, null, 65536) catch |err| switch (err) {
+            error.RegistryObjectNotFound, error.ContentTooLarge => {
+                last_err = error.InvalidImageSignature;
+                continue;
+            },
+            else => return err,
+        };
+        blob.content.check(l.digest, l.size) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
         if (verifyPayloadBytes(arena, pub_key, blob.data, sig_b64, expected_digest, identity, req_ref)) |_| {
             return;
-        } else |err| {
-            last_err = err;
+        } else |err| switch (err) {
+            error.InvalidTrustPolicy, error.UnsupportedIdentityPolicy => return err,
+            else => last_err = err,
         }
     }
     return last_err;
 }
 
 pub fn verifyAttachment(client: *registry.Client, pub_key: Ecdsa.PublicKey, expected_digest: Bytes, identity: SignedIdentity, req_ref: registry.Reference) !void {
+    return verifyAttachmentScoped(client, pub_key, expected_digest, null, identity, req_ref);
+}
+
+pub fn verifyAttachmentScoped(
+    client: *registry.Client,
+    pub_key: Ecdsa.PublicKey,
+    expected_digest: Bytes,
+    selected_sub_digest: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
     try Content.validate(expected_digest);
     if (verifySingleAttachment(client, pub_key, expected_digest, identity, req_ref)) |_| {
         return;
@@ -325,6 +404,10 @@ pub fn verifyAttachment(client: *registry.Client, pub_key: Ecdsa.PublicKey, expe
         switch (top_err) {
             error.SignatureRequired, error.InvalidImageSignature, error.SignatureIdentityMismatch => {},
             else => return top_err,
+        }
+        if (selected_sub_digest) |sub_digest| {
+            try verifySingleAttachment(client, pub_key, sub_digest, identity, req_ref);
+            return;
         }
         const fetched = client.get(.manifests, expected_digest, null, image.max_json) catch return top_err;
         if (!eq(&fetched.content.digest, expected_digest)) return error.DigestMismatch;
@@ -338,27 +421,47 @@ pub fn verifyAttachment(client: *registry.Client, pub_key: Ecdsa.PublicKey, expe
     }
 }
 
-fn selectRules(arena: mem.Allocator, policy: PolicyFile, transport_name: Bytes, ref: ?registry.Reference) ![]const Rule {
+fn matchPrefixScopes(arena: mem.Allocator, scopes: std.json.ObjectMap, start_scope: Bytes) !?[]const Rule {
+    var cur = start_scope;
+    var depth: u32 = 0;
+    while (depth < 128) : (depth += 1) {
+        if (scopes.get(cur)) |hit| return try parseRules(arena, hit);
+        const slash = mem.lastIndexOfScalar(u8, cur, '/') orelse break;
+        if (slash == 0) {
+            if (scopes.get("/")) |hit| return try parseRules(arena, hit);
+            break;
+        }
+        cur = cur[0..slash];
+    }
+    return null;
+}
+
+fn selectRules(arena: mem.Allocator, policy: PolicyFile, transport_name: Bytes, ref: ?registry.Reference, scope_keys: []const Bytes) ![]const Rule {
     if (policy.transports) |tr_val| {
         if (tr_val != .object) return error.InvalidTrustPolicy;
         if (tr_val.object.get(transport_name)) |scopes_val| {
             if (scopes_val != .object) return error.InvalidTrustPolicy;
             const scopes = scopes_val.object;
             if (ref) |r| {
+                const pub_exact = try canonicalPublicRef(arena, r);
+                if (scopes.get(pub_exact)) |hit| return parseRules(arena, hit);
                 const exact = try r.canonical(arena);
                 if (scopes.get(exact)) |hit| return parseRules(arena, hit);
-                const short_exact = if (eq(r.host, "registry-1.docker.io"))
-                    try arena.print("docker.io/{s}{c}{s}", .{ r.repository, if (mem.startsWith(u8, r.selector, "sha256:")) @as(u8, '@') else ':', r.selector })
-                else
-                    null;
-                if (short_exact) |se| if (scopes.get(se)) |hit| return parseRules(arena, hit);
-                var scope = try arena.print("{s}/{s}", .{ r.host, r.repository });
-                while (true) {
-                    if (scopes.get(scope)) |hit| return parseRules(arena, hit);
-                    const slash = mem.lastIndexOfScalar(u8, scope, '/') orelse break;
-                    scope = scope[0..slash];
+                const pub_host = publicHost(r.host);
+                if (!eq(pub_host, r.host)) {
+                    if (try matchPrefixScopes(arena, scopes, try arena.print("{s}/{s}", .{ pub_host, r.repository }))) |rules| return rules;
+                    if (scopes.get(pub_host)) |hit| return parseRules(arena, hit);
                 }
+                if (try matchPrefixScopes(arena, scopes, try arena.print("{s}/{s}", .{ r.host, r.repository }))) |rules| return rules;
                 if (scopes.get(r.host)) |hit| return parseRules(arena, hit);
+            }
+            for (scope_keys) |key| {
+                if (key.len == 0) continue;
+                if (scopes.get(key)) |hit| return parseRules(arena, hit);
+            }
+            for (scope_keys) |key| {
+                if (key.len == 0) continue;
+                if (try matchPrefixScopes(arena, scopes, key)) |rules| return rules;
             }
             if (scopes.get("")) |hit| return parseRules(arena, hit);
         }
@@ -371,20 +474,76 @@ fn parseRules(arena: mem.Allocator, val: std.json.Value) ![]const Rule {
     return std.json.parseFromSliceLeaky([]const Rule, arena, raw, .{ .ignore_unknown_fields = true }) catch error.InvalidTrustPolicy;
 }
 
-pub fn checkPolicy(init: std.process.Init, policy_path: ?Bytes, transport_name: Bytes, ref: ?registry.Reference, client: ?*registry.Client, manifest_digest: Bytes) !void {
+fn loadSelectedRules(
+    init: std.process.Init,
+    policy_path: ?Bytes,
+    transport_name: Bytes,
+    ref: ?registry.Reference,
+    scope_keys: []const Bytes,
+) !?[]const Rule {
     const arena = init.arena.allocator();
     const chosen_path = if (policy_path) |p| p else blk: {
         const default_path = try std.fs.path.join(arena, &.{ try files.base(init, .config), "policy.json" });
         Dir.cwd().access(init.io, default_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => return null,
             else => return err,
         };
         break :blk default_path;
     };
     const policy_bytes = try files.readRegular(init, .cwd(), chosen_path, 512 * 1024);
     const policy = std.json.parseFromSliceLeaky(PolicyFile, arena, policy_bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidTrustPolicy;
-    const rules = try selectRules(arena, policy, transport_name, ref);
+    const rules = try selectRules(arena, policy, transport_name, ref, scope_keys);
     if (rules.len == 0) return error.InvalidTrustPolicy;
+    return rules;
+}
+
+/// Evaluates policy rejection and rule validity before network requests.
+/// Returns `true` when remote signature verification is required.
+pub fn precheckPolicy(
+    init: std.process.Init,
+    policy_path: ?Bytes,
+    transport_name: Bytes,
+    ref: ?registry.Reference,
+    scope_keys: []const Bytes,
+) !bool {
+    const rules = (try loadSelectedRules(init, policy_path, transport_name, ref, scope_keys)) orelse return false;
+    var need_signature = false;
+    for (rules) |rule| {
+        if (eq(rule.type, "insecureAcceptAnything")) continue;
+        if (eq(rule.type, "reject")) return error.PolicyRejectedImage;
+        if (eq(rule.type, "sigstoreSigned")) {
+            if (!eq(transport_name, "docker") or ref == null) return error.PolicyRejectedImage;
+            need_signature = true;
+            continue;
+        }
+        return error.UnsupportedTrustPolicyType;
+    }
+    return need_signature;
+}
+
+pub fn checkPolicy(
+    init: std.process.Init,
+    policy_path: ?Bytes,
+    transport_name: Bytes,
+    ref: ?registry.Reference,
+    client: ?*registry.Client,
+    manifest_digest: Bytes,
+) !void {
+    return verifyPolicy(init, policy_path, transport_name, ref, client, manifest_digest, null, &.{});
+}
+
+pub fn verifyPolicy(
+    init: std.process.Init,
+    policy_path: ?Bytes,
+    transport_name: Bytes,
+    ref: ?registry.Reference,
+    client: ?*registry.Client,
+    manifest_digest: Bytes,
+    selected_sub_digest: ?Bytes,
+    scope_keys: []const Bytes,
+) !void {
+    const arena = init.arena.allocator();
+    const rules = (try loadSelectedRules(init, policy_path, transport_name, ref, scope_keys)) orelse return;
     for (rules) |rule| {
         if (eq(rule.type, "insecureAcceptAnything")) continue;
         if (eq(rule.type, "reject")) return error.PolicyRejectedImage;
@@ -401,7 +560,7 @@ pub fn checkPolicy(init: std.process.Init, policy_path: ?Bytes, transport_name: 
                 break :blk buf;
             } else return error.InvalidTrustPolicy;
             const pub_key = try parsePublicKey(arena, pem);
-            try verifyAttachment(c, pub_key, manifest_digest, rule.signedIdentity orelse .{}, r);
+            try verifyAttachmentScoped(c, pub_key, manifest_digest, selected_sub_digest, rule.signedIdentity orelse .{}, r);
             continue;
         }
         return error.UnsupportedTrustPolicyType;
@@ -442,4 +601,18 @@ test "ECDSA P-256 sigstore SPKI key parsing, signature verification and policy m
         error.SignatureIdentityMismatch,
         verifyPayloadBytes(arena, parsed_pub, signed.payload, signed.signature_b64, digest, .{ .type = "matchRepository" }, other_ref),
     );
+
+    // Verify docker.io <-> registry-1.docker.io canonical equivalence in both signedIdentity and policy scopes.
+    const hub_ref = try registry.Reference.parse(arena, "alpine:3.20");
+    const hub_signed = try signPayload(arena, io, kp, "docker.io/library/alpine:3.20", digest);
+    try verifyPayloadBytes(arena, parsed_pub, hub_signed.payload, hub_signed.signature_b64, digest, .{ .type = "matchExact" }, hub_ref);
+
+    const pol_raw =
+        \\{"default":[{"type":"insecureAcceptAnything"}],"transports":{"docker":{"docker.io/library":[{"type":"reject"}]},"dir":{"/srv/forbidden":[{"type":"reject"}]}}}
+    ;
+    const pol = try std.json.parseFromSliceLeaky(PolicyFile, arena, pol_raw, .{ .ignore_unknown_fields = true });
+    const hub_rules = try selectRules(arena, pol, "docker", hub_ref, &.{});
+    try std.testing.expectEqualStrings("reject", hub_rules[0].type);
+    const dir_rules = try selectRules(arena, pol, "dir", null, &.{"/srv/forbidden/sub"});
+    try std.testing.expectEqualStrings("reject", dir_rules[0].type);
 }

@@ -94,12 +94,12 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     return files.stdout(init, "{s}\t{s}\n", .{ try ref.canonical(arena), top_digest });
 }
 
-pub fn loadIntoStore(init: std.process.Init, filename: Bytes, platform: ?image.Platform) !Bytes {
+pub fn loadIntoStore(init: std.process.Init, filename: Bytes, tag_filter: ?Bytes, platform: ?image.Platform) !Bytes {
     const io = init.io;
     var store = try Store.open(init, "local", .never);
     defer store.close();
     store.target = platform;
-    var source = Input{ .store = &store };
+    var source = Input{ .store = &store, .tag_filter = tag_filter };
     defer if (source.dir) |d| d.close(io);
     const is_dir = (try Dir.cwd().statFile(io, filename, .{ .follow_symlinks = false })).kind == .directory;
     if (is_dir) {
@@ -320,6 +320,7 @@ fn write(init: std.process.Init, name: Bytes, path: Bytes, format: Format, targe
 const Input = struct {
     store: *Store,
     dir: ?Dir = null,
+    tag_filter: ?Bytes = null,
     objects: std.StringHashMapUnmanaged(Descriptor) = .empty,
     remaining: usize = max_tar,
 
@@ -417,24 +418,46 @@ const Input = struct {
         if (manifests.len == 0) return error.InvalidLayout;
         const Names = struct { manifests: []const struct { digest: Bytes, annotations: ?struct { @"org.opencontainers.image.ref.name": ?Bytes = null } = null } };
         const labels = try std.json.parseFromSliceLeaky(Names, arena, index, opts);
+        if (labels.manifests.len != manifests.len) return error.InvalidLayout;
 
-        if (manifests.len > 1 and self.store.target == null) {
-            for (manifests) |entry| {
-                var sub_input = self.*;
-                sub_input.store.target = null;
-                _ = try sub_input.loadSingle(entry);
-            }
-            if (name.* == null) {
-                for (labels.manifests) |label| if (label.annotations) |anno| if (anno.@"org.opencontainers.image.ref.name") |ref_name| {
-                    name.* = ref_name;
+        var filtered_entry: ?Descriptor = null;
+        if (self.tag_filter) |want| {
+            const suffix = if (mem.findAny(u8, want, ":/") == null) try arena.print(":{s}", .{want}) else null;
+            for (manifests, labels.manifests) |entry, label| {
+                const ref_name = if (label.annotations) |anno| anno.@"org.opencontainers.image.ref.name" orelse continue else continue;
+                if (eq(ref_name, want)) {
+                    filtered_entry = entry;
                     break;
-                };
+                }
+                if (filtered_entry == null and suffix != null and mem.endsWith(u8, ref_name, suffix.?)) {
+                    filtered_entry = entry;
+                }
             }
-            const stored = try self.store.put(doc.mediaType orelse "application/vnd.oci.image.index.v1+json", index);
-            return stored.digest;
+            if (filtered_entry == null) return error.ImageReferenceNotFound;
         }
 
-        const selected = if (manifests.len == 1) manifests[0] else try image.Document.select(manifests, self.store.target.?);
+        if (filtered_entry == null and manifests.len > 1) {
+            for (manifests) |m| {
+                if (m.platform == null) return error.TagRequired;
+            }
+            if (self.store.target == null) {
+                for (manifests) |entry| {
+                    var sub_input = self.*;
+                    sub_input.store.target = null;
+                    _ = try sub_input.loadSingle(entry);
+                }
+                if (name.* == null) {
+                    for (labels.manifests) |label| if (label.annotations) |anno| if (anno.@"org.opencontainers.image.ref.name") |ref_name| {
+                        name.* = ref_name;
+                        break;
+                    };
+                }
+                const stored = try self.store.put(doc.mediaType orelse "application/vnd.oci.image.index.v1+json", index);
+                return stored.digest;
+            }
+        }
+
+        const selected = filtered_entry orelse if (manifests.len == 1) manifests[0] else try image.Document.select(manifests, self.store.target.?);
         if (name.* == null) {
             for (labels.manifests) |label| if (eq(label.digest, selected.digest)) {
                 if (label.annotations) |anno| name.* = anno.@"org.opencontainers.image.ref.name";

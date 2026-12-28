@@ -61,6 +61,12 @@ class RegistryHandler(BaseHTTPRequestHandler):
         return "", "", ""
 
     def do_HEAD(self):
+        raw = urllib.parse.unquote(self.path.split("?", 1)[0])
+        if raw.endswith("/manifests/toctou") and getattr(self.server, "toctou_head_digest", None):
+            return self.reply(200, b"", {
+                "Content-Type": "application/vnd.oci.image.manifest.v1+json",
+                "Docker-Content-Digest": self.server.toctou_head_digest,
+            })
         self.do_GET()
 
     def do_GET(self):
@@ -266,6 +272,22 @@ def exercise_copy_sync_formats(root, reg_a, reg_b, idx_v1):
     assert z("copy", "--all", "--preserve-digests", f"dir:{dir_layout}", f"docker://{reg_b}/mirror/app:v1", env=clean_env) == idx_v1
     assert not (root / "stateless-cache/zctr").exists()
 
+    # Multi-tag OCI layout read/write: write both v1 (multi-platform) and v2 (single-platform) into one oci: layout!
+    assert z("copy", f"docker://{reg_a}/org/app:v2", f"oci:{oci_layout}:v2", env=clean_env).startswith("sha256:")
+    assert "TagRequired" in z("copy", f"oci:{oci_layout}", "containers-storage:bad/notag:v1", env=clean_env, status=125)
+    assert "ImageReferenceNotFound" in z("copy", f"oci:{oci_layout}:missing", "containers-storage:bad/missing:v1", env=clean_env, status=125)
+    assert z("copy", "--all", "--preserve-digests", f"oci:{oci_layout}:v1", f"dir:{root / 'from-multitag-v1'}", env=clean_env) == idx_v1
+    z("copy", f"oci:{oci_layout}:v2", "containers-storage:restored/app:v2", env=clean_env)
+    assert z("run", "--rm", "--network=none", "--userns=single", "--pull=never", "restored/app:v2", env=clean_env) == "v2-payload"
+
+    # Protect engine storage ancestors and non-empty unrelated directories on dir: writes.
+    assert "EngineStorageWriteForbidden" in z("copy", f"dir:{dir_layout}", f"dir:{root}", env=clean_env, status=125)
+    unrelated = root / "non-empty-user-dir"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("precious\n")
+    assert "PathAlreadyExists" in z("copy", f"dir:{dir_layout}", f"dir:{unrelated}", env=clean_env, status=125)
+    assert (unrelated / "keep.txt").read_text() == "precious\n"
+
     # Format conversion OCI -> Docker v2s2 manifest list, and --preserve-digests rejection on conversion.
     assert "CannotPreserveDigest" in z(
         "copy", "--all", "--preserve-digests", "--format=docker",
@@ -296,26 +318,54 @@ def exercise_copy_sync_formats(root, reg_a, reg_b, idx_v1):
     )
 
 
-def exercise_signing_and_trust_policy(root, srv_a, reg_b, idx_v1):
+def exercise_signing_and_trust_policy(root, srv_a, srv_b, idx_v1):
     reg_a = srv_a.addr
+    reg_b = srv_b.addr
     key1 = root / "key1"
     key2 = root / "key2"
     z("image", "keygen", "--output-prefix", key1)
     z("image", "keygen", "--output-prefix", key2)
     assert (root / "key1.key").stat().st_mode & 0o077 == 0
+    # Partial failure cleanup on keygen when .pub already exists.
+    (root / "partial-kp.pub").write_text("occupied\n")
+    z("image", "keygen", "-o", root / "partial-kp", status=125)
+    assert not (root / "partial-kp.key").exists()
 
-    # Sign while copying to reg_b/trusted/app:v1, keep reg_b/untrusted/app:v1 unsigned.
+    # Sign while copying to reg_b/trusted/app:v1, then co-sign with key2 so BOTH keys verify!
     z("copy", "--all", "--sign-key", f"{key1}.key", f"docker://{reg_a}/org/app:v1", f"docker://{reg_b}/trusted/app:v1")
+    z("image", "sign", "--key", f"{key2}.key", f"docker://{reg_b}/trusted/app:v1")
     z("copy", "--all", f"docker://{reg_a}/org/app:v1", f"docker://{reg_b}/untrusted/app:v1")
     assert z("image", "verify", "--key", f"{key1}.pub", f"docker://{reg_b}/trusted/app:v1") == idx_v1
-    assert "InvalidImageSignature" in z("image", "verify", "--key", f"{key2}.pub", f"docker://{reg_b}/trusted/app:v1", status=125)
+    assert z("image", "verify", "--key", f"{key2}.pub", f"docker://{reg_b}/trusted/app:v1") == idx_v1
+    z("image", "keygen", "-o", root / "key3")
+    assert "InvalidImageSignature" in z("image", "verify", "--key", f"{root / 'key3'}.pub", f"docker://{reg_b}/trusted/app:v1", status=125)
     assert "SignatureRequired" in z("image", "verify", "--key", f"{key1}.pub", f"docker://{reg_b}/untrusted/app:v1", status=125)
 
+    # Prepend a broken signature layer to trusted/app:v1's .sig manifest and confirm valid layers still verify.
+    sig_tag = f"sha256-{idx_v1[7:]}.sig"
+    trusted_store = srv_b.repos["trusted/app"]
+    orig_sig_dig = trusted_store["tags"][sig_tag]
+    sig_mime, sig_raw = trusted_store["manifests"][orig_sig_dig]
+    sig_doc = json.loads(sig_raw)
+    sig_doc["layers"] = [{
+        "mediaType": "application/vnd.dev.cosign.simplesigning.v1+json",
+        "digest": "sha256:" + "f" * 64,
+        "size": 32,
+        "annotations": {"dev.cosignproject.cosign/signature": "AAAA"},
+    }] + sig_doc["layers"]
+    mixed_raw = json.dumps(sig_doc).encode()
+    mixed_dig = "sha256:" + hashlib.sha256(mixed_raw).hexdigest()
+    trusted_store["manifests"][mixed_dig] = (sig_mime, mixed_raw)
+    trusted_store["tags"][sig_tag] = mixed_dig
+    assert z("image", "verify", "--key", f"{key1}.pub", f"docker://{reg_b}/trusted/app:v1") == idx_v1
+
+    blocked_dir = root / "copy-dir"
     policy_file = root / "policy.json"
     policy_file.write_text(json.dumps({
         "default": [{"type": "reject"}],
         "transports": {
             "docker": {
+                "docker.io/library": [{"type": "reject"}],
                 f"{reg_b}/trusted": [{
                     "type": "sigstoreSigned",
                     "keyPath": str(root / "key1.pub"),
@@ -327,14 +377,53 @@ def exercise_signing_and_trust_policy(root, srv_a, reg_b, idx_v1):
                     "signedIdentity": {"type": "matchRepository"},
                 }],
             },
+            "dir": {
+                str(blocked_dir): [{"type": "reject"}],
+            },
         },
     }))
 
-    # Valid signature passes policy; unsigned, unlisted and wrong-key fail before layer downloads!
+    # Valid signature passes policy; unsigned, unlisted, dir-rejected, docker.io-rejected and TOCTOU fail!
     out_oci = root / "verified-oci"
     assert z("copy", "--all", "--policy", policy_file, f"docker://{reg_b}/trusted/app:v1", f"oci:{out_oci}") == idx_v1
     assert "SignatureRequired" in z("copy", "--policy", policy_file, f"docker://{reg_b}/untrusted/app:v1", f"oci:{root / 'bad1'}", status=125)
     assert "PolicyRejectedImage" in z("copy", "--policy", policy_file, f"docker://{reg_a}/org/app:v1", f"oci:{root / 'bad2'}", status=125)
+    assert "PolicyRejectedImage" in z("copy", "--policy", policy_file, f"dir:{blocked_dir}", f"dir:{root / 'bad3'}", status=125)
+
+    # Even with default=insecureAcceptAnything, a docker.io/library reject scope blocks alpine:latest before network!
+    hub_reject = root / "hub-reject.json"
+    hub_reject.write_text(json.dumps({
+        "default": [{"type": "insecureAcceptAnything"}],
+        "transports": {"docker": {"docker.io/library": [{"type": "reject"}]}},
+    }))
+    assert "PolicyRejectedImage" in z("pull", "--policy", hub_reject, "alpine:latest", status=125)
+
+    # Restore clean .sig before downstream Skopeo copy tests, and test TOCTOU defense on pull --policy!
+    trusted_store["tags"][sig_tag] = orig_sig_dig
+    unsigned_v2_dig = srv_a.repos["org/app"]["tags"]["v2"]
+    trusted_store["manifests"][unsigned_v2_dig] = srv_a.repos["org/app"]["manifests"][unsigned_v2_dig]
+    trusted_store["blobs"].update(srv_a.repos["org/app"]["blobs"])
+    trusted_store["tags"]["toctou"] = unsigned_v2_dig
+    srv_b.toctou_head_digest = idx_v1
+    assert "SignatureRequired" in z("pull", "--policy", policy_file, f"{reg_b}/trusted/app:toctou", status=125)
+    srv_b.toctou_head_digest = None
+    del trusted_store["tags"]["toctou"]
+
+    # Partially-signed multi-arch index: when only amd64 member manifest is signed,
+    # --platform=linux/amd64 passes policy while --platform=linux/arm64 and --all reject!
+    z("copy", "--all", "--remove-signatures", f"docker://{reg_a}/org/app:v1", f"docker://{reg_b}/trusted/partial:v1")
+    partial_doc = json.loads(z("image", "inspect", "--raw", f"docker://{reg_b}/trusted/partial:v1"))
+    amd_member = next(m["digest"] for m in partial_doc["manifests"] if m["platform"]["architecture"] == "amd64")
+    z("tag", "local/app:amd64", f"{reg_b}/trusted/partial:amd64-only")
+    z("push", f"{reg_b}/trusted/partial:amd64-only")
+    z("image", "sign", "--key", f"{key1}.key", f"{reg_b}/trusted/partial:amd64-only")
+    z("image", "delete", "--tag-only", f"{reg_b}/trusted/partial:amd64-only")
+    assert z("copy", "--platform=linux/amd64", "--policy", policy_file,
+             f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'partial-amd64'}") == amd_member
+    assert "SignatureRequired" in z("copy", "--platform=linux/arm64", "--policy", policy_file,
+                                    f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'bad-arm'}", status=125)
+    assert "SignatureRequired" in z("copy", "--all", "--policy", policy_file,
+                                    f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'bad-all'}", status=125)
 
     before_gets = srv_a.layer_gets
     assert "PolicyRejectedImage" in z("pull", "--policy", policy_file, f"{reg_a}/org/app:v1", status=125)
@@ -509,7 +598,7 @@ with tempfile.TemporaryDirectory() as tmp:
         idx_v1, _ = seed_multiplatform_images(root, srv_a.addr)
         exercise_zero_layer_inspect_and_tags(root, srv_a)
         exercise_copy_sync_formats(root, srv_a.addr, srv_b.addr, idx_v1)
-        exercise_signing_and_trust_policy(root, srv_a, srv_b.addr, idx_v1)
+        exercise_signing_and_trust_policy(root, srv_a, srv_b, idx_v1)
         exercise_selective_remote_deletion(srv_b.addr, idx_v1)
         compare_with_skopeo(root, srv_a.addr, srv_b.addr, idx_v1)
         run_zctr = root / "run/zctr"

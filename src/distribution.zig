@@ -74,7 +74,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         return @import("skopeo.zig").inspectRemote(init, input, platform, raw_inspect, config_inspect);
     }
     if (pull) {
-        try enforcePullPolicyIfConfigured(init, input, policy_path);
+        return runVerifiedPull(init, input, platform, policy_path, json);
     }
     if (eq(cmd, "push") and platform == null) {
         const dst_ref = try registry.Reference.parse(arena, input);
@@ -89,16 +89,11 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         };
         return @import("manifest.zig").pushAny(init, &edit_store, top_digest, dst_ref, format, json);
     }
-    var store = if (pull) try image.Store.open(init, input, .always) else try local(init, input);
+    var store = try local(init, input);
     defer store.close();
     store.target = platform orelse image.Platform{};
     const img = try store.resolve();
     const ref = store.client.?.ref;
-    if (pull) {
-        const pin = try arena.print("{s}/{s}@{s}", .{ ref.host, ref.repository, img.digest });
-        if (json) return files.json(init, .{ .reference = pin, .digest = img.digest, .platform = img.platform });
-        return files.stdout(init, "{s}\n", .{pin});
-    }
     if (eq(cmd, "tag")) {
         const to = try registry.Reference.parse(arena, dest orelse return error.Usage);
         if (mem.startsWith(u8, to.selector, "sha256:")) return error.TagRequired;
@@ -173,26 +168,56 @@ pub fn uploadBlob(store: *image.Store, base: Bytes, desc: image.Descriptor) !boo
     return true;
 }
 
-fn enforcePullPolicyIfConfigured(init: std.process.Init, input: Bytes, policy_path: ?Bytes) !void {
+fn runVerifiedPull(init: std.process.Init, raw_input: Bytes, platform: ?image.Platform, policy_path: ?Bytes, json: bool) !u8 {
     const arena = init.arena.allocator();
-    if (policy_path == null) {
-        const default_path = try std.fs.path.join(arena, &.{ try files.base(init, .config), "policy.json" });
-        Io.Dir.cwd().access(init.io, default_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
+    const trust = @import("trust.zig");
+    const clean = mem.cutPrefix(u8, raw_input, "docker://") orelse raw_input;
+    const orig_ref = try registry.Reference.parse(arena, clean);
+    const need_sig = try trust.precheckPolicy(init, policy_path, "docker", orig_ref, &.{});
+
+    var store = try image.Store.open(init, clean, .always);
+    defer store.close();
+    store.target = platform orelse image.Platform{};
+
+    if (need_sig) {
+        if (!store.quiet) std.debug.print("Pulling {s}/{s}:{s}\n", .{ orig_ref.host, orig_ref.repository, orig_ref.selector });
+        const top = try store.client.?.get(.manifests, orig_ref.selector, null, image.max_json);
+        const top_digest = try arena.dupe(u8, &top.content.digest);
+        if (mem.startsWith(u8, orig_ref.selector, "sha256:") and !eq(orig_ref.selector, top_digest)) return error.DigestMismatch;
+        const doc = try store.document(top.data);
+        const selected_sub: ?Bytes = if (doc.manifests) |entries|
+            (try image.Document.select(entries, store.target.?)).digest
+        else
+            null;
+        try trust.verifyPolicy(init, policy_path, "docker", orig_ref, &store.client.?, top_digest, selected_sub, &.{});
+        try store.save(try store.blobPath(top_digest), top.data);
+        store.client.?.ref.selector = top_digest;
+        store.policy = .missing;
+        store.publish_reference = false;
+        var img = try store.resolve();
+        if (!mem.startsWith(u8, orig_ref.selector, "sha256:")) {
+            if (platform != null and !img.platform.matches(.{})) {
+                try store.tag(orig_ref, img.manifest_digest);
+                img.digest = img.manifest_digest;
+            } else {
+                try store.tag(orig_ref, top_digest);
+            }
+        } else if (platform != null and !img.platform.matches(.{})) {
+            var pinned_sub = orig_ref;
+            pinned_sub.selector = img.manifest_digest;
+            try store.tag(pinned_sub, img.manifest_digest);
+            img.digest = img.manifest_digest;
+        } else {
+            try store.tag(orig_ref, top_digest);
+        }
+        const pin = try arena.print("{s}/{s}@{s}", .{ orig_ref.host, orig_ref.repository, img.digest });
+        if (json) return files.json(init, .{ .reference = pin, .digest = img.digest, .platform = img.platform });
+        return files.stdout(init, "{s}\n", .{pin});
     }
-    const clean = mem.cutPrefix(u8, input, "docker://") orelse input;
-    const ref = try registry.Reference.parse(arena, clean);
-    const cfg = try @import("auth.zig").config(init, ref.host);
-    var client = registry.Client.init(init, ref, cfg);
-    defer client.http.deinit();
-    const digest = if (mem.startsWith(u8, ref.selector, "sha256:"))
-        ref.selector
-    else
-        (try client.headManifest(ref.selector)) orelse blk: {
-            const fetched = try client.get(.manifests, ref.selector, null, image.max_json);
-            break :blk try arena.dupe(u8, &fetched.content.digest);
-        };
-    try @import("trust.zig").checkPolicy(init, policy_path, "docker", ref, &client, digest);
+
+    const img = try store.resolve();
+    const ref = store.client.?.ref;
+    const pin = try arena.print("{s}/{s}@{s}", .{ ref.host, ref.repository, img.digest });
+    if (json) return files.json(init, .{ .reference = pin, .digest = img.digest, .platform = img.platform });
+    return files.stdout(init, "{s}\n", .{pin});
 }
