@@ -13,6 +13,7 @@ const linux = std.os.linux;
 const Bytes = []const u8;
 const List = std.ArrayList(Bytes);
 const Options = @This();
+const Config = @import("config.zig");
 
 detached: bool = false,
 remove: bool = false,
@@ -24,6 +25,7 @@ target: Bytes = "",
 command: []const Bytes = &.{},
 env: List = .empty,
 env_files: List = .empty,
+default_env: []const Bytes = &.{},
 workdir: ?Bytes = null,
 entrypoint: ?Bytes = null,
 entrypoint_args: ?[]const Bytes = null,
@@ -93,9 +95,18 @@ pub fn value(args: []const Bytes, pos: *usize, comptime key: Bytes) !?Bytes {
     return args[pos.*];
 }
 
-pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, create, exec }) !Options {
+const Mode = enum { run, create, exec };
+
+pub fn parse(init: std.process.Init, args: []const Bytes, mode: Mode) !Options {
+    return configured(init, args, mode, .{});
+}
+
+pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: Config) !Options {
     const arena = init.arena.allocator();
-    var opt: Options = .{};
+    var opt: Options = .{ .workdir = cfg.workdir, .policy = cfg.pull, .default_env = cfg.env };
+    opt.spec.stop_timeout = cfg.stop_timeout;
+    if (cfg.hostname) |hostname| opt.spec.hostname = hostname;
+    const logging = try cfg.logging();
     var pos: usize = 0;
     var tmpfs: List = .empty;
     var mounts: std.ArrayList(volumes.Mount) = .empty;
@@ -203,10 +214,10 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
             if (!eq(v, "local") and !eq(v, "none")) return error.InvalidLogDriver;
             opt.spec.discard_logs = eq(v, "none");
         } else if (try value(args, &pos, "--log-max-size")) |v| {
-            if (opt.log == null) opt.log = .{};
+            if (opt.log == null) opt.log = logging orelse Log.Config{};
             opt.log.?.size = try Log.Config.parseSize(v);
         } else if (try value(args, &pos, "--log-max-files")) |v| {
-            if (opt.log == null) opt.log = .{};
+            if (opt.log == null) opt.log = logging orelse Log.Config{};
             opt.log.?.files = std.fmt.parseInt(u8, v, 10) catch return error.InvalidLogFiles;
         } else if (eq(arg, "--rootfs")) {
             opt.local = true;
@@ -220,6 +231,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     if (opt.spec.restart.mode != .no and opt.remove) return error.AutoRemoveWithRestart;
     if (mode == .create and (opt.detached or opt.remove)) return error.Usage;
     if (opt.spec.discard_logs and (opt.log != null or opt.spec.interactive or opt.spec.tty or (!opt.detached and mode == .run))) return error.IncompatibleLogDriver;
+    if (opt.log == null and !opt.spec.discard_logs and (mode == .create or opt.detached)) opt.log = logging;
     if (opt.log) |config| {
         if (!opt.detached and mode == .run) return error.LogOptionsRequireDetach;
         try config.validate();
@@ -233,7 +245,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     opt.spec.ulimits = ulimits.items;
     opt.spec.mounts = mounts.items;
     opt.spec.tmpfs = tmpfs.items;
-    opt.spec.network = network orelse if (opt.local and ports.items.len == 0) "none" else "pasta";
+    opt.spec.network = network orelse if (endpoints.items.len > 0 or ports.items.len > 0) "pasta" else if (opt.local) "none" else @tagName(cfg.network);
     if (ports.items.len != 0 and !eq(opt.spec.network, "pasta")) return error.PortRequiresPasta;
     opt.spec.networks = endpoints.items;
     opt.spec.ports = ports.items;
@@ -270,9 +282,10 @@ pub fn environment(self: Options, init: std.process.Init, base_env: []const Byte
     const arena = init.arena.allocator();
     var env = std.StringArrayHashMapUnmanaged(Bytes).empty;
     for (base_env) |item| try setEnv(init, &env, item, false);
+    for (self.default_env) |item| try setEnv(init, &env, item, false);
     if (self.spec.tty and !env.contains("TERM")) try env.put(arena, "TERM", "TERM=xterm");
     for (self.env_files.items) |path| {
-        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
+        const data = try files.readRegular(init, .cwd(), path, 1024 * 1024);
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");

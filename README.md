@@ -37,4 +37,4 @@ zctr rejects UID 0. It checks runtime identity before sending signals and
 never falls back to privileged execution. Digests check content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[CLI and configuration](docs/cli.md) · [Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)

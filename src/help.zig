@@ -1,0 +1,289 @@
+//! Help, aliases and shell completion share one public command index.
+//! Only the command position is examined. Workload arguments stay intact.
+const std = @import("std");
+const mem = std.mem;
+const Io = std.Io;
+const Bytes = []const u8;
+const eq = @import("options.zig").eq;
+
+const Entry = struct {
+    name: Bytes,
+    usage: Bytes,
+    description: Bytes,
+    children: []const Entry = &.{},
+    alias: ?Bytes = null,
+};
+
+fn cmd(name: Bytes, usage: Bytes, description: Bytes) Entry {
+    return .{ .name = name, .usage = usage, .description = description };
+}
+
+fn alias(name: Bytes, target: Bytes) Entry {
+    return .{ .name = name, .usage = "", .description = "Alias", .alias = target };
+}
+
+fn group(name: Bytes, description: Bytes, children: []const Entry) Entry {
+    return .{ .name = name, .usage = if (eq(name, "compose")) "[-f FILE] [-p NAME] COMMAND" else "COMMAND", .description = description, .children = children };
+}
+
+const list = "[-q|--json] [--filter KEY=VALUE] [--sort FIELD]";
+const commands = [_]Entry{
+    cmd("run", "[OPTIONS] IMAGE [COMMAND [ARG...]]", "Create and start a container. Use --rootfs DIR COMMAND for a local root."),
+    cmd("create", "[OPTIONS] IMAGE [COMMAND [ARG...]]", "Create a reusable definition without starting it."),
+    cmd("start", "[-a|--attach] CONTAINER", "Start a saved definition and optionally wait in the foreground."),
+    cmd("exec", "[-itd] [-e NAME=VALUE] [--env-file FILE] [-w DIR] [--user USER] CONTAINER COMMAND [ARG...]", "Execute a command in a running container."),
+    cmd("attach", "CONTAINER", "Connect to the main session. Use Ctrl-P Ctrl-Q to detach."),
+    cmd("ps", "[-a|--all] " ++ list, "List containers. Filter by id, name, image or status. Sort by these fields or created."),
+    cmd("inspect", "CONTAINER", "Print a container definition and current state as JSON without environment values."),
+    cmd("rename", "CONTAINER NAME", "Change the container name."),
+    cmd("logs", "[-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--stream STREAM] [--json] CONTAINER", "Read captured output. Times may be UTC, Unix timestamps or relative durations."),
+    cmd("port", "CONTAINER [PORT[/PROTOCOL]|--json]", "Show published host addresses."),
+    cmd("stats", "[--json] CONTAINER", "Read resource usage and limits."),
+    cmd("top", "[--json] CONTAINER", "List container processes."),
+    cmd("pause", "CONTAINER", "Freeze the container using cgroups v2."),
+    cmd("unpause", "CONTAINER", "Thaw a paused container."),
+    cmd("restart", "CONTAINER", "Stop and start the same container."),
+    cmd("stop", "[-t|--time SECONDS] CONTAINER", "Request shutdown, then kill after the timeout."),
+    cmd("kill", "[-s|--signal SIGNAL] CONTAINER", "Send a signal to the main process. The default is KILL."),
+    cmd("wait", "CONTAINER", "Wait for termination and print the exit code."),
+    cmd("rm", "[-f|--force] CONTAINER", "Remove a definition and its writable layer. Force stops a running container."),
+    cmd("cp", "[-a] HOST_PATH CONTAINER:PATH", "Copy files into or out of a container. Reverse the paths to copy out."),
+    cmd("diff", "[--json] CONTAINER", "Show changes in the writable layer."),
+    cmd("commit", "CONTAINER [IMAGE]", "Create a local OCI snapshot."),
+    cmd("mount", "[--timeout SECONDS] CONTAINER", "Print a temporary read-only filesystem view."),
+    cmd("unmount", "CONTAINER", "Release a filesystem view."),
+    cmd("export", "[-o TAR] CONTAINER", "Export the merged root filesystem."),
+    cmd("pull", "[-q] [--json] [--platform linux/ARCH] IMAGE", "Download and verify an image. Print its pinned reference."),
+    cmd("push", "[--json] IMAGE", "Publish a local image under its existing registry name."),
+    cmd("images", list, "List images. Filter by name or digest. Sort by name, digest, layers or size."),
+    cmd("rmi", "IMAGE", "Remove one local image reference."),
+    cmd("tag", "IMAGE NEW_NAME", "Add a reference to a local image."),
+    cmd("history", "[--json] IMAGE", "Display image history."),
+    cmd("save", "[-o PATH] [--format oci|oci-dir|docker] IMAGE", "Save an image and its metadata."),
+    cmd("load", "[-i PATH] [--name IMAGE] [--platform linux/ARCH]", "Load an OCI layout or image archive."),
+    cmd("import", "TAR IMAGE", "Create an image from a root filesystem archive."),
+    cmd("login", "-u USER --password-stdin [REGISTRY]", "Authenticate using a password read from standard input."),
+    cmd("logout", "[REGISTRY]", "Remove saved registry credentials."),
+    cmd("gc", "[--dry-run]", "Collect unreferenced layers and blobs."),
+    cmd("build", "-t IMAGE [-f FILE] [--build-arg NAME=VALUE] [--target STAGE] [--no-cache] [--pull[=POLICY]] [--network none|pasta] [-q] CONTEXT", "Build an OCI image from a local Containerfile or Dockerfile."),
+    cmd("events", "[--container NAME] [--since TIME] [--until TIME] [--json]", "Read the local event history."),
+    cmd("version", "[--json]", "Show the release, target, Zig version and build mode."),
+    group("container", "Manage container definitions and processes.", &.{
+        alias("run", "run"),       alias("create", "create"),   alias("start", "start"),     alias("ls", "ps"),
+        alias("exec", "exec"),     alias("attach", "attach"),   alias("inspect", "inspect"), alias("rename", "rename"),
+        alias("logs", "logs"),     alias("port", "port"),       alias("stats", "stats"),     alias("top", "top"),
+        alias("pause", "pause"),   alias("unpause", "unpause"), alias("restart", "restart"), alias("stop", "stop"),
+        alias("kill", "kill"),     alias("wait", "wait"),       alias("rm", "rm"),           alias("cp", "cp"),
+        alias("diff", "diff"),     alias("commit", "commit"),   alias("mount", "mount"),     alias("unmount", "unmount"),
+        alias("export", "export"),
+    }),
+    group("image", "Manage local images and registry transfers.", &.{
+        alias("ls", "images"),     alias("rm", "rmi"),          alias("pull", "pull"), alias("push", "push"),
+        alias("tag", "tag"),       alias("history", "history"), alias("save", "save"), alias("load", "load"),
+        alias("import", "import"), alias("build", "build"),     alias("prune", "gc"),  cmd("inspect", "IMAGE", "Print image metadata and layer descriptors as JSON."),
+    }),
+    group("volume", "Manage local, persistent volumes.", &.{
+        cmd("create", "[NAME]", "Create a named or anonymous volume."),
+        cmd("ls", list, "Filter by name or dangling=true|false. Sort by name or references."),
+        cmd("inspect", "NAME", "Print volume ownership, references and location as JSON."),
+        cmd("rm", "NAME", "Remove an unreferenced volume."),
+        cmd("prune", "", "Delete volumes with no container references."),
+    }),
+    group("network", "Manage user-defined networks and aliases.", &.{
+        cmd("create", "[--internal] NAME", "Create a private IPv4 network."),
+        cmd("ls", "[-q|--json]", "List named networks."),
+        cmd("inspect", "NAME", "Show addresses and memberships as JSON."),
+        cmd("connect", "[--alias NAME] NETWORK CONTAINER", "Join a network."),
+        cmd("disconnect", "NETWORK CONTAINER", "Leave a network."),
+        cmd("rm", "NAME", "Delete an unused network."),
+        cmd("prune", "", "Delete all unused networks."),
+    }),
+    group("builder", "Manage build cache entries.", &.{
+        cmd("ls", "[--json]", "List cached build steps."),
+        cmd("du", "[--json]", "Show per-step layer storage."),
+        cmd("prune", "[--json]", "Drop cached build steps and collect unreachable objects."),
+    }),
+    group("healthcheck", "Check container health.", &.{
+        cmd("run", "CONTAINER", "Run a configured probe. A failing probe returns 1."),
+    }),
+    group("system", "Inspect the local engine and clean up storage.", &.{
+        cmd("info", "[--json]", "Show host capabilities, dependencies and storage paths."),
+        cmd("df", "[--json]", "Measure space used in the engine directories."),
+        cmd("prune", "[--dry-run|--volumes]", "Collect unreachable images and optionally unreferenced volumes."),
+    }),
+    group("generate", "Generate optional integration files.", &.{
+        cmd("systemd", "CONTAINER", "Print a user unit for a persistent container."),
+    }),
+    group("compose", "Manage a local multi-service project.", &.{
+        cmd("up", "[-d] [--wait] [--wait-timeout SECONDS] [--build|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]", "Create or reuse services in dependency order."),
+        cmd("down", "[-v] [--remove-orphans]", "Remove project containers and networks. Add -v to remove unused project volumes."),
+        cmd("start", "[SERVICE...]", "Start existing services and dependencies."),
+        cmd("stop", "[SERVICE...]", "Stop services in reverse dependency order."),
+        cmd("restart", "[SERVICE...]", "Restart existing service definitions."),
+        cmd("ps", "[-q|--json] [SERVICE...]", "List project services."),
+        cmd("logs", "[-f] [--tail N] [SERVICE...]", "Read project logs."),
+        cmd("exec", "[-T|-it] SERVICE COMMAND [ARG...]", "Execute a command in a running service."),
+        cmd("build", "[--no-cache] [SERVICE...]", "Build project images locally."),
+        cmd("pull", "[SERVICE...]", "Pull explicit service images."),
+        cmd("config", "[--services|--json|-q]", "Validate the project and show interpolated configuration."),
+    }),
+    group("config", "Inspect defaults for new containers.", &.{
+        cmd("path", "", "Print the selected configuration file path."),
+        cmd("show", "[--json]", "Validate defaults and show them with redacted environment values."),
+    }),
+    cmd("completion", "bash|zsh|fish", "Print a completion script for the selected shell."),
+    cmd("help", "[COMMAND [SUBCOMMAND]]", "Show help without executing a command."),
+};
+
+const global =
+    \\  --config FILE        Select run and create defaults
+    \\  -q, --quiet          Suppress progress or print only identifiers in lists
+    \\  --debug              Report command and elapsed time without arguments
+    \\  --diagnostics=json   Emit a structured final error on stderr
+    \\  --version            Show build information
+    \\  -h, --help           Show help
+    \\
+;
+
+const runtime =
+    \\  -i, -t, -it                         Keep stdin open or allocate a terminal
+    \\  -e NAME=VALUE, --env-file FILE      Set environment values
+    \\  -w DIR, --entrypoint CMD            Override working directory or entrypoint
+    \\  --name NAME, --hostname NAME        Set the container name or hostname
+    \\  --user USER[:GROUP], --group-add G  Set process identity and extra groups
+    \\  --userns auto|single|private|keep-id
+    \\  --pull missing|always|never
+    \\  --network pasta|none|host|NAME, --network-alias NAME
+    \\  -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
+    \\  --read-only, --tmpfs PATH[:OPTIONS], --cap-add CAP, --cap-drop CAP
+    \\  -v [HOST_PATH|VOLUME:]PATH[:ro], --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
+    \\  --memory SIZE, --memory-swap SIZE, --cpus COUNT, --cpu-shares SHARES
+    \\  --cpuset-cpus LIST, --pids-limit COUNT, --ulimit NAME=SOFT[:HARD]
+    \\  --stop-signal SIGNAL, --stop-timeout SECONDS
+    \\  --restart no|always|unless-stopped|on-failure[:N]
+    \\  --health-cmd CMD, --health-interval TIME, --health-timeout TIME
+    \\  --health-retries N, --health-start-period TIME, --health-start-interval TIME
+    \\  --no-healthcheck, --log-driver local|none, --log-max-size SIZE, --log-max-files N
+    \\
+;
+
+fn find(rows: []const Entry, name: Bytes) ?Entry {
+    for (rows) |row| if (eq(name, row.name)) return row;
+    return null;
+}
+
+pub fn public(name: Bytes) bool {
+    return find(&commands, name) != null;
+}
+
+pub fn resolve(group_name: Bytes, name: Bytes) ?Bytes {
+    const parent = find(&commands, group_name) orelse return null;
+    const child = find(parent.children, name) orelse return null;
+    return child.alias;
+}
+
+fn canonical(entry: Entry) Entry {
+    return if (entry.alias) |target| find(&commands, target).? else entry;
+}
+
+pub fn requested(args: []const Bytes) ?[]const Bytes {
+    if (args.len == 0) return null;
+    if (eq(args[0], "help")) return if (args.len == 2 and eq(args[1], "--help")) args[0..1] else args[1..];
+    if (eq(args[0], "--help") or eq(args[0], "-h")) return args[0..0];
+    if (args.len < 2) return null;
+    if (eq(args[1], "--help") or (args.len == 2 and eq(args[1], "-h"))) return args[0..1];
+    const row = find(&commands, args[0]) orelse return null;
+    if (row.children.len == 0 or args.len < 3) return null;
+    if (eq(args[2], "--help") or (args.len == 3 and eq(args[2], "-h"))) return args[0..2];
+    return null;
+}
+
+pub fn show(init: std.process.Init, path: []const Bytes, file: Io.File) !u8 {
+    var data = Io.Writer.Allocating.init(init.arena.allocator());
+    const w = &data.writer;
+    var items: []const Entry = &commands;
+    if (path.len == 0) {
+        try w.writeAll("Usage: zctr [GLOBAL OPTIONS] COMMAND [ARG...]\n\nRun rootless Linux containers with crun.\n\nGlobal options:\n" ++ global);
+    } else {
+        if (path.len > 2) return error.UnknownCommand;
+        const parent = find(items, path[0]) orelse return error.UnknownCommand;
+        const entry = canonical(if (path.len == 1) parent else find(parent.children, path[1]) orelse return error.UnknownCommand);
+        try w.print("Usage: zctr {s}", .{parent.name});
+        if (path.len == 2) try w.print(" {s}", .{path[1]});
+        if (entry.usage.len > 0) try w.print(" {s}", .{entry.usage});
+        try w.print("\n\n{s}\n", .{entry.description});
+        if ((path.len == 1 or eq(parent.name, "container")) and (eq(entry.name, "run") or eq(entry.name, "create"))) {
+            try w.writeAll("\nOptions:\n");
+            if (eq(entry.name, "run")) try w.writeAll("  -d, --detach, --rm                  Run in background or remove on exit\n");
+            try w.writeAll(runtime);
+        }
+        items = entry.children;
+    }
+    if (items.len > 0) {
+        try w.writeAll("\nCommands:\n");
+        for (items) |item| try w.print("  {s:<13} {s}\n", .{ item.name, canonical(item).description });
+        try w.writeAll("\nUse zctr help COMMAND for options.\n");
+    }
+    try file.writeStreamingAll(init.io, data.written());
+    return 0;
+}
+
+fn choices(out: *Io.Writer, items: []const Entry) !void {
+    for (items, 0..) |item, i| {
+        if (i != 0) try out.writeByte(' ');
+        try out.writeAll(item.name);
+    }
+}
+
+pub fn completion(init: std.process.Init, args: []const Bytes) !u8 {
+    if (args.len != 1) return error.Usage;
+    const shell = std.meta.stringToEnum(enum { bash, zsh, fish }, args[0]) orelse return error.UnsupportedShell;
+    var data = Io.Writer.Allocating.init(init.arena.allocator());
+    const out = &data.writer;
+    if (shell == .fish) {
+        try out.writeAll("complete -c zctr -f\ncomplete -c zctr -n '__fish_use_subcommand' -l help -s h -d 'Show help'\n");
+        for (commands) |entry| {
+            try out.print("complete -c zctr -n '__fish_use_subcommand' -a '{s}' -d '{s}'\n", .{ entry.name, entry.description });
+            if (entry.children.len != 0) {
+                try out.print("complete -c zctr -n '__fish_seen_subcommand_from {s}' -a '", .{entry.name});
+                try choices(out, entry.children);
+                try out.writeAll("'\n");
+            }
+        }
+        try out.writeAll("complete -c zctr -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'\n");
+    } else {
+        if (shell == .zsh) try out.writeAll("#compdef zctr\n");
+        try out.writeAll("_zctr() {\n  local first choices\n");
+        if (shell == .bash) {
+            try out.writeAll("  first=${COMP_WORDS[1]}\n  if (( COMP_CWORD == 1 )); then first=''; fi\n");
+        } else {
+            try out.writeAll("  first=$words[2]\n  if (( CURRENT == 2 )); then first=''; fi\n");
+        }
+        try out.writeAll("  case \"$first\" in\n    ''|help) choices='");
+        try choices(out, &commands);
+        try out.writeAll(" --help --debug --quiet --config --diagnostics=json --version' ;;\n");
+        for (commands) |entry| {
+            if (entry.children.len == 0) continue;
+            try out.print("    {s}) choices='", .{entry.name});
+            try choices(out, entry.children);
+            try out.writeAll("' ;;\n");
+        }
+        try out.writeAll("    completion) choices='bash zsh fish' ;;\n    *) choices='--help' ;;\n  esac\n");
+        if (shell == .bash) {
+            try out.writeAll("  mapfile -t COMPREPLY < <(compgen -W \"$choices\" -- \"${COMP_WORDS[COMP_CWORD]}\")\n}\ncomplete -o default -F _zctr zctr\n");
+        } else {
+            try out.writeAll("  compadd -- $=choices\n}\nif [[ $funcstack[1] == _zctr ]]; then _zctr \"$@\"; else compdef _zctr zctr; fi\n");
+        }
+    }
+    try Io.File.stdout().writeStreamingAll(init.io, data.written());
+    return 0;
+}
+
+test "group aliases refer to existing public commands" {
+    for (commands) |parent| for (parent.children) |entry| {
+        if (entry.alias) |name| try std.testing.expect(public(name));
+    };
+    try std.testing.expect(requested(&.{ "run", "alpine", "--help" }) == null);
+    try std.testing.expect(requested(&.{ "container", "run", "alpine", "--help" }) == null);
+    try std.testing.expectEqualStrings("ps", resolve("container", "ls").?);
+}

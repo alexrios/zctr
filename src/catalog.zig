@@ -11,7 +11,9 @@ const Io = std.Io;
 const Dir = Io.Dir;
 const Bytes = []const u8;
 
-pub const Action = union(enum) { images, rmi: Bytes, gc: bool };
+const Listing = @import("listing.zig");
+
+pub const Action = union(enum) { images: Listing, rmi: Bytes, gc: bool };
 
 pub fn run(init: std.process.Init, action: Action) !u8 {
     var output = Io.Writer.Allocating.init(init.arena.allocator());
@@ -28,9 +30,9 @@ pub fn execute(init: std.process.Init, action: Action, out: *Io.Writer) !void {
     };
     defer if (cache) |*store| store.close();
     switch (action) {
-        .images => {
-            try out.writeAll("REFERENCE\tDIGEST\tLAYERS\tSTORED BYTES\n");
-            if (cache) |*store| try list(store, out);
+        .images => |view| {
+            if (view.format == .table) try out.writeAll("REFERENCE\tDIGEST\tLAYERS\tSTORED BYTES\n");
+            if (cache) |*store| try list(store, out, view) else if (view.format == .json) try out.writeAll("[]\n");
         },
         .rmi => |name| {
             if (cache) |*store| try remove(store, name) else return error.ImageNotCached;
@@ -63,10 +65,6 @@ const Record = struct {
     key: Bytes,
     name: Bytes,
     digest: Bytes,
-
-    fn byName(_: void, a: Record, b: Record) bool {
-        return mem.order(u8, a.name, b.name) == .lt;
-    }
 };
 
 // Zig's atomic replace creates a sibling named with a random hex u64.
@@ -125,22 +123,57 @@ fn inspect(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !ima
     return reader.inspect(digest);
 }
 
-fn list(store: *Store, out: *Io.Writer) !void {
+const ImageRow = struct {
+    reference: Bytes,
+    digest: Bytes,
+    layers: ?usize = null,
+    stored_bytes: ?usize = null,
+    failure: ?Bytes = null,
+
+    fn less(view: Listing, a: ImageRow, b: ImageRow) bool {
+        const names = mem.order(u8, a.reference, b.reference);
+        const order = switch (view.sort) {
+            .digest => mem.order(u8, a.digest, b.digest),
+            .layers => std.math.order(a.layers orelse 0, b.layers orelse 0),
+            .size => std.math.order(a.stored_bytes orelse 0, b.stored_bytes orelse 0),
+            else => names,
+        };
+        return view.before(order, names);
+    }
+};
+
+fn list(store: *Store, out: *Io.Writer, view: Listing) !void {
     const refs = try records(store, .list);
-    mem.sortUnstable(Record, refs, {}, Record.byName);
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    var sizes = std.StringHashMap(Bytes).init(store.arena);
+    var sizes = std.StringHashMap(ImageRow).init(store.arena);
+    var rows: std.ArrayList(ImageRow) = .empty;
     for (refs) |ref| {
+        if (!view.matches(.name, ref.name) or !view.matches(.digest, ref.digest)) continue;
         const entry = try sizes.getOrPut(ref.digest);
         if (!entry.found_existing) {
+            const row = entry.value_ptr;
+            row.* = .{ .reference = ref.name, .digest = ref.digest };
             if (inspect(store, &scratch, ref.digest)) |img| {
                 var size: usize = 0;
                 for (img.layers) |layer| size += layer.size;
-                entry.value_ptr.* = try store.arena.print("{d}\t{d}", .{ img.layers.len, size });
-            } else |err| entry.value_ptr.* = try store.arena.print("-\t{s}", .{@errorName(err)});
+                row.layers = img.layers.len;
+                row.stored_bytes = size;
+            } else |err| row.failure = @errorName(err);
         }
-        try out.print("{s}\t{s}\t{s}\n", .{ ref.name, ref.digest, entry.value_ptr.* });
+        var row = entry.value_ptr.*;
+        row.reference = ref.name;
+        try rows.append(store.arena, row);
+    }
+    mem.sortUnstable(ImageRow, rows.items, view, ImageRow.less);
+    if (view.format == .json) return out.print("{s}\n", .{try std.json.Stringify.valueAlloc(store.arena, rows.items, .{})});
+    for (rows.items) |row| {
+        if (view.format == .quiet) {
+            try out.print("{s}\n", .{row.digest});
+            continue;
+        }
+        try out.print("{s}\t{s}\t", .{ row.reference, row.digest });
+        if (row.failure) |err| try out.print("-\t{s}\n", .{err}) else try out.print("{d}\t{d}\n", .{ row.layers.?, row.stored_bytes.? });
     }
 }
 

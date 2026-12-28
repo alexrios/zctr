@@ -1,4 +1,6 @@
 test {
+    _ = @import("help.zig");
+    _ = @import("listing.zig");
     _ = @import("yaml.zig");
     _ = @import("interpolate.zig");
     _ = @import("registry.zig");

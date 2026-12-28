@@ -144,6 +144,7 @@ pub const Store = struct {
     policy: Policy = .never,
     target: ?Platform = .{},
     publish_reference: bool = true,
+    quiet: bool = false,
 
     pub fn open(init: std.process.Init, name: Bytes, policy: Policy) !Store {
         const ref = try registry.Reference.parse(init.arena.allocator(), name);
@@ -169,6 +170,7 @@ pub const Store = struct {
         errdefer dir.close(init.io);
         return .{
             .dir = dir,
+            .quiet = @import("cli.zig").silent(init),
             .arena = arena,
             .io = init.io,
             .guard = try dir.openFile(init.io, ".", .{
@@ -201,7 +203,7 @@ pub const Store = struct {
 
         const digest = known orelse if (pinned) ref.selector else blk: {
             if (self.policy == .never) return error.ImageNotCached;
-            std.debug.print("Pulling {s}/{s}:{s}\n", .{ ref.host, ref.repository, ref.selector });
+            if (!self.quiet) std.debug.print("Pulling {s}/{s}:{s}\n", .{ ref.host, ref.repository, ref.selector });
             const result = try self.client.?.get(.manifests, ref.selector, null, max_json);
             const d: Bytes = try self.arena.dupe(u8, &result.content.digest);
             try self.save(try self.blobPath(d), result.data);
@@ -408,7 +410,7 @@ pub const Store = struct {
         const on_disk = try self.dir.statFile(self.io, part, .{ .follow_symlinks = false });
         if (on_disk.inode != st.inode or st.nlink != 1) return error.InvalidTransferFile;
         if (st.size >= layer.size) try file.setLength(self.io, 0);
-        std.debug.print("Downloading {s} ({d} bytes)\n", .{ layer.digest[7..19], layer.size });
+        if (!self.quiet) std.debug.print("Downloading {s} ({d} bytes)\n", .{ layer.digest[7..19], layer.size });
         const result = self.client.?.get(.blobs, layer.digest, file, layer.size) catch |err| {
             if (err == error.DigestMismatch or err == error.InvalidRegistryRange) try file.setLength(self.io, 0);
             return err;

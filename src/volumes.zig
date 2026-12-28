@@ -316,8 +316,19 @@ pub fn release(runtime: *Runtime, mounts: []const Mount) !void {
     }
 }
 
+const Listing = @import("listing.zig");
+const VolumeRow = struct {
+    name: Bytes,
+    references: usize,
+
+    fn less(view: Listing, a: VolumeRow, b: VolumeRow) bool {
+        const names = mem.order(u8, a.name, b.name);
+        return view.before(if (view.sort == .references) std.math.order(a.references, b.references) else names, names);
+    }
+};
+
 pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
-    if (args.len < 1 or args.len > 2) return error.Usage;
+    if (args.len < 1 or (args.len > 2 and !eq(args[0], "ls"))) return error.Usage;
     var runtime = try Runtime.open(init);
     defer runtime.close();
     const io = init.io;
@@ -338,25 +349,28 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
             const counts = try references(&runtime);
             if (eq(cmd, "ls") or eq(cmd, "prune")) {
                 const prune = eq(cmd, "prune");
-                if (args.len == 2 and (prune or !eq(arg, "-q"))) return error.Usage;
-                if (!prune and args.len == 1) try out.writer.writeAll("NAME\tREFERENCES\n");
-                var names: std.ArrayList(Bytes) = .empty;
+                if (prune and args.len != 1) return error.Usage;
+                const view = try Listing.parse(arena, args[1..], .volumes);
+                var rows: std.ArrayList(VolumeRow) = .empty;
                 var it = volumes.iterate();
                 while (try it.next(io)) |item| {
-                    if (item.kind == .directory and Runtime.validName(item.name)) try names.append(arena, try arena.dupe(u8, item.name));
+                    if (item.kind != .directory or !Runtime.validName(item.name) or !view.matches(.name, item.name)) continue;
+                    const refs = counts.get(item.name) orelse 0;
+                    if (!view.matches(.dangling, if (refs == 0) "true" else "false")) continue;
+                    try rows.append(arena, .{ .name = try arena.dupe(u8, item.name), .references = refs });
                 }
-                mem.sortUnstable(Bytes, names.items, {}, struct {
-                    fn less(_: void, a: Bytes, b: Bytes) bool {
-                        return mem.lessThan(u8, a, b);
+                mem.sortUnstable(VolumeRow, rows.items, view, VolumeRow.less);
+                if (view.format == .json) {
+                    try out.writer.print("{s}\n", .{try std.json.Stringify.valueAlloc(arena, rows.items, .{})});
+                } else {
+                    if (!prune and view.format == .table) try out.writer.writeAll("NAME\tREFERENCES\n");
+                    for (rows.items) |row| {
+                        if (prune) {
+                            if (row.references != 0) continue;
+                            try remove(init, volumes, row.name);
+                        }
+                        if (prune or view.format == .quiet) try out.writer.print("{s}\n", .{row.name}) else try out.writer.print("{s}\t{d}\n", .{ row.name, row.references });
                     }
-                }.less);
-                for (names.items) |name| {
-                    const refs = counts.get(name) orelse 0;
-                    if (prune) {
-                        if (refs != 0) continue;
-                        try remove(init, volumes, name);
-                    }
-                    if (prune or args.len == 2) try out.writer.print("{s}\n", .{name}) else try out.writer.print("{s}\t{d}\n", .{ name, refs });
                 }
             } else if (eq(cmd, "rm") or eq(cmd, "inspect")) {
                 if (!Runtime.validName(arg)) return error.InvalidVolumeName;

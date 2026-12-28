@@ -221,10 +221,6 @@ pub const Entry = struct {
     info: Info,
     active: bool,
     pid: ?linux.pid_t,
-
-    fn byId(_: void, a: Entry, b: Entry) bool {
-        return mem.order(u8, a.id, b.id) == .lt;
-    }
 };
 
 pub fn readPid(io: Io, dir: Dir) !?linux.pid_t {
@@ -520,26 +516,66 @@ fn erase(self: *Runtime, id: Bytes, info: Info) !void {
     events.record(self.init, id, info.name, "remove", null);
 }
 
-pub fn list(self: *Runtime, all: bool) !u8 {
+const Listing = @import("listing.zig");
+const ContainerRow = struct {
+    id: Bytes,
+    name: ?Bytes,
+    image: ?Bytes,
+    status: Bytes,
+    pid: ?linux.pid_t,
+    exit_code: ?u8,
+    created_at_ms: i64,
+
+    fn less(view: Listing, a: ContainerRow, b: ContainerRow) bool {
+        const ids = mem.order(u8, a.id, b.id);
+        const order = switch (view.sort) {
+            .name => mem.order(u8, a.name orelse "", b.name orelse ""),
+            .image => mem.order(u8, a.image orelse "", b.image orelse ""),
+            .created => std.math.order(a.created_at_ms, b.created_at_ms),
+            .status => mem.order(u8, a.status, b.status),
+            else => ids,
+        };
+        return view.before(order, ids);
+    }
+};
+
+pub fn list(self: *Runtime, view: Listing) !u8 {
     const entries = blk: {
         const lock = try self.guard();
         defer lock.close(self.init.io);
         break :blk try self.scan();
     };
-    mem.sortUnstable(Entry, entries, {}, Entry.byId);
-    var table = Io.Writer.Allocating.init(self.arena);
-    try table.writer.writeAll("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tPID\n");
+    var rows: std.ArrayList(ContainerRow) = .empty;
     for (entries) |entry| {
-        if (!all and !entry.active) continue;
-        try table.writer.print("{s}\t{s}\t{s}\t", .{ entry.id, entry.info.name orelse "-", entry.info.image orelse "--rootfs" });
-        if (entry.pid) |pid| {
-            try table.writer.print("running\t{d}\n", .{pid});
-        } else if (entry.active) {
-            try table.writer.writeAll("starting\t-\n");
-        } else {
-            const s = try self.readStatus(entry.id);
-            try table.writer.writeAll(if (s.state == .created) "created\t-\n" else "exited\t-\n");
+        if ((!view.all and !entry.active) or !view.matches(.id, entry.id) or
+            !view.matches(.name, entry.info.name orelse "") or !view.matches(.image, entry.info.image orelse "--rootfs")) continue;
+        const status = try self.readStatus(entry.id);
+        const paused = entry.active and if (self.dir.access(self.init.io, try self.arena.print("{s}/paused", .{entry.id}), .{})) |_| true else |_| false;
+        const label = @import("control.zig").stateName(entry, status, paused);
+        if (!view.matches(.status, label)) continue;
+        try rows.append(self.arena, .{
+            .id = entry.id,
+            .name = entry.info.name,
+            .image = entry.info.image,
+            .status = label,
+            .pid = entry.pid,
+            .exit_code = status.exit_code,
+            .created_at_ms = entry.info.created_at_ms,
+        });
+    }
+    mem.sortUnstable(ContainerRow, rows.items, view, ContainerRow.less);
+    if (view.format == .json) return files.json(self.init, rows.items);
+    var table = Io.Writer.Allocating.init(self.arena);
+    if (view.format == .table) try table.writer.writeAll("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tPID\n");
+    for (rows.items) |row| {
+        if (view.format == .quiet) {
+            try table.writer.print("{s}\n", .{row.id});
+            continue;
         }
+        // Preserve the original table's exited label for a manual stop.
+        const label = if (mem.eql(u8, row.status, "stopped") and view.filters.items.len == 0) "exited" else row.status;
+        try table.writer.print("{s}\t{s}\t{s}\t{s}\t", .{ row.id, row.name orelse "-", row.image orelse "--rootfs", label });
+        if (row.pid) |pid| try table.writer.print("{d}\n", .{pid}) else try table.writer.writeAll("-\n");
     }
     try Io.File.stdout().writeStreamingAll(self.init.io, table.written());
     return 0;

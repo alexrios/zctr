@@ -22,8 +22,9 @@ const Terminal = @import("terminal.zig");
 const Bytes = []const u8;
 const eq = Options.eq;
 
-pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
-    return launchOptions(init, try Options.parse(init, args, if (create) .create else .run), create, null);
+pub fn launch(init: std.process.Init, args: []const Bytes, create: bool, config_path: ?Bytes) !u8 {
+    const config = try @import("config.zig").load(init, config_path);
+    return launchOptions(init, try Options.configured(init, args, if (create) .create else .run, config), create, null);
 }
 
 pub fn launchOptions(init: std.process.Init, selected: Options, create: bool, result_id: ?*Bytes) !u8 {

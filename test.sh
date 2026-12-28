@@ -3,7 +3,7 @@ engine=$1
 work=$(mktemp -d)
 root="$work/rootfs"
 export XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config"
-export XDG_RUNTIME_DIR="$work/runtime"
+export XDG_RUNTIME_DIR="$work/runtime" XDG_CACHE_HOME="$work/cache"
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$root"/{bin,proc,dev,tmp}
 cp "$(command -v busybox)" "$root/bin/"

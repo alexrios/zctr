@@ -32,7 +32,7 @@ const Opt = struct {
     policy: image.Policy = .missing,
 
     fn parse(init: std.process.Init, args: []const Bytes) !Opt {
-        var opt: Opt = .{};
+        var opt: Opt = .{ .quiet = @import("cli.zig").silent(init) };
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -172,6 +172,7 @@ fn from(self: *Builder, value: Bytes) !void {
     }, &.{}) else blk: {
         var upstream = try image.Store.open(self.init, args[0], self.opt.policy);
         defer upstream.close();
+        upstream.quiet = self.opt.quiet;
         break :blk try upstream.resolve();
     };
     try self.stages.append(self.arena, .{ .name = name, .img = base, .args = inherited });
