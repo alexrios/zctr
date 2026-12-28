@@ -30,7 +30,7 @@ The builder implements a subset of the
 | --- | --- |
 | FROM | Native image, scratch or previous stage. AS names the stage. |
 | RUN | Shell or JSON argv. crun executes the command in a disposable rootless container with pasta or `--network=none`. |
-| COPY | Local paths, final-component globs, directory contents, JSON paths and `--from=STAGE` by name or number. Numeric `--chown` and octal `--chmod`. End a directory destination with a slash. |
+| COPY | Local paths, final-component globs, directory contents, JSON paths and `--from=STAGE` by name or number. Numeric `--chown` and octal `--chmod`. Use a trailing slash to create a new directory. Existing directories and links are resolved inside the image with Linux openat2. Dangling destination links are rejected. |
 | ADD | Local files and directories. Remote sources and automatic archive unpacking are unsupported. |
 | WORKDIR, USER | Absolute or relative working directory, named or numeric user. |
 | ENV, ARG, LABEL | Quoted words, assignments, variable expansion and build-only arguments. Declare an ARG again inside the stage to use a pre-FROM argument. |

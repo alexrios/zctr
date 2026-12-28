@@ -128,6 +128,25 @@ def exercise(root):
         file.write_text("FROM scratch\n" + bad + "\n")
         build(ctx, status=125)
         assert json.loads(z("image", "inspect", "demo"))["digest"] == edited
+    file.write_text("""FROM scratch AS seed
+COPY --chmod=755 busybox /usr/bin/busybox
+RUN ["/usr/bin/busybox","ln","-s","usr/bin","/bin"]
+RUN ["/usr/bin/busybox","ln","-s","/usr/bin","/absolute"]
+FROM seed
+COPY assets/message /bin/data
+COPY --from=seed /usr/bin/busybox /absolute/sh
+COPY assets/message /absolute
+RUN ["/bin/sh","-ec","test -L /bin && test -L /absolute && test -s /usr/bin/data && test -s /usr/bin/message"]
+CMD ["/bin/busybox","cat","/absolute/data"]
+""")
+    (ctx / "assets/message").write_text("inside image")
+    build(ctx, tag="paths")
+    assert z("run", "--rm", "--network=none", "paths") == "inside image"
+    file.write_text("""FROM paths
+RUN ["/bin/busybox","ln","-s","/missing","/dangling"]
+COPY assets/message /dangling/file
+""")
+    assert "InvalidCopyDestination" in build(ctx, tag="invalid", status=125)[1]
     file.write_text(recipe)
     build(ctx, "--target=missing", status=125)
     file.write_text("FROM scratch\nCOPY busybox /bin/busybox\nCMD [\"/bin/busybox\",\"true\"]\n")

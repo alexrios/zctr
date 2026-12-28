@@ -244,9 +244,10 @@ fn step(self: *Builder, line: syntax.Line) !void {
     var source: ?Source = null;
     if (line.op == .COPY or line.op == .ADD) {
         source = try self.copyPlan(stage.*, vars, line);
+        try root.destination(self.init, self.store, base, &source.?.plan);
         if (source.?.from == null) desc = try self.localLayer(source.?.plan);
     }
-    const inputs = if (desc) |d| d.digest else if (source) |src| src.from.?.manifest_digest else "";
+    const inputs = if (desc) |d| d.digest else if (source) |src| try cache.key(arena, .{ .from = src.from.?.manifest_digest, .plan = src.plan }) else "";
     const key = try cache.key(arena, .{
         .parent = base.manifest_digest,
         .op = line.op,

@@ -2,6 +2,7 @@
 //! mounts. A completed RUN is archived only after crun has returned.
 const std = @import("std");
 const Io = std.Io;
+const linux = std.os.linux;
 const Dir = Io.Dir;
 const mem = std.mem;
 const Bytes = []const u8;
@@ -16,11 +17,30 @@ const files = @import("files.zig");
 const Pack = @import("pack.zig");
 const Changes = @import("changes.zig");
 const Context = @import("context.zig");
-const Operation = union(enum) { run, workdir: Bytes, copy: Context.Plan };
+const Operation = union(enum) { run, workdir: Bytes, copy: Context.Plan, destination: Bytes };
+const Destination = struct { path: Bytes, directory: bool };
 
 pub const mime = "application/vnd.oci.image.layer.v1.tar";
 
 pub fn execute(init: std.process.Init, store: *image.Store, base: image.Image, spec_in: Options.Spec, op: Operation) !image.Descriptor {
+    const tar = try inRoot(init, store, base, spec_in, op);
+    defer tar.close(init.io);
+    return store.putFile(mime, tar, image.max_compressed);
+}
+
+pub fn destination(init: std.process.Init, store: *image.Store, base: image.Image, plan: *Context.Plan) !void {
+    if (base.layers.len == 0 or mem.eql(u8, plan.dest, "/")) return;
+    const out = try inRoot(init, store, base, .{ .network = "none" }, .{ .destination = plan.dest });
+    defer out.close(init.io);
+    var buf: [Dir.max_path_bytes * 6 + 64]u8 = undefined;
+    const n = try out.readPositionalAll(init.io, &buf, 0);
+    const result = try std.json.parseFromSliceLeaky(Destination, store.arena, buf[0..n], .{ .allocate = .alloc_always });
+    try files.absolute(result.path);
+    plan.dest = result.path;
+    plan.directory = plan.directory or result.directory;
+}
+
+fn inRoot(init: std.process.Init, store: *image.Store, base: image.Image, spec_in: Options.Spec, op: Operation) !Io.File {
     const io = init.io;
     const arena = store.arena;
     var spec = spec_in;
@@ -47,7 +67,7 @@ pub fn execute(init: std.process.Init, store: *image.Store, base: image.Image, s
     if (layers.file_whiteouts) try argv.append(arena, "--whiteouts");
     for (layers.dirs) |d| try argv.append(arena, try arena.print("{d}", .{d.handle}));
     const tar = try store.temporary();
-    defer tar.close(io);
+    errdefer tar.close(io);
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .dir = bundle.dir },
@@ -57,7 +77,7 @@ pub fn execute(init: std.process.Init, store: *image.Store, base: image.Image, s
         .stderr = .inherit,
     });
     if (!(try child.wait(io)).success()) return error.BuildLayerFailed;
-    return store.putFile(mime, tar, image.max_compressed);
+    return tar;
 }
 
 pub fn pack(init: std.process.Init, args: []const Bytes) !u8 {
@@ -77,6 +97,7 @@ pub fn pack(init: std.process.Init, args: []const Bytes) !u8 {
     const root = try Dir.cwd().openDir(io, overlay.merged, .{ .iterate = true, .follow_symlinks = false });
     defer root.close(io);
     switch (operation) {
+        .destination => |dest| return files.json(init, try resolveDestination(init, root, dest)),
         .copy => |plan| {
             try Context.archive(init, root, null, plan, def.spec, .stdout());
             return 0;
@@ -106,4 +127,50 @@ pub fn pack(init: std.process.Init, args: []const Bytes) !u8 {
     try changes.walk(upper, "", 0);
     try out.finish();
     return 0;
+}
+
+// Resolve existing destination components against the merged image. A COPY
+// to /bin/tool on a merged-/usr image must leave /bin -> usr/bin intact.
+// openat2 anchors absolute links and ".." at the image root. No host paths
+// are opened through a path supplied by the image.
+fn resolveDestination(init: std.process.Init, root: Dir, path: Bytes) !Destination {
+    try files.absolute(path);
+    const arena = init.arena.allocator();
+    const root_path = try root.realPathFileAlloc(init.io, ".", arena);
+    const in_root = 0x10;
+    const no_magiclinks = 0x02;
+    const how = extern struct { flags: u64, mode: u64, resolve: u64 }{
+        .flags = @as(u32, @bitCast(linux.O{ .PATH = true, .CLOEXEC = true })),
+        .mode = 0,
+        .resolve = in_root | no_magiclinks,
+    };
+    var prefix = path;
+    while (true) {
+        const z = try std.posix.toPosixPath(prefix);
+        const rc = linux.syscall4(.openat2, @intCast(root.handle), @intFromPtr(&z), @intFromPtr(&how), @sizeOf(@TypeOf(how)));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .NOENT => {
+                prefix = std.fs.path.dirname(prefix) orelse return error.InvalidCopyDestination;
+                continue;
+            },
+            .NOSYS => return error.Openat2Required,
+            else => return error.InvalidCopyDestination,
+        }
+        const pinned = Dir{ .handle = @intCast(rc) };
+        defer pinned.close(init.io);
+        const directory = (try pinned.stat(init.io)).kind == .directory;
+        var buf: [Dir.max_path_bytes]u8 = undefined;
+        const n = try pinned.realPath(init.io, &buf);
+        const relative = mem.cutPrefix(u8, buf[0..n], root_path) orelse return error.InvalidCopyDestination;
+        if (relative.len != 0 and relative[0] != '/') return error.InvalidCopyDestination;
+        const resolved = if (relative.len == 0) "/" else relative;
+        if (prefix.len == path.len) return .{ .path = try arena.dupe(u8, resolved), .directory = directory };
+        if (!directory) return error.InvalidCopyDestination;
+        const tail = mem.trimStart(u8, path[prefix.len..], "/");
+        const first = if (mem.cutScalar(u8, tail, '/')) |pair| pair[0] else tail;
+        // A dangling symlink must not be replaced by an implicit directory.
+        if (@import("tree.zig").stat(pinned, first)) |_| return error.InvalidCopyDestination else |err| if (err != error.FileNotFound) return err;
+        return .{ .path = try std.fs.path.join(arena, &.{ resolved, tail }), .directory = false };
+    }
 }
