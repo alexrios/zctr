@@ -133,6 +133,12 @@ def exercise(root):
     owned.add(cid)
     service = z("generate", "systemd", cid)
     assert "WantedBy=default.target" in service and "KillMode=mixed" in service
+    unit_path = root / f"zctr-{cid}.service"
+    unit_path.write_text(service + "\n")
+    if shutil.which("systemd-analyze"):
+        verify = subprocess.run(["systemd-analyze", "--user", "verify", str(unit_path)],
+                                env=host_env, capture_output=True, timeout=10, text=True)
+        assert verify.returncode == 0, (verify.returncode, verify.stderr)
     commands = {line.split("=", 1)[0]: shlex.split(line.split("=", 1)[1])
                 for line in service.splitlines() if line.startswith("Exec")}
     assert all(cmd[0] == binary and cmd[-1] == cid for cmd in commands.values())
@@ -144,9 +150,10 @@ def exercise(root):
                 assert inspect(cid)["reason"] == "unit-shutdown"
             else:
                 z("stop", cid)
-            process.wait(timeout=8)
+            assert process.wait(timeout=8) == 0
     subprocess.run(commands["ExecStart"], timeout=5, check=True)
     assert inspect(cid)["state"] == "stopped"
+    exercise_user_manager(root, cid, service)
     z("system", "prune", "--dry-run")
     z("system", "prune")
     assert inspect(cid)["state"] == "stopped"
@@ -161,6 +168,84 @@ def exercise(root):
     remove(cid)
     assert (history.parent / "events.1.jsonl").stat().st_size == 1024 * 1024
     assert history.stat().st_size < 8192
+
+
+host_env = os.environ.copy()
+
+
+def exercise_user_manager(root, cid, service):
+    host_run = host_env.get("XDG_RUNTIME_DIR", "")
+    if (not host_run or not (Path(host_run) / "systemd/private").exists()
+            or not shutil.which("systemctl")
+            or "NoNewPrivs:\t1" in Path("/proc/self/status").read_text()):
+        return
+    probe = subprocess.run(["systemctl", "--user", "show-environment"],
+                           env=host_env, capture_output=True, timeout=5)
+    if probe.returncode != 0:
+        return
+    unit_name = f"zctr-test-{cid[:16]}.service"
+    unit_file = root / unit_name
+    env_lines = "\n".join(
+        f'Environment="XDG_{k}={os.environ["XDG_" + k]}"'
+        for k in ("RUNTIME_DIR", "DATA_HOME", "CACHE_HOME", "CONFIG_HOME")
+    )
+    path_line = f'Environment="PATH={os.environ.get("PATH", "/usr/bin:/bin")}"'
+    injected = service.replace("[Service]\n", f"[Service]\n{env_lines}\n{path_line}\n", 1)
+    unit_file.write_text(injected + "\n")
+
+    def sctl(*args, check=True):
+        res = subprocess.run(["systemctl", "--user", *args], env=host_env,
+                             capture_output=True, timeout=15, text=True)
+        if check and res.returncode != 0:
+            raise AssertionError((args, res.returncode, res.stderr))
+        return res.stdout.strip()
+
+    control_link = Path(host_run) / "systemd/user" / unit_name
+    try:
+        # Reset from the previous manual stop so the unit starts the workload.
+        assert z("start", cid) == cid
+        z("stop", cid)
+        status_path = root / "data/zctr/containers" / cid / "status.json"
+        saved = json.loads(status_path.read_text())
+        saved["reason"] = "unit-shutdown"
+        status_path.write_text(json.dumps(saved))
+
+        sctl("--runtime", "link", str(unit_file))
+        assert control_link.is_symlink()
+        sctl("daemon-reload")
+        sctl("start", unit_name)
+        first = wait(cid, lambda data: data["state"] == "running")["pid"]
+        assert sctl("is-active", unit_name) == "active"
+        assert z("exec", cid, bb, "echo", "managed") == "managed"
+
+        sctl("restart", unit_name)
+        second = wait(cid, lambda data: data["state"] == "running" and data["pid"] != first)["pid"]
+        assert second != first and sctl("is-active", unit_name) == "active"
+
+        sctl("stop", unit_name)
+        assert sctl("is-active", unit_name, check=False) == "inactive"
+        assert sctl("show", "-p", "Result", "--value", unit_name) == "success"
+        assert inspect(cid)["reason"] == "unit-shutdown"
+
+        sctl("start", unit_name)
+        wait(cid, lambda data: data["state"] == "running")
+        z("stop", cid)
+        deadline = time.monotonic() + 6
+        while sctl("is-active", unit_name, check=False) == "active":
+            assert time.monotonic() < deadline
+            time.sleep(.025)
+        assert sctl("show", "-p", "Result", "--value", unit_name) == "success"
+        assert inspect(cid)["state"] == "stopped" and inspect(cid)["reason"] == "stopped"
+        sctl("start", unit_name)
+        assert inspect(cid)["state"] == "stopped"
+    finally:
+        sctl("stop", unit_name, check=False)
+        sctl("--runtime", "disable", unit_name, check=False)
+        if control_link.is_symlink() or control_link.exists():
+            control_link.unlink()
+        sctl("reset-failed", unit_name, check=False)
+        sctl("daemon-reload", check=False)
+    assert not control_link.exists()
 
 
 with tempfile.TemporaryDirectory() as temp:

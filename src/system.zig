@@ -167,7 +167,9 @@ fn unit(init: std.process.Init, args: []const Bytes) !u8 {
     if (eq(args[0], "start")) {
         const status = try runtime.readStatus(entry.id);
         if (def.spec.restart.mode == .@"unless-stopped" and status.state == .stopped and !eq(status.reason orelse "", "unit-shutdown")) return 0;
-        return @import("engine.zig").start(init, entry.id, true);
+        const code = try @import("engine.zig").start(init, entry.id, true);
+        if (code != 0 and (try runtime.readStatus(entry.id)).state == .stopped) return 0;
+        return code;
     }
     if (!eq(args[0], "stop")) return error.Usage;
     if (entry.active) {

@@ -71,16 +71,21 @@ from another machine. No dependency is bundled with the executable.
 
 1. Record `zctr version`, `zctr ps -a`, `zctr images` and `zctr volume ls`.
    Stop managed workloads through their owner, including any enabled user
-   units. Preserve application data with application-aware backups.
+   units (`systemctl --user stop zctr-*.service`). Preserve application
+   data with application-aware backups.
 2. Save the old executable and private configuration. Keep persistent
    definitions, writable layers, volume data and the referenced image cache
    together. Preserve numeric ownership, hard links and extended attributes.
    Some volume contents may belong to subordinate IDs. Keep backups private.
 3. Build and test the new version separately. Replace the executable using
-   the atomic install above. Keep the same XDG paths and user mappings.
+   the atomic install above. Keep the same XDG paths and user mappings. If
+   the installed path changed, regenerate user units and run
+   `systemctl --user daemon-reload`.
 4. Check `zctr config show`, `zctr system info` and `zctr ps -a`. Start
-   one known container and check the application's health and data before
-   resuming the remaining services.
+   one known container (or user unit) and check the application's health
+   and data before resuming the remaining services. Pre-login boot startup
+   after a physical reboot requires `loginctl` lingering configured on the
+   host.
 
 The engine can read older references, layers and raw logs. Legacy runtime-only
 containers lack persistent definitions and cannot be restarted after losing

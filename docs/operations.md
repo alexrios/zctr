@@ -44,17 +44,28 @@ manager starts, generate a user unit and review it before installation.
 ```sh
 zctr generate systemd web > zctr-web.service
 systemd-analyze --user verify ./zctr-web.service
+mkdir -p "$HOME/.config/systemd/user"
+install -m 0644 ./zctr-web.service "$HOME/.config/systemd/user/zctr-web.service"
+systemctl --user daemon-reload
+systemctl --user enable --now zctr-web.service
 ```
 
 Generate from the installed binary. The unit pins its absolute path and
 the full container ID. The user manager must have the same XDG paths
 and access to the runtime tools. Stop the existing container before
-starting the unit. Installation under `~/.config/systemd/user/` and
-enabling it with `systemctl --user` are optional operator actions.
+starting the unit. Explicit stops through `systemctl --user stop` or
+`zctr stop` exit with status 0 so the unit reaches `inactive` cleanly,
+while workload crashes propagate their nonzero exit code. To remove the
+service, run `systemctl --user disable --now zctr-web.service`, delete
+the unit file and reload the user manager.
+
 Starting at boot before login depends on an existing user manager,
-for example through administrator-configured lingering. zctr changes
-no login settings. An `unless-stopped` unit skips a container previously
-stopped through the CLI. Use `zctr start` to resume it.
+for example through administrator-configured lingering
+(`loginctl enable-linger`). zctr changes no login settings. Verifying
+pre-login activation, fresh `/run/user/$UID` creation by `systemd-logind`
+and OverlayFS recovery across a power cycle requires a physical host
+reboot. An `unless-stopped` unit skips a container previously stopped
+through the CLI. Use `zctr start` to resume it.
 
 ## History and storage
 
