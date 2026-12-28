@@ -99,8 +99,10 @@ the exit code. Inspect timestamps are Unix milliseconds.
 Created, detached and named image containers keep definitions and writable
 state in `$XDG_DATA_HOME/zctr/containers` (default `~/.local/share/zctr/containers`).
 Unnamed foreground runs and foreground `--rootfs` runs retain the original
-ephemeral behavior. `--rm` always selects ephemeral storage. A subsequent
-lifecycle command reconciles naturally exited detached `--rm` containers.
+ephemeral behavior. `--rm` always selects ephemeral storage. The supervisor removes
+detached `--rm` containers at exit. An existing waiter keeps the exit code.
+Later commands reconcile interrupted cleanup. A lock on each persistent
+container directory prevents simultaneous use across runtime directories.
 Runtime bundles and logs live under `$XDG_RUNTIME_DIR/zctr/containers` or the
 private fallback `/tmp/zctr-runtime-UID/containers`. An intact persistent
 definition can restart after runtime storage is lost. The log files cannot

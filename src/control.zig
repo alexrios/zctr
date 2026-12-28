@@ -25,19 +25,13 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     }
     if (pos + 1 != args.len) return error.Usage;
     const target = args[pos];
+    if (eq(cmd, "wait")) return wait(&runtime, target);
     const entry = try runtime.lookup(target);
     const path = try std.fs.path.join(arena, &.{ runtime.path, entry.id });
     if (eq(cmd, "restart")) {
         if (entry.info.auto_remove) return error.AutoRemoveContainer;
         if (entry.active) try runtime.stop(entry, entry.info.stop_timeout);
         return engine.start(init, entry.id, false);
-    }
-    if (eq(cmd, "wait")) {
-        const dir = try runtime.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
-        defer dir.close(io);
-        while (try runtime.active(dir, entry.id)) try Io.sleep(io, .fromMilliseconds(20), .awake);
-        const s = try runtime.readStatus(entry.id);
-        return files.stdout(init, "{d}\n", .{s.exit_code orelse return error.ExitCodeUnavailable});
     }
     const pause_file = try arena.print("{s}/paused", .{entry.id});
     const paused = entry.active and if (runtime.dir.access(io, pause_file, .{})) |_| true else |_| false;
@@ -90,4 +84,30 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         if (stop) try files.atomic(io, runtime.dir, pause_file, "") else try runtime.dir.deleteFile(io, pause_file);
     } else try Runtime.send(fd, @fromBackingInt(@intCast(sig)));
     return files.stdout(init, "{s}\n", .{entry.id});
+}
+
+fn wait(runtime: *Runtime, target: Bytes) !u8 {
+    const io = runtime.init.io;
+    const lock = try runtime.guard();
+    var held = true;
+    defer if (held) lock.close(io);
+    const entry = try runtime.lookupLocked(target);
+    const dir = try runtime.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    // Pin the exit byte so an already waiting client survives --rm.
+    const exit = if (entry.info.auto_remove) try dir.openFile(io, "exit", .{ .follow_symlinks = false }) else null;
+    defer if (exit) |file| file.close(io);
+    lock.close(io);
+    held = false;
+    while (runtime.active(dir, entry.id) catch |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    }) try Io.sleep(io, .fromMilliseconds(20), .awake);
+    if (exit) |file| {
+        var result: [1]u8 = undefined;
+        if (try file.readPositionalAll(io, &result, 0) != 1) return error.ExitCodeUnavailable;
+        return files.stdout(runtime.init, "{d}\n", .{result[0]});
+    }
+    const s = try runtime.readStatus(entry.id);
+    return files.stdout(runtime.init, "{d}\n", .{s.exit_code orelse return error.ExitCodeUnavailable});
 }

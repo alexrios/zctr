@@ -1,5 +1,5 @@
-//! Per-user runtime bundles. The foreground crun process holds the liveness
-//! lock and the image lease even when the CLI has detached.
+//! Runtime bundles are disposable. The supervisor locks the persistent
+//! directory across UID sessions, including while waiting on crun.
 const std = @import("std");
 const linux = std.os.linux;
 const volumes = @import("volumes.zig");
@@ -143,6 +143,7 @@ fn restore(self: *Runtime) !void {
                 error.FileNotFound => continue,
                 else => return e,
             };
+            if (try self.locked(id)) return error.ActiveInAnotherSession;
             const path = try std.fs.path.join(self.arena, &.{ self.path, id });
             if (!mem.eql(u8, path, def.bundle)) {
                 if (Dir.cwd().openDir(io, def.bundle, .{ .follow_symlinks = false }) catch |e| switch (e) {
@@ -203,11 +204,11 @@ pub fn create(self: *Runtime, info: Info) !Bundle {
     errdefer self.dir.deleteTree(io, id) catch {};
     const dir = try self.dir.openDir(io, id, .{ .follow_symlinks = false });
     errdefer dir.close(io);
-    var tmp = try dir.createFileAtomic(io, "info.json", .{});
+    var tmp = try dir.createFileAtomic(io, "info.json", .{ .permissions = .fromMode(0o600) });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, try std.json.Stringify.valueAlloc(self.arena, info, .{}));
     try tmp.link(io);
-    const live = try dir.openFile(io, "info.json", .{ .lock = .exclusive });
+    const live = try self.lockContainer(id);
     return .{ .id = id, .path = path, .dir = dir, .live = live, .info = info };
 }
 
@@ -269,11 +270,36 @@ pub fn hasWorkload(io: Io, arena: mem.Allocator, path: Bytes) !bool {
     return try state(io, arena, path) != null;
 }
 
+pub fn lockContainer(self: *Runtime, id: Bytes) !Io.File {
+    return self.data.openFile(self.init.io, id, .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.WouldBlock => error.ContainerBusy,
+        else => err,
+    };
+}
+
+fn locked(self: *Runtime, id: Bytes) !bool {
+    const owner = self.data.openFile(self.init.io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false, // Older runtime-only records.
+        else => return err,
+    };
+    defer owner.close(self.init.io);
+    return !try owner.tryLock(self.init.io, .shared);
+}
+
 pub fn active(self: *Runtime, dir: Dir, id: Bytes) !bool {
     const file = try dir.openFile(self.init.io, "info.json", .{ .follow_symlinks = false });
     defer file.close(self.init.io);
     if (!try file.tryLock(self.init.io, .shared)) return true;
-    return hasWorkload(self.init.io, self.arena, try std.fs.path.join(self.arena, &.{ self.path, id }));
+    const path = try std.fs.path.join(self.arena, &.{ self.path, id });
+    if (try self.locked(id)) {
+        const def = self.definition(id) catch |err| switch (err) {
+            error.FileNotFound => return true, // A name is reserved during creation.
+            else => return err,
+        };
+        if (!mem.eql(u8, def.bundle, path)) return error.ActiveInAnotherSession;
+        return true;
+    }
+    return hasWorkload(self.init.io, self.arena, path);
 }
 
 // The directory guard serializes name reservations and removal. No guard is
@@ -293,6 +319,14 @@ pub fn scan(self: *Runtime) ![]Entry {
             else => return err,
         };
         const id = try self.arena.dupe(u8, item.name);
+        if (info.created_at_ms != 0) self.data.access(io, id, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                // An earlier session removed the definition.
+                if (!try self.active(dir, id)) try self.dir.deleteTree(io, id);
+                continue;
+            },
+            else => return err,
+        };
         const live = try self.active(dir, id);
         const new_name = self.data.readFileAlloc(io, try self.arena.print("{s}/name", .{id}), self.arena, .limited(63)) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -336,19 +370,25 @@ pub fn claim(self: *Runtime, target: Bytes) !Bundle {
     defer lock.close(io);
     const entry = try self.lookupLocked(target);
     if (entry.active) return error.ContainerRunning;
-    _ = self.definition(entry.id) catch |err| switch (err) {
+    var def = self.definition(entry.id) catch |err| switch (err) {
         error.FileNotFound => return error.LegacyContainerNotRestartable,
         else => return err,
     };
     const dir = try self.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
     errdefer dir.close(io);
-    const live = try dir.openFile(io, "info.json", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
+    const live = try self.lockContainer(entry.id);
     errdefer live.close(io);
+    const path = try std.fs.path.join(self.arena, &.{ self.path, entry.id });
+    if (!mem.eql(u8, def.bundle, path)) {
+        if (try hasWorkload(io, self.arena, def.bundle)) return error.ActiveInAnotherSession;
+        def.bundle = path;
+        try files.write(self.init, self.data, try self.arena.print("{s}/definition.json", .{entry.id}), def);
+    }
     for ([_]Bytes{ "pid", "runtime.log", "stop.request", "paused", "input", "winsize", "pasta.pid" }) |file| {
         dir.deleteFile(io, file) catch |err| if (err != error.FileNotFound) return err;
     }
     try dir.deleteTree(io, "state");
-    return .{ .dir = dir, .id = entry.id, .live = live, .info = entry.info, .path = try std.fs.path.join(self.arena, &.{ self.path, entry.id }) };
+    return .{ .dir = dir, .id = entry.id, .live = live, .info = entry.info, .path = path };
 }
 
 pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
@@ -394,6 +434,18 @@ fn remove(self: *Runtime, id: Bytes, info: Info) !void {
     defer dir.close(self.init.io);
     if (try self.active(dir, id)) return error.ContainerRunning;
     try self.erase(id, info);
+}
+
+// Wait for the launcher to observe the pid file before removing a short
+// detached run. The supervisor still owns the persistent container lock.
+pub fn finishTemporary(self: *Runtime, id: Bytes, info: Info) !void {
+    const io = self.init.io;
+    const startup = try Dir.cwd().openFile(io, ".", .{ .lock = .shared });
+    defer startup.close(io);
+    const lock = try self.guard();
+    defer lock.close(io);
+    const path = try std.fs.path.join(self.arena, &.{ self.path, id });
+    if (!try hasWorkload(io, self.arena, path)) try self.erase(id, info);
 }
 
 fn erase(self: *Runtime, id: Bytes, info: Info) !void {

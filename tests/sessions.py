@@ -135,7 +135,30 @@ def check():
     assert inspect()["pid"] != state["pid"]
     command("stop", "-t", "0", cid)
     assert inspect()["state"] == "stopped"
-    command("rm", cid)
+    # Claim the same persistent directory from two independent runtime roots.
+    other = dict(os.environ, XDG_RUNTIME_DIR=str(temp / "other-runtime"))
+    def alternate(*args, status=0):
+        p = subprocess.run([binary, *args], text=True, capture_output=True, timeout=10, env=other)
+        assert p.returncode == status, (args, p.returncode, p.stderr)
+        return p.stdout if not status else p.stderr
+    assert json.loads(alternate("inspect", cid))["state"] == "stopped"
+    command("start", cid)
+    assert "ActiveInAnotherSession" in alternate("start", cid, status=125)
+    assert "ActiveInAnotherSession" in alternate("rm", "-f", cid, status=125)
+    assert inspect()["state"] == "running"
+    command("stop", "-t", "0", cid)
+    assert alternate("start", cid).strip() == cid
+    alternate("stop", "-t", "0", cid)
+    alternate("rm", cid)
+    assert cid not in command("ps", "-a")
+    # A detached --rm run cleans its own files without a subsequent ps/gc.
+    once = command("run", "-d", "--rm", *local, "/bin/sh", "-c", "sleep .4; exit 23")
+    assert command("wait", once) == "23"
+    deadline = time.monotonic() + 3
+    while (temp / "runtime/zctr/containers" / once).exists():
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+    assert not (temp / "data/zctr/containers" / once).exists()
     shell = command("run", "-dit", "--name", "shell", *local, "/bin/sh")
     interactive("attach", shell, detach=True)
     assert command("exec", shell, "/bin/busybox", "echo", "alive") == "alive"

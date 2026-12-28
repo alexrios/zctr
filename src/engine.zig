@@ -97,9 +97,16 @@ fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Laye
     const arena = runtime.arena;
     var argv: std.ArrayList(Bytes) = .empty;
     try argv.appendSlice(arena, &.{ "/proc/self/exe", "__watch", if (detached) "detached" else "foreground" });
+    try argv.append(arena, try arena.print("{d}", .{if (layers) |l| l.lease.handle else @as(linux.fd_t, -1)}));
     if (layers) |l| {
         if (l.file_whiteouts) try argv.append(arena, "--whiteouts");
         for (l.dirs) |d| try argv.append(arena, try arena.print("{d}", .{d.handle}));
+    }
+    const startup = try bundle.dir.openFile(io, ".", .{ .lock = .exclusive });
+    defer startup.close(io);
+    if (bundle.info.auto_remove) {
+        const exit = try bundle.dir.createFile(io, "exit", .{ .permissions = .fromMode(0o600) });
+        exit.close(io);
     }
     const log = try bundle.dir.createFile(io, "runtime.log", .{ .permissions = .fromMode(0o600) });
     defer log.close(io);
@@ -116,7 +123,6 @@ fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Laye
         if (!try runtime.started(bundle, child)) return error.ContainerStartFailed;
         return files.stdout(init, "{s}\n", .{bundle.id});
     }
-    // Only the supervisor keeps the live lock during a foreground wait.
     const result = try Terminal.wait(io, &child);
     if (try Runtime.readPid(io, bundle.dir) == null) return error.ContainerStartFailed;
     return result;
@@ -152,8 +158,23 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     }
     if (detached and linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
+    if (args.len < 3) return error.InvalidBundle;
+    const lease = try std.fmt.parseInt(linux.fd_t, args[2], 10);
+    const result = try supervise(init, &runtime, id, def, args, detached);
+    if (def.info.auto_remove and detached and try Runtime.readPid(io, .cwd()) != null) {
+        if (lease >= 3) _ = linux.close(lease);
+        runtime.finishTemporary(id, def.info) catch |err| {
+            std.debug.print("zctr: cleanup: {s}\n", .{@errorName(err)});
+        };
+    }
+    return result;
+}
+
+fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.Definition, args: []const Bytes, detached: bool) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
     var dirs: std.ArrayList(Dir) = .empty;
-    for (args[2..]) |arg| {
+    for (args[3..]) |arg| {
         if (eq(arg, "--whiteouts")) continue;
         const fd = try std.fmt.parseInt(linux.fd_t, arg, 10);
         if (fd < 3) return error.InvalidLayerHandle;
@@ -166,7 +187,7 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     var gate = try network.Gate.open(eq(def.spec.network, "pasta"));
     defer gate.close();
     try command.appendSlice(arena, &.{ args[1], try arena.print("{d}", .{gate.child}) });
-    try command.appendSlice(arena, args[2..]);
+    try command.appendSlice(arena, args[3..]);
     const log = if (detached) try Log.open(init, .cwd(), def.info.log orelse Log.Config{}, if (Dir.cwd().access(io, "log.pos", .{})) |_| .reopen else |_| .create) else null;
     defer if (log) |l| l.close(io);
     var pty = if (def.spec.tty and (detached or !Terminal.isTty())) try Terminal.Pty.create() else null;
@@ -202,6 +223,11 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     status.oom_killed = if (group) |g| g.oom() else false;
     status.reason = if (status.oom_killed) "oom" else if (!started) "start-failed" else if (stopped) "stopped" else if (result >= 128) "signal" else "exited";
     try runtime.setStatus(id, status);
+    if (def.info.auto_remove) {
+        const exit = try Dir.cwd().openFile(io, "exit", .{ .mode = .write_only, .follow_symlinks = false });
+        defer exit.close(io);
+        try exit.writePositionalAll(io, &.{result}, 0);
+    }
     if (!started and detached) {
         var buf: [4096]u8 = undefined;
         const detail = Dir.cwd().readFile(io, "crun.log", &buf) catch "";
