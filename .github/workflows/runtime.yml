@@ -1,0 +1,40 @@
+name: Native rootless smoke tests
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.11.6
+          cache: false
+      - name: Verify user namespaces and prepare local runtime tools
+        run: |
+          unshare --user --map-root-user --mount --net true
+          deps=$(mktemp -d "$RUNNER_TEMP/zctr.XXXXXXXX")
+          (
+            cd "$deps"
+            apt-get download busybox-static crun libyajl2
+            for deb in ./*.deb; do dpkg-deb --extract "$deb" .; done
+          )
+          echo "$deps/usr/bin" >> "$GITHUB_PATH"
+          echo "$deps/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$deps/usr/lib/$(gcc -dumpmachine)" >> "$GITHUB_ENV"
+      - name: Run rootfs and OCI image workloads
+        run: |
+          uname -m
+          crun --version
+          setpriv --no-new-privs mise run test-runtime

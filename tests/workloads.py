@@ -115,12 +115,16 @@ def database(temp):
 
 def limits():
     with container("limited", "--memory", "256m", "--cpus", "0.5", "--pids-limit", "128",
+                   "--memory-swap", "384m", "--cpu-shares", "1024",
                    "--ulimit", "nofile=1024:1024", "alpine", "sleep", "300") as cid:
         pid = inspect(cid)["pid"]
         path = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
         assert path.parent.name == "zctr-" + cid
         effective = [(path / f).read_text().strip() for f in ("memory.max", "cpu.max", "pids.max")]
         assert effective == ["268435456", "50000 100000", "128"], effective
+        assert (path / "memory.swap.max").read_text().strip() == "134217728"
+        assert (path / "cpu.weight").read_text().strip() == "39"
+        cpuset = "cpuset" in (path.parent / "cgroup.controllers").read_text().split()
         assert cli("exec", cid, "sh", "-c", "ulimit -n") == "1024"
         assert cli("exec", cid, "cat", "/proc/self/cgroup").endswith("/" + path.parent.name + "/payload")
         assert json.loads(cli("stats", "--json", cid))["pids"] == 1
@@ -130,6 +134,16 @@ def limits():
         cli("unpause", cid)
         assert "frozen 0" in (path / "cgroup.events").read_text()
     assert not path.parent.exists()
+    core = str(min(os.sched_getaffinity(0)))
+    if cpuset:
+        with container("pinned", "--network=none", "--cpuset-cpus", core, "alpine", "sleep", "30") as cid:
+            assert os.sched_getaffinity(inspect(cid)["pid"]) == {int(core)}
+        print("D: effective CPU affinity verified", flush=True)
+    else:
+        result = subprocess.run([binary, "run", "--rm", "--network=none", "--pull=never",
+                                 "--cpuset-cpus", core, "alpine", "true"], capture_output=True, timeout=15)
+        assert result.returncode == 125 and b"CpuSetControllerNotDelegated" in result.stderr
+        print("D: cpuset unavailable, verified explicit rejection", flush=True)
     with container("bounded", "--network=none", "--memory=16m", "--memory-swap=16m",
                    "alpine", "sh", "-c", "exec head -c 33554432 /dev/zero >/tmp/body") as cid:
         assert cli("wait", cid) == "137"

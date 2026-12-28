@@ -42,3 +42,10 @@ run = "python3 tests/compare_rootless.py zig-out/bin/zctr"
 [tasks.test-release]
 depends = ["release"]
 run = "bash tests/release.sh"
+
+[tasks.test-runtime]
+depends = ["build"]
+run = [
+    "bash test.sh zig-out/bin/zctr",
+    "python3 tests/distribution.py zig-out/bin/zctr",
+]
