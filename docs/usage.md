@@ -7,7 +7,7 @@ All commands reject UID 0. There is no privileged fallback.
 ## Run Alpine
 
 Use a regular Linux account with unprivileged user namespaces, kernel
-OverlayFS with `userxattr` support, system CA certificates and crun on PATH.
+OverlayFS with `userxattr` support, system CA certificates, libarchive.so.13 and crun on PATH.
 Images with deletions also need a cache filesystem with user extended
 attributes and a kernel that recognizes OverlayFS whiteout attributes.
 For layers with file whiteouts, zctr tests the kernel's behavior in the
@@ -284,9 +284,10 @@ engine does not verify publisher signatures or apply a seccomp profile.
 - Image files belong to the calling user. The engine maps only the caller's
   UID and primary GID and rejects images requesting a non-root user.
   Supplementary groups can appear as unmapped IDs.
-- The extractor handles regular files, directories and symbolic links.
-  Hard links and device entries are unsupported. It strips setuid and
-  setgid bits and does not restore extended attributes from archives.
+- The extractor supports files, directories, symlinks and hard links to
+  earlier regular files in the same layer. It restores user attributes on
+  files and directories except the reserved `user.overlay.*` namespace.
+  Device entries are rejected. Setuid and setgid bits are stripped.
 - `/tmp` and `/dev` are separate private tmpfs mounts. The container
   has a private network namespace with no external connectivity.
   Registry downloads use the host network before startup.

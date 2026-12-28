@@ -132,6 +132,33 @@ def test_shared_layers(ref, base, upper):
     assert tree_state(layers / base_key / "rootfs") == snapshot
 
 
+def test_link_attributes(base):
+    def linked(target):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            data = b"shared-hardlink"
+            item = tarfile.TarInfo("var/source")
+            item.mode, item.size = 0o4755, len(data)
+            item.pax_headers = {"SCHILY.xattr.user.comment": "fixture",
+                                "SCHILY.xattr.user.overlay.opaque": "y"}
+            archive.addfile(item, io.BytesIO(data))
+            alias = tarfile.TarInfo("var/alias")
+            alias.type, alias.linkname = tarfile.LNKTYPE, target
+            archive.addfile(alias)
+        data = buf.getvalue()
+        return blob(data, "application/vnd.oci.image.layer.v1.tar"), digest(data)
+
+    link = linked("var/source")
+    assert run(image(base, link), "/bin/busybox cat /var/alias") == "shared-hardlink"
+    path = layers / link[1][7:] / "rootfs/var"
+    assert (path / "source").samefile(path / "alias")
+    assert (path / "source").stat().st_mode & 0o7777 == 0o755
+    assert os.getxattr(path / "source", "user.comment") == b"fixture"
+    assert "user.overlay.opaque" not in os.listxattr(path / "source")
+    for target in ("/outside", "../outside", "var/../../outside"):
+        run(image(base, linked(target)), error="UnsafeLayerPath")
+
+
 def test_layer_limit(base):
     # Even at the layer limit, the mount options must fit in a kernel page.
     chain = [base] + [layer({f"work/file-{i}": b"x", "work/top": str(i).encode()}) for i in range(1, 128)]
@@ -210,6 +237,7 @@ with tempfile.TemporaryDirectory() as cache:
     assert run(ref, 'test ! -e old && test ! -e /remove && test ! -e .wh..wh..opq && '
                     'test -f new && /bin/busybox cat /alias') == "upper"
     test_overlay(ref)
+    test_link_attributes(base)
     test_layer_limit(base)
     if shutil.which("zstd"):
         raw = (blobs / upper[0]["digest"][7:]).read_bytes()

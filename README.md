@@ -14,7 +14,7 @@ mise run build
 ./zig-out/bin/zctr run --rm alpine cat /etc/alpine-release
 ```
 
-Requires an unprivileged Linux account, user namespaces, OverlayFS and crun.
+Requires an unprivileged Linux account, user namespaces, OverlayFS, crun and libarchive.so.13.
 
 ## Still to cover
 

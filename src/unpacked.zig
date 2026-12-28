@@ -152,7 +152,9 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
     try dir.deleteFile(io, "layer.tar");
     const content = try layer.decode(store, desc, tar, limit);
     try content.check(id, null);
-    const whiteouts = try layer.extract(io, root, tar);
+    const owners = try dir.createFile(io, "owners", .{ .exclusive = true });
+    defer owners.close(io);
+    const whiteouts = try layer.extract(io, root, tar, owners);
     const info = Info{
         .diff_id = id,
         .size = content.size,
