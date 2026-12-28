@@ -183,9 +183,12 @@ The supervisor creates a private cgroup v2 subtree in the delegated user
 session. It sets and reads back requested limits before starting crun.
 `--memory-swap` specifies memory plus swap and requires `--memory`.
 Equal values disable swap. Use `-1` for unlimited swap.
-`--cpu-shares` selects relative weight and `--cpuset-cpus` requests a
-CPU list such as `0-1,4`. The CPUs must be effective in the delegated
-subtree. The test machine has no delegated cpuset controller.
+`--cpu-shares` selects relative weight, `--cpuset-cpus` requests a CPU
+list such as `0-1,4` and `--cpuset-mems` requests NUMA memory nodes.
+Requested sets are canonicalized and must match `cpuset.cpus.effective`
+and `cpuset.mems.effective` in the delegated subtree. Delegating `cpuset`
+to unprivileged sessions requires `Delegate=cpu cpuset memory pids` on
+the host's `user@.service`; the test machine delegates `cpu memory pids`.
 Without delegation, plain runs remain available. Limits, freeze, stats
 and top report missing prerequisites. `inspect` includes exit reason,
 OOM state and requested limits. `stats` is a point-in-time sample.

@@ -136,13 +136,23 @@ def limits():
     assert not path.parent.exists()
     core = str(min(os.sched_getaffinity(0)))
     if cpuset:
-        with container("pinned", "--network=none", "--cpuset-cpus", core, "alpine", "sleep", "30") as cid:
-            assert os.sched_getaffinity(inspect(cid)["pid"]) == {int(core)}
-        print("D: effective CPU affinity verified", flush=True)
+        node = (path.parent.parent / "cpuset.mems.effective").read_text().strip().split(",")[0].split("-")[0]
+        with container("pinned", "--network=none", "--cpuset-cpus", f"{core},{core}",
+                       "--cpuset-mems", node, "alpine", "sleep", "30") as cid:
+            pinned_pid = inspect(cid)["pid"]
+            pinned_cg = Path("/sys/fs/cgroup" + Path(f"/proc/{pinned_pid}/cgroup").read_text().strip().split("::")[1])
+            assert (pinned_cg / "cpuset.cpus").read_text().strip() == core
+            assert (pinned_cg / "cpuset.mems").read_text().strip() == node
+            assert os.sched_getaffinity(pinned_pid) == {int(core)}
+        bad = subprocess.run([binary, "run", "--rm", "--network=none", "--pull=never",
+                              "--cpuset-cpus", "4095", "alpine", "true"], capture_output=True, timeout=15)
+        assert bad.returncode == 125
+        print("D: effective CPU and memory-node affinity verified", flush=True)
     else:
-        result = subprocess.run([binary, "run", "--rm", "--network=none", "--pull=never",
-                                 "--cpuset-cpus", core, "alpine", "true"], capture_output=True, timeout=15)
-        assert result.returncode == 125 and b"CpuSetControllerNotDelegated" in result.stderr
+        for flag, val in (("--cpuset-cpus", core), ("--cpuset-mems", "0")):
+            result = subprocess.run([binary, "run", "--rm", "--network=none", "--pull=never",
+                                     flag, val, "alpine", "true"], capture_output=True, timeout=15)
+            assert result.returncode == 125 and b"CpuSetControllerNotDelegated" in result.stderr
         print("D: cpuset unavailable, verified explicit rejection", flush=True)
     with container("bounded", "--network=none", "--memory=16m", "--memory-swap=16m",
                    "alpine", "sh", "-c", "exec head -c 33554432 /dev/zero >/tmp/body") as cid:

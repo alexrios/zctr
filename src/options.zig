@@ -151,7 +151,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             opt.user = v;
         } else if (mode == .exec) {
             return error.Usage;
-        } else if (try opt.spec.limits.parse(args, &pos)) {
+        } else if (try opt.spec.limits.parse(arena, args, &pos)) {
             continue;
         } else if (try value(args, &pos, "--ulimit")) |v| {
             const limit = try cg.Limit.parse(arena, v);

@@ -45,13 +45,15 @@ pub const Limits = struct {
     cpu_quota: ?u64 = null,
     cpu_shares: ?u32 = null,
     cpuset: ?Bytes = null,
+    cpuset_mems: ?Bytes = null,
     pids: ?u32 = null,
 
     pub fn requested(self: Limits) bool {
-        return self.memory != null or self.memory_swap != null or self.cpu_quota != null or self.cpu_shares != null or self.cpuset != null or self.pids != null;
+        return self.memory != null or self.memory_swap != null or self.cpu_quota != null or
+            self.cpu_shares != null or self.cpuset != null or self.cpuset_mems != null or self.pids != null;
     }
 
-    pub fn parse(self: *Limits, args: []const Bytes, pos: *usize) !bool {
+    pub fn parse(self: *Limits, arena: mem.Allocator, args: []const Bytes, pos: *usize) !bool {
         if (try Options.value(args, pos, "--memory") orelse try Options.value(args, pos, "-m")) |v| {
             self.memory = try bytes(v);
         } else if (try Options.value(args, pos, "--memory-swap")) |v| {
@@ -65,8 +67,9 @@ pub const Limits = struct {
             if (n < 2 or n > 262144) return error.InvalidCpuShares;
             self.cpu_shares = n;
         } else if (try Options.value(args, pos, "--cpuset-cpus")) |v| {
-            if (v.len == 0 or v.len > 4096 or mem.findNone(u8, v, "0123456789,-") != null) return error.InvalidCpuSet;
-            self.cpuset = v;
+            self.cpuset = try parseList(arena, v);
+        } else if (try Options.value(args, pos, "--cpuset-mems")) |v| {
+            self.cpuset_mems = try parseList(arena, v);
         } else if (try Options.value(args, pos, "--pids-limit")) |v| {
             const n = std.fmt.parseInt(u32, v, 10) catch return error.InvalidPidsLimit;
             if (n == 0) return error.InvalidPidsLimit;
@@ -89,22 +92,70 @@ pub const Limits = struct {
     }
 
     fn apply(self: Limits, init: std.process.Init, dir: Dir) !void {
-        const arena = init.arena.allocator();
-        if (self.memory) |bytes_max| try set(init.io, dir, "memory.max", try arena.print("{d}", .{bytes_max}));
+        try self.applyIo(init.arena.allocator(), init.io, dir);
+    }
+
+    fn applyIo(self: Limits, arena: mem.Allocator, io: Io, dir: Dir) !void {
+        if (self.memory) |bytes_max| try set(io, dir, "memory.max", try arena.print("{d}", .{bytes_max}));
         if (self.memory_swap) |total| {
             const value = if (total == -1) "max" else try arena.print("{d}", .{@as(u64, @intCast(total)) - self.memory.?});
-            try set(init.io, dir, "memory.swap.max", value);
+            try set(io, dir, "memory.swap.max", value);
         }
-        if (self.cpu_quota) |quota| try set(init.io, dir, "cpu.max", try arena.print("{d} 100000", .{quota}));
-        if (self.cpu_shares) |shares| try set(init.io, dir, "cpu.weight", try arena.print("{d}", .{1 + @as(u64, shares - 2) * 9999 / 262142}));
+        if (self.cpu_quota) |quota| try set(io, dir, "cpu.max", try arena.print("{d} 100000", .{quota}));
+        if (self.cpu_shares) |shares| try set(io, dir, "cpu.weight", try arena.print("{d}", .{1 + @as(u64, shares - 2) * 9999 / 262142}));
         if (self.cpuset) |cores| {
-            try set(init.io, dir, "cpuset.cpus", cores);
+            try set(io, dir, "cpuset.cpus", cores);
             var buf: [8192]u8 = undefined;
-            if (!eq(try read(init.io, dir, "cpuset.cpus.effective", &buf), cores)) return error.CpuSetNotEffective;
+            if (!eq(try read(io, dir, "cpuset.cpus.effective", &buf), cores)) return error.CpuSetNotEffective;
         }
-        if (self.pids) |pids| try set(init.io, dir, "pids.max", try arena.print("{d}", .{pids}));
+        if (self.cpuset_mems) |nodes| {
+            try set(io, dir, "cpuset.mems", nodes);
+            var buf: [8192]u8 = undefined;
+            if (!eq(try read(io, dir, "cpuset.mems.effective", &buf), nodes)) return error.CpuSetNotEffective;
+        }
+        if (self.pids) |pids| try set(io, dir, "pids.max", try arena.print("{d}", .{pids}));
     }
 };
+
+const set_capacity: u32 = 4096;
+
+// Linux cgroup v2 rewrites cpuset.cpus and cpuset.mems into canonical sorted
+// ranges (for example, "0,1" becomes "0-1"). Normalize upfront so read-back
+// verification matches kernel output while rejecting malformed ranges early.
+pub fn parseList(arena: mem.Allocator, raw: Bytes) !Bytes {
+    std.debug.assert(set_capacity == 4096);
+    if (raw.len == 0 or raw.len > 4096) return error.InvalidCpuSet;
+    var bits: std.StaticBitSet(set_capacity) = .empty;
+    var parts = mem.splitScalar(u8, raw, ',');
+    var segments: u32 = 0;
+    while (parts.next()) |part| : (segments += 1) {
+        if (part.len == 0 or segments >= set_capacity) return error.InvalidCpuSet;
+        const range = mem.cutScalar(u8, part, '-');
+        const first = std.fmt.parseInt(u16, if (range) |r| r[0] else part, 10) catch return error.InvalidCpuSet;
+        const last = if (range) |r| (std.fmt.parseInt(u16, r[1], 10) catch return error.InvalidCpuSet) else first;
+        if (first > last or last >= set_capacity) return error.InvalidCpuSet;
+        bits.setRangeValue(.{ .start = first, .end = @as(usize, last) + 1 }, true);
+    }
+    var out = Io.Writer.Allocating.init(arena);
+    var index: u32 = 0;
+    while (index < set_capacity) {
+        if (!bits.isSet(index)) {
+            index += 1;
+            continue;
+        }
+        var end = index;
+        while (end + 1 < set_capacity and bits.isSet(end + 1)) : (end += 1) {}
+        if (out.written().len > 0) try out.writer.writeByte(',');
+        if (index == end) {
+            try out.writer.print("{d}", .{index});
+        } else {
+            try out.writer.print("{d}-{d}", .{ index, end });
+        }
+        index = end + 1;
+    }
+    std.debug.assert(out.written().len > 0);
+    return out.written();
+}
 
 fn read(io: Io, dir: Dir, name: Bytes, buf: []u8) !Bytes {
     const f = try dir.openFile(io, name, .{ .follow_symlinks = false });
@@ -188,7 +239,7 @@ pub const Group = struct {
             } else false;
             if (exists) {
                 try controls.writer.print("+{s} ", .{name});
-            } else if (eq(name, "cpuset") and limits.cpuset != null) return error.CpuSetControllerNotDelegated else if (eq(name, "cpu") and (limits.cpu_shares != null or limits.cpu_quota != null)) return error.CpuControllerNotDelegated else if (eq(name, "memory") and limits.memory != null) return error.MemoryControllerNotDelegated else if (eq(name, "pids") and limits.pids != null) return error.PidsControllerNotDelegated;
+            } else if (eq(name, "cpuset") and (limits.cpuset != null or limits.cpuset_mems != null)) return error.CpuSetControllerNotDelegated else if (eq(name, "cpu") and (limits.cpu_shares != null or limits.cpu_quota != null)) return error.CpuControllerNotDelegated else if (eq(name, "memory") and limits.memory != null) return error.MemoryControllerNotDelegated else if (eq(name, "pids") and limits.pids != null) return error.PidsControllerNotDelegated;
         }
         if (controls.written().len > 0) try write(io, dir, "cgroup.subtree_control", mem.trimEnd(u8, controls.written(), " "));
         try dir.createDir(io, "payload", .fromMode(0o700));
@@ -323,4 +374,47 @@ pub fn show(init: std.process.Init, args: []const Bytes, top: bool) !u8 {
     };
     if (json) return files.json(init, stats);
     return files.stdout(init, "CONTAINER\tCPU US\tMEMORY BYTES\tPIDS\tOOM KILLS\n{s}\t{d}\t{d}\t{d}\t{d}\n", .{ stats.name orelse stats.id, stats.cpu_usec, stats.memory_bytes, stats.pids, stats.oom_kills });
+}
+
+test "cpuset list normalization, bounds and effective readback" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("0", try parseList(arena, "0-0"));
+    try std.testing.expectEqualStrings("0-2,4", try parseList(arena, "4,0,1-2"));
+    try std.testing.expectEqualStrings("0-1,4095", try parseList(arena, "4095,1,0"));
+    for ([_]Bytes{ "", ",", "0,", ",0", "0,,1", "3-1", "0-1-2", "4096", "cpu0" }) |bad| {
+        try std.testing.expectError(error.InvalidCpuSet, parseList(arena, bad));
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    inline for (.{
+        .{ "memory.max", "" },
+        .{ "memory.swap.max", "" },
+        .{ "cpu.max", "" },
+        .{ "cpu.weight", "" },
+        .{ "cpuset.cpus", "" },
+        .{ "cpuset.cpus.effective", "0-1" },
+        .{ "cpuset.mems", "" },
+        .{ "cpuset.mems.effective", "0" },
+        .{ "pids.max", "" },
+    }) |entry| {
+        const f = try tmp.dir.createFile(io, entry[0], .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, entry[1]);
+    }
+    var limits: Limits = .{};
+    const argv = [_]Bytes{ "--memory=256m", "--memory-swap=384m", "--cpus=0.5", "--cpu-shares=1024", "--cpuset-cpus=1,0", "--cpuset-mems=0-0", "--pids-limit=128" };
+    var pos: usize = 0;
+    while (pos < argv.len) : (pos += 1) try std.testing.expect(try limits.parse(arena, &argv, &pos));
+    try limits.validate();
+    try limits.applyIo(arena, io, tmp.dir);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("0-1", try read(io, tmp.dir, "cpuset.cpus", &buf));
+    try std.testing.expectEqualStrings("0", try read(io, tmp.dir, "cpuset.mems", &buf));
+    const eff = try tmp.dir.createFile(io, "cpuset.cpus.effective", .{});
+    defer eff.close(io);
+    try eff.writeStreamingAll(io, "0");
+    try std.testing.expectError(error.CpuSetNotEffective, limits.applyIo(arena, io, tmp.dir));
 }

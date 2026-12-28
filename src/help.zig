@@ -158,7 +158,7 @@ const runtime =
     \\  --read-only, --tmpfs PATH[:OPTIONS], --cap-add CAP, --cap-drop CAP
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro], --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
     \\  --memory SIZE, --memory-swap SIZE, --cpus COUNT, --cpu-shares SHARES
-    \\  --cpuset-cpus LIST, --pids-limit COUNT, --ulimit NAME=SOFT[:HARD]
+    \\  --cpuset-cpus LIST, --cpuset-mems LIST, --pids-limit COUNT, --ulimit NAME=SOFT[:HARD]
     \\  --stop-signal SIGNAL, --stop-timeout SECONDS
     \\  --restart no|always|unless-stopped|on-failure[:N]
     \\  --health-cmd CMD, --health-interval TIME, --health-timeout TIME

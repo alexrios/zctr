@@ -59,13 +59,33 @@ def exercise(root):
         f.type, f.linkname = tarfile.SYMTYPE, "busybox"
         tar.addfile(f)
     z("import", fs, "ops")
-    assert json.loads(z("system", "info", "--json"))["uid"] == os.getuid()
+    info = json.loads(z("system", "info", "--json"))
+    assert info["uid"] == os.getuid()
     assert json.loads(z("version", "--json"))["os"] == "linux"
     assert json.loads(z("system", "df", "--json"))["cache"]["allocated_bytes"] > 0
     for args in (("--restart=bad",), ("--restart=always", "--rm"),
                  ("--health-timeout", "1s"), ("--health-retries=0",),
-                 ("--health-cmd", "true", "--no-healthcheck")):
+                 ("--health-cmd", "true", "--no-healthcheck"),
+                 ("--cpuset-cpus=3-1",), ("--cpuset-mems=,",)):
         z("run", *common, *args, "ops", bb, "true", status=125)
+    core = str(min(os.sched_getaffinity(0)))
+    cg_rel = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[-1]
+    cg_parent = Path("/sys/fs/cgroup" + cg_rel).parent
+    has_cpuset = info["cgroup_delegated"] and "cpuset" in (cg_parent / "cgroup.controllers").read_text().split()
+    if has_cpuset:
+        node = (cg_parent / "cpuset.mems.effective").read_text().strip().split(",")[0].split("-")[0]
+        cid = start(f"--cpuset-cpus={core},{core}", f"--cpuset-mems={node}", "ops", bb, "sleep", "30")
+        pid = inspect(cid)["pid"]
+        leaf = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::", 1)[1])
+        assert (leaf / "cpuset.cpus").read_text().strip() == core
+        assert (leaf / "cpuset.mems").read_text().strip() == node
+        remove(cid)
+    else:
+        expected = "CpuSetControllerNotDelegated" if info["cgroup_delegated"] else "CgroupDelegationUnavailable"
+        for flag in (f"--cpuset-cpus={core}", "--cpuset-mems=0"):
+            err = subprocess.run([binary, "run", "--rm", *common, flag, "ops", bb, "true"],
+                                 capture_output=True, timeout=12, text=True)
+            assert err.returncode == 125 and expected in err.stderr, (flag, err.returncode, err.stderr)
 
     cid = start("--health-cmd", "test -e /ready", "--health-interval=100ms",
                 "--health-retries=2", "--health-start-period=350ms", "--health-start-interval=100ms",
