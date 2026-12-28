@@ -162,7 +162,12 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     const path = try std.process.currentPathAlloc(io, arena);
     try runtime.checkBundle(path);
     const id = std.fs.path.basename(path);
-    const def = try runtime.definition(id);
+    const saved_def = try runtime.definition(id);
+    if (!eq(saved_def.bundle, path)) return error.InvalidBundle;
+    const def = files.read(init, .cwd(), "step.json", Runtime.Definition) catch |err| switch (err) {
+        error.FileNotFound => saved_def,
+        else => return err,
+    };
     if (!eq(def.bundle, path)) return error.InvalidBundle;
     const detached = eq(args[1], "detached");
     if (eq(args[0], "__runtime")) {
@@ -302,7 +307,12 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     defer if (timer) |*helper| helper.kill(io);
     events.record(init, id, def.info.name, "start", null);
     try runtime.setStatus(id, status);
-    const result = if (detached) try watchDetached(init, &child, log, channel, pty, if (net) |n| n.id else null) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
+    const keep_pids = [3]?linux.pid_t{
+        if (net) |n| n.id else null,
+        if (local_network) |ln| ln.id else null,
+        if (timer) |t| t.id else null,
+    };
+    const result = if (detached) try watchDetached(init, &child, log, channel, pty, keep_pids) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
     const started = try Runtime.readPid(io, .cwd()) != null;
     const stopped = if (Dir.cwd().access(io, "stop.request", .{})) |_| true else |_| false;
     status.finished_at_ms = files.now(io);
@@ -327,7 +337,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
 
 // crun exits after publishing the PID. Keep its pipes open for the
 // adopted workload, including when it already exited during startup.
-fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, channel: linux.fd_t, pty: ?Terminal.Pty, network_pid: ?linux.pid_t) !u8 {
+fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, channel: linux.fd_t, pty: ?Terminal.Pty, keep_pids: [3]?linux.pid_t) !u8 {
     const io = init.io;
     var launcher = child.*;
     launcher.stdin = null;
@@ -339,9 +349,9 @@ fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, c
     const pid = try Runtime.readPid(io, .cwd()) orelse return error.InvalidContainerPid;
     // The intermediate crun process can outlive its launcher briefly.
     // Verify parentage before forwarding signals or waiting on the PID.
-    var info: linux.siginfo_t = undefined;
     const flags = linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT;
     for (0..1000) |_| {
+        var info = mem.zeroes(linux.siginfo_t);
         switch (linux.errno(linux.waitid(.PID, pid, &info, flags, null))) {
             .SUCCESS => break,
             .INTR => continue,
@@ -349,10 +359,12 @@ fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, c
             else => return error.RuntimeWaitFailed,
         }
     } else return error.RuntimeWaitFailed;
-    // Reap adopted launch helpers without consuming the workload's status.
-    while (linux.errno(linux.waitid(.ALL, 0, &info, flags, null)) == .SUCCESS) {
+    // Reap adopted launch helpers without consuming the workload's or live helpers' status.
+    for (0..64) |_| {
+        var info = mem.zeroes(linux.siginfo_t);
+        if (linux.errno(linux.waitid(.ALL, 0, &info, flags, null)) != .SUCCESS) break;
         const exited = info.fields.common.first.piduid.pid;
-        if (exited <= 0 or exited == pid or exited == network_pid) break;
+        if (exited <= 0 or exited == pid or exited == keep_pids[0] or exited == keep_pids[1] or exited == keep_pids[2]) break;
         var status: i32 = 0;
         _ = linux.waitpid(exited, &status, 0);
     }

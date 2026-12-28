@@ -206,8 +206,9 @@ pub const Store = struct {
         errdefer dir.close(init.io);
         const linux = std.os.linux;
         var st: linux.Statx = undefined;
-        if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st)) != .SUCCESS or
-            !st.mask.UID or !st.mask.MODE or st.uid != linux.getuid() or st.mode & 0o002 != 0) return error.UnsafeRuntimeDirectory;
+        if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS or
+            !st.mask.UID or !st.mask.GID or !st.mask.MODE or st.uid != linux.getuid() or
+            st.mode & 0o002 != 0 or (st.mode & 0o020 != 0 and st.gid != linux.getgid())) return error.UnsafeRuntimeDirectory;
         return .{
             .dir = dir,
             .quiet = @import("cli.zig").silent(init),

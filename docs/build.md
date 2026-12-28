@@ -82,7 +82,7 @@ lists mapped to Buildah workflows:
 | `buildah mount` / `buildah umount` | `zctr mount CONTAINER` / `zctr umount CONTAINER` (`unmount`) |
 | `buildah copy` / `buildah add` | `zctr builder copy [--chown U:G] [--chmod M] [--from IMG] CONTAINER SRC... DEST` / `zctr builder add` |
 | `buildah run` | `zctr builder run [--network none\|pasta] [-u U] [-w DIR] [-e K=V] CONTAINER [--] CMD...` |
-| `buildah config` | `zctr builder config [--env K=V\|K-] [--label K=V\|K-] [--workingdir D] [--user U] [--port P] [--volume V\|V-] [--entrypoint E] [--cmd C] [--shell S] [--stop-signal SIG] [--healthcheck ...] [--author A] [--created-by B] CONTAINER` |
+| `buildah config` | `zctr builder config [--env K=V\|K-] [--label K=V\|K-] [--workingdir D] [--user U] [--port P\|P-] [--volume V\|V-] [--entrypoint E] [--cmd C] [--shell S] [--stop-signal SIG] [--healthcheck ...] [--author A] [--created-by B] CONTAINER` |
 | `buildah commit [--format oci\|docker] [--squash] [--rm]` | `zctr commit [--format oci\|docker] [--squash] [--rm] [--author A] CONTAINER [IMAGE]` |
 | `buildah push ... oci: / docker-archive: / docker://` | `zctr save [--format oci-dir\|oci\|docker]` and `zctr push [--format oci\|docker]` |
 | `buildah manifest create / add / remove / inspect / push` | `zctr manifest create`, `add`, `remove`, `inspect [--remote]`, `push [--format oci\|docker]` |

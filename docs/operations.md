@@ -52,8 +52,9 @@ systemctl --user enable --now zctr-web.service
 
 Generate from the installed binary. The unit pins its absolute path and
 the full container ID. The user manager must have the same XDG paths
-and access to the runtime tools. Stop the existing container before
-starting the unit. Explicit stops through `systemctl --user stop` or
+and access to the runtime tools. Create the container (or stop an
+existing container that does not use `unless-stopped`) before starting
+the unit. Explicit stops through `systemctl --user stop` or
 `zctr stop` exit with status 0 so the unit reaches `inactive` cleanly,
 while workload crashes propagate their nonzero exit code. To remove the
 service, run `systemctl --user disable --now zctr-web.service`, delete

@@ -42,6 +42,7 @@ pub const Overrides = struct {
     labels_set: []const Bytes = &.{},
     labels_unset: []const Bytes = &.{},
     ports: []const Bytes = &.{},
+    ports_del: []const Bytes = &.{},
     volumes_add: []const Bytes = &.{},
     volumes_del: []const Bytes = &.{},
     entrypoint: ?[]const Bytes = null,
@@ -114,8 +115,9 @@ fn applyMapOverrides(arena: mem.Allocator, defaults: *image.Defaults, ov: Overri
         }
         defaults.Labels = .{ .object = labels };
     }
-    if (ov.ports.len > 0) {
+    if (ov.ports.len > 0 or ov.ports_del.len > 0) {
         var ports = try cloneObject(arena, defaults.ExposedPorts);
+        for (ov.ports_del) |p| _ = ports.orderedRemove(p);
         for (ov.ports) |port| try ports.put(arena, port, .{ .object = .empty });
         defaults.ExposedPorts = .{ .object = ports };
     }
@@ -206,13 +208,22 @@ pub fn config(init: std.process.Init, args: []const Bytes) !u8 {
     if (entry.active) return error.StopContainerForFilesystemAccess;
     const fs_lock = try runtime.filesystem(entry.id);
     defer fs_lock.close(init.io);
+    const def = try runtime.definition(entry.id);
+    var base_shell: ?[]const Bytes = null;
+    if (def.spec.digest) |digest| {
+        var store = try image.Store.openCache(init, .read);
+        defer store.close();
+        store.target = null;
+        const img = try store.inspect(digest);
+        if (img.config.config) |d| base_shell = d.Shell;
+    }
     var ov = try loadOverrides(&runtime, entry.id);
-    try parseConfigFlags(arena, args[0 .. args.len - 1], &ov);
+    try parseConfigFlags(arena, args[0 .. args.len - 1], base_shell, &ov);
     try saveOverrides(&runtime, entry.id, ov);
     return files.stdout(init, "{s}\n", .{entry.id});
 }
 
-fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, ov: *Overrides) !void {
+fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, base_shell: ?[]const Bytes, ov: *Overrides) !void {
     var env_set: List = .empty;
     try env_set.appendSlice(arena, ov.env_set);
     var env_unset: List = .empty;
@@ -223,12 +234,15 @@ fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, ov: *Overrides) !
     try labels_unset.appendSlice(arena, ov.labels_unset);
     var ports: List = .empty;
     try ports.appendSlice(arena, ov.ports);
+    var ports_del: List = .empty;
+    try ports_del.appendSlice(arena, ov.ports_del);
     var vols_add: List = .empty;
     try vols_add.appendSlice(arena, ov.volumes_add);
     var vols_del: List = .empty;
     try vols_del.appendSlice(arena, ov.volumes_del);
     var hc = ov.health orelse image.Health{};
     var hc_touched = false;
+    var pending_cmd: ?Bytes = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (i >= max_items) return error.TooManyArguments;
@@ -279,9 +293,23 @@ fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, ov: *Overrides) !
                 try labels_unset.append(arena, k);
             } else return error.InvalidLabel;
         } else if (try Options.value(args, &i, "--port") orelse try Options.value(args, &i, "-p")) |v| {
-            var tmp = image.Defaults{};
-            try buildcfg.apply(arena, &tmp, .empty, .{ .number = 1, .op = .EXPOSE, .value = v }, false);
-            for (tmp.ExposedPorts.?.object.keys()) |k| try ports.append(arena, k);
+            if (mem.cutSuffix(u8, v, "-")) |del| {
+                var tmp = image.Defaults{};
+                try buildcfg.apply(arena, &tmp, .empty, .{ .number = 1, .op = .EXPOSE, .value = del }, false);
+                for (tmp.ExposedPorts.?.object.keys()) |k| {
+                    removeExact(&ports, k);
+                    removeExact(&ports_del, k);
+                    try ports_del.append(arena, k);
+                }
+            } else {
+                var tmp = image.Defaults{};
+                try buildcfg.apply(arena, &tmp, .empty, .{ .number = 1, .op = .EXPOSE, .value = v }, false);
+                for (tmp.ExposedPorts.?.object.keys()) |k| {
+                    removeExact(&ports, k);
+                    removeExact(&ports_del, k);
+                    try ports.append(arena, k);
+                }
+            }
         } else if (try Options.value(args, &i, "--volume") orelse try Options.value(args, &i, "-v")) |v| {
             if (mem.cutSuffix(u8, v, "-")) |del| {
                 try files.absolute(del);
@@ -310,13 +338,17 @@ fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, ov: *Overrides) !
             if (v.len == 0 or eq(v, "[]")) {
                 ov.clear_cmd = true;
                 ov.cmd = null;
+                pending_cmd = null;
             } else {
                 ov.clear_cmd = false;
-                ov.cmd = try parseCmdArg(arena, ov.shell, v);
+                pending_cmd = v;
             }
         } else if (try parseHealthFlag(&hc, &hc_touched, &ov.disable_health, arena, args, &i)) {
             continue;
         } else return error.Usage;
+    }
+    if (pending_cmd) |raw_cmd| {
+        ov.cmd = try parseCmdArg(arena, ov.shell orelse base_shell, raw_cmd);
     }
     if (hc_touched and !ov.disable_health) {
         _ = try (policy.Overrides{}).resolve(arena, .{ .Healthcheck = hc });
@@ -327,6 +359,7 @@ fn parseConfigFlags(arena: mem.Allocator, args: []const Bytes, ov: *Overrides) !
     ov.labels_set = labels_set.items;
     ov.labels_unset = labels_unset.items;
     ov.ports = ports.items;
+    ov.ports_del = ports_del.items;
     ov.volumes_add = vols_add.items;
     ov.volumes_del = vols_del.items;
 }
@@ -419,6 +452,9 @@ pub fn copy(init: std.process.Init, args: []const Bytes, is_add: bool) !u8 {
     const def = try runtime.definition(entry.id);
     if (def.spec.rootfs != null) return error.ImageFilesystemRequired;
     if (def.spec.read_only) return error.ReadOnlyContainer;
+    if (def.spec.userns == .single) if (owner) |o| {
+        if (o.uid != 0 or o.gid != 0) return error.UserRequiresSubordinateIds;
+    };
     const fs_lock = try runtime.filesystem(entry.id);
     defer fs_lock.close(io);
     const ov = try loadOverrides(&runtime, entry.id);
@@ -764,8 +800,7 @@ pub fn runStep(init: std.process.Init, args: []const Bytes) !u8 {
     step_def.spec.health = null;
     step_def.spec.restart = .{};
     try users.select(init, &step_def.spec, user_override == null);
-    const def_path = try runtime.arena.print("{s}/definition.json", .{bundle.id});
-    try files.write(init, runtime.data, def_path, step_def);
-    defer files.write(init, runtime.data, def_path, saved_def) catch {};
+    try files.write(init, bundle.dir, "step.json", step_def);
+    defer bundle.dir.deleteFile(io, "step.json") catch {};
     return engine.startBundle(&runtime, bundle, layers, false);
 }

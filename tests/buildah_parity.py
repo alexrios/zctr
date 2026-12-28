@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 
 binary = str(Path(sys.argv[1]).resolve())
 busybox = Path(shutil.which("busybox"))
@@ -155,11 +157,12 @@ def exercise_working_containers_and_formats(root, host):
       "--label", "org.zctr.suite=buildah",
       "--label", "org.zctr.drop=1",
       "--port", "8080/tcp",
+      "--port", "9090/tcp",
       "--volume", "/var/data",
       "--stop-signal", "SIGINT",
       "work-scratch")
-    z("builder", "config", "--env", "DROP-", "--label", "org.zctr.drop-",
-      "--entrypoint", '["/bin/busybox"]', "--cmd", '["sh","-ec","cat /work/stamp /etc/mounted.conf"]',
+    z("builder", "config", "--env", "DROP-", "--label", "org.zctr.drop-", "--port", "9090/tcp-",
+      "--cmd", "cat /work/stamp /etc/mounted.conf", "--shell", '["/bin/busybox","sh","-ec"]',
       "work-scratch")
     z("builder", "run", "--network=none", "-e", "STEP=ran", "work-scratch", "--",
       "/bin/busybox", "sh", "-ec", 'echo "$KEEP:$STEP:$(pwd)" > /work/stamp && test -z "${DROP:-}"')
@@ -181,7 +184,8 @@ def exercise_working_containers_and_formats(root, host):
         assert meta["config"]["WorkingDir"] == "/work"
         assert meta["config"]["StopSignal"] == "SIGINT"
         assert meta["config"]["Labels"] == {"org.zctr.suite": "buildah"}
-        assert "8080/tcp" in meta["config"]["ExposedPorts"]
+        assert list(meta["config"]["ExposedPorts"].keys()) == ["8080/tcp"]
+        assert meta["config"]["Cmd"] == ["/bin/busybox", "sh", "-ec", "cat /work/stamp /etc/mounted.conf"]
         assert "/var/data" in meta["config"]["Volumes"]
         assert meta["environment_keys"] == ["KEEP"]
 
@@ -275,9 +279,12 @@ def exercise_failure_cleanup(root):
         ti = tarfile.TarInfo("a")
         ti.size = 1
         t.addfile(ti, io.BytesIO(b"x"))
+    plain = root / "plain.txt"
+    plain.write_text("x\n")
 
     assert "ImageNotCached" in z("from", "--pull=never", "missing/base:none", status=125)
     cid = z("from", "--name", "fail-check", "--userns=single", "scratch")
+    assert "UserRequiresSubordinateIds" in z("builder", "copy", "--chown=1001:1002", "fail-check", plain, "/x", status=125)
     for args in (
         ("builder", "copy", "fail-check", root / "does-not-exist", "/out"),
         ("builder", "copy", "fail-check", "../escape", "/out"),
@@ -290,7 +297,22 @@ def exercise_failure_cleanup(root):
         ("manifest", "add", "missing/list:v1", "local/seed:v1"),
     ):
         z(*args, status=125)
-    z("rm", cid)
+
+    # Verify persistent definition.json remains immutable if builder run is killed with SIGKILL.
+    z("builder", "copy", "--chmod=755", "fail-check", busybox, "/bin/busybox")
+    def_path = root / "data/zctr/containers" / cid / "definition.json"
+    step_path = root / "run/zctr/containers" / cid / "step.json"
+    before_def = json.loads(def_path.read_text())
+    step_proc = subprocess.Popen([binary, "builder", "run", "--network=none", "fail-check", "/bin/busybox", "sleep", "30"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 5
+    while not step_path.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    step_proc.send_signal(signal.SIGKILL)
+    step_proc.wait(timeout=5)
+    assert json.loads(def_path.read_text()) == before_def
+    z("rm", "-f", cid)
     assert not list((root / "run/zctr/containers").iterdir())
     assert not list((root / "data/zctr/containers").iterdir())
     assert str(root) not in Path("/proc/self/mountinfo").read_text()

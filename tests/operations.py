@@ -153,7 +153,7 @@ def exercise(root):
             assert process.wait(timeout=8) == 0
     subprocess.run(commands["ExecStart"], timeout=5, check=True)
     assert inspect(cid)["state"] == "stopped"
-    exercise_user_manager(root, cid, service)
+    exercise_user_manager(root)
     z("system", "prune", "--dry-run")
     z("system", "prune")
     assert inspect(cid)["state"] == "stopped"
@@ -173,7 +173,7 @@ def exercise(root):
 host_env = os.environ.copy()
 
 
-def exercise_user_manager(root, cid, service):
+def exercise_user_manager(root):
     host_run = host_env.get("XDG_RUNTIME_DIR", "")
     if (not host_run or not (Path(host_run) / "systemd/private").exists()
             or not shutil.which("systemctl")
@@ -183,7 +183,10 @@ def exercise_user_manager(root, cid, service):
                            env=host_env, capture_output=True, timeout=5)
     if probe.returncode != 0:
         return
-    unit_name = f"zctr-test-{cid[:16]}.service"
+    ucid = z("create", *common, "--stop-timeout=0", "--restart=unless-stopped", "ops", bb, "sleep", "60")
+    owned.add(ucid)
+    service = z("generate", "systemd", ucid)
+    unit_name = f"zctr-test-{ucid[:16]}.service"
     unit_file = root / unit_name
     env_lines = "\n".join(
         f'Environment="XDG_{k}={os.environ["XDG_" + k]}"'
@@ -201,51 +204,46 @@ def exercise_user_manager(root, cid, service):
         return res.stdout.strip()
 
     control_link = Path(host_run) / "systemd/user" / unit_name
+    wants_link = Path(host_run) / "systemd/user/default.target.wants" / unit_name
     try:
-        # Reset from the previous manual stop so the unit starts the workload.
-        assert z("start", cid) == cid
-        z("stop", cid)
-        status_path = root / "data/zctr/containers" / cid / "status.json"
-        saved = json.loads(status_path.read_text())
-        saved["reason"] = "unit-shutdown"
-        status_path.write_text(json.dumps(saved))
-
-        sctl("--runtime", "link", str(unit_file))
-        assert control_link.is_symlink()
+        sctl("--runtime", "enable", str(unit_file))
+        assert control_link.is_symlink() and wants_link.is_symlink()
         sctl("daemon-reload")
         sctl("start", unit_name)
-        first = wait(cid, lambda data: data["state"] == "running")["pid"]
+        first = wait(ucid, lambda data: data["state"] == "running")["pid"]
         assert sctl("is-active", unit_name) == "active"
-        assert z("exec", cid, bb, "echo", "managed") == "managed"
+        assert z("exec", ucid, bb, "echo", "managed") == "managed"
 
         sctl("restart", unit_name)
-        second = wait(cid, lambda data: data["state"] == "running" and data["pid"] != first)["pid"]
+        second = wait(ucid, lambda data: data["state"] == "running" and data["pid"] != first)["pid"]
         assert second != first and sctl("is-active", unit_name) == "active"
 
         sctl("stop", unit_name)
         assert sctl("is-active", unit_name, check=False) == "inactive"
         assert sctl("show", "-p", "Result", "--value", unit_name) == "success"
-        assert inspect(cid)["reason"] == "unit-shutdown"
+        assert inspect(ucid)["reason"] == "unit-shutdown"
 
         sctl("start", unit_name)
-        wait(cid, lambda data: data["state"] == "running")
-        z("stop", cid)
+        wait(ucid, lambda data: data["state"] == "running")
+        z("stop", ucid)
         deadline = time.monotonic() + 6
         while sctl("is-active", unit_name, check=False) == "active":
             assert time.monotonic() < deadline
             time.sleep(.025)
         assert sctl("show", "-p", "Result", "--value", unit_name) == "success"
-        assert inspect(cid)["state"] == "stopped" and inspect(cid)["reason"] == "stopped"
+        assert inspect(ucid)["state"] == "stopped" and inspect(ucid)["reason"] == "stopped"
         sctl("start", unit_name)
-        assert inspect(cid)["state"] == "stopped"
+        assert inspect(ucid)["state"] == "stopped"
     finally:
         sctl("stop", unit_name, check=False)
         sctl("--runtime", "disable", unit_name, check=False)
-        if control_link.is_symlink() or control_link.exists():
-            control_link.unlink()
+        for link in (wants_link, control_link):
+            if link.is_symlink() or link.exists():
+                link.unlink()
         sctl("reset-failed", unit_name, check=False)
         sctl("daemon-reload", check=False)
-    assert not control_link.exists()
+        remove(ucid)
+    assert not control_link.exists() and not wants_link.exists()
 
 
 with tempfile.TemporaryDirectory() as temp:

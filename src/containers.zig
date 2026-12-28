@@ -436,7 +436,7 @@ pub fn claim(self: *Runtime, target: Bytes) !Bundle {
 }
 
 pub fn reset(io: Io, dir: Dir, manual: bool) !void {
-    for ([_]Bytes{ "pid", "crun.log", "paused", "input", "winsize", "pasta.pid" }) |file| {
+    for ([_]Bytes{ "pid", "crun.log", "paused", "input", "winsize", "pasta.pid", "step.json" }) |file| {
         dir.deleteFile(io, file) catch |err| if (err != error.FileNotFound) return err;
     }
     if (manual) {
