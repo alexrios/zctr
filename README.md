@@ -25,4 +25,16 @@ Requires an unprivileged Linux account, user namespaces, OverlayFS and crun.
 - Health checks, restart policies, richer logs and filesystem tools
 - Cross-architecture testing, benchmarks and release packaging
 
-[Usage](docs/usage.md) · [Roadmap](ROADMAP.md) · [Verification](IMPLEMENTATION_STATUS.md) · [AGPL-3.0-only](LICENSE)
+## How it works
+
+Zig checks image digests and atomically publishes layers in a per-user
+cache. Each container mounts those layers read-only in a private mount
+namespace. OverlayFS isolates writes. Image leases protect shared data from
+garbage collection. crun starts the workload and a per-container helper
+rotates detached logs.
+
+zctr rejects UID 0. It checks runtime identity before sending signals and
+never falls back to privileged execution. Digests check content integrity.
+Choosing a trusted publisher is still the operator's responsibility.
+
+[Usage](docs/usage.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
