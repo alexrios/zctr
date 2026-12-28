@@ -1,5 +1,6 @@
 //! Parse engine flags only up to IMAGE. The rest belongs to the workload.
 const std = @import("std");
+const policy_spec = @import("policy.zig");
 const image = @import("image.zig");
 const Runtime = @import("containers.zig");
 const cg = @import("cgroups.zig");
@@ -27,6 +28,7 @@ entrypoint: ?Bytes = null,
 user: ?Bytes = null,
 stop_signal: ?u8 = null,
 spec: Spec = .{},
+health: policy_spec.Overrides = .{},
 
 pub const Spec = struct {
     argv: []const Bytes = &.{},
@@ -49,6 +51,8 @@ pub const Spec = struct {
     digest: ?Bytes = null,
     stop_signal: u8 = 15,
     stop_timeout: u16 = 3,
+    health: ?policy_spec.Health = null,
+    restart: policy_spec.Restart = .{},
     network: Bytes = "pasta",
     ports: []const Network.Port = &.{},
     limits: cg.Limits = .{},
@@ -154,6 +158,10 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
             try caps_add.append(arena, v);
         } else if (try value(args, &pos, "--cap-drop")) |v| {
             try caps_drop.append(arena, v);
+        } else if (try opt.health.parse(arena, args, &pos)) {
+            continue;
+        } else if (try value(args, &pos, "--restart")) |v| {
+            opt.spec.restart = try policy_spec.Restart.parse(v);
         } else if (try value(args, &pos, "--stop-signal")) |v| {
             opt.stop_signal = try signal(v);
         } else if (try value(args, &pos, "--stop-timeout")) |v| {
@@ -190,6 +198,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
         } else return error.Usage;
     }
     if (pos >= args.len or ((opt.local or mode == .exec) and pos + 1 == args.len)) return error.Usage;
+    if (opt.spec.restart.mode != .no and opt.remove) return error.AutoRemoveWithRestart;
     if (mode == .create and (opt.detached or opt.remove)) return error.Usage;
     if (opt.spec.discard_logs and (opt.log != null or opt.spec.interactive or opt.spec.tty or (!opt.detached and mode == .run))) return error.IncompatibleLogDriver;
     if (opt.log) |config| {
@@ -230,6 +239,7 @@ pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults)
     spec.user = self.user orelse defaults.User orelse "";
     const stop = defaults.StopSignal orelse "";
     spec.stop_signal = self.stop_signal orelse if (stop.len != 0) try signal(stop) else 15;
+    spec.health = try self.health.resolve(arena, defaults);
     try volumes.resolve(init, spec, defaults);
     spec.env = try self.environment(init, defaults.Env orelse &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"});
 }

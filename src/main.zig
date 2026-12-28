@@ -42,6 +42,10 @@ const usage =
     \\       zctr rename CONTAINER NAME
     \\       zctr volume create [NAME] | volume ls [-q] | volume inspect|rm NAME | volume prune
     \\       zctr stats|top [--json] CONTAINER
+    \\       zctr healthcheck run CONTAINER
+    \\       zctr events [--container NAME] [--since TIME] [--until TIME] [--json]
+    \\       zctr system info|df [--json] | system prune [--volumes|--dry-run]
+    \\       zctr version [--json] | generate systemd CONTAINER
     \\       zctr port CONTAINER [PORT[/PROTOCOL]|--json]
     \\       zctr ps [-a|--all]
     \\       zctr logs [-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--json] CONTAINER
@@ -55,7 +59,9 @@ const usage =
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro] --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
     \\  --memory SIZE --memory-swap SIZE --cpus COUNT --cpu-shares SHARES --cpuset-cpus LIST
     \\  --pids-limit COUNT --ulimit NAME=SOFT[:HARD]
-    \\  --stop-signal SIGNAL --stop-timeout SECONDS
+    \\  --stop-signal SIGNAL --stop-timeout SECONDS --restart no|always|unless-stopped|on-failure[:N]
+    \\  --health-cmd CMD --health-interval TIME --health-timeout TIME --health-retries N
+    \\  --health-start-period TIME --health-start-interval TIME --no-healthcheck
     \\Detached log options: --log-driver local|none --log-max-size SIZE (default 10MiB) --log-max-files COUNT (1-32, default 3)
     \\
 ;
@@ -93,6 +99,10 @@ fn run(init: std.process.Init) !u8 {
     const params = try arena.alloc(Bytes, args.len - 2);
     for (params, args[2..]) |*out, in| out.* = in;
     const cmd = args[1];
+    if (eq(cmd, "version") or eq(cmd, "system") or eq(cmd, "generate") or eq(cmd, "__unit")) return @import("system.zig").run(init, cmd, params);
+    if (eq(cmd, "__health") and params.len == 1) return @import("health.zig").monitor(init, params[0]);
+    if (eq(cmd, "healthcheck")) return @import("health.zig").run(init, params);
+    if (eq(cmd, "events")) return @import("events.zig").run(init, params);
     if (eq(cmd, "__fs")) return @import("filesystem.zig").internal(init, params);
     if (eq(cmd, "cp") or eq(cmd, "mount") or eq(cmd, "unmount") or eq(cmd, "diff") or eq(cmd, "commit") or eq(cmd, "export")) return @import("filesystem.zig").run(init, cmd, params);
     if (eq(cmd, "save") or eq(cmd, "load") or eq(cmd, "import")) return @import("transport.zig").run(init, cmd, params);

@@ -16,6 +16,8 @@ const users = @import("users.zig");
 const oci = @import("oci.zig");
 const Log = @import("logs.zig");
 const attach = @import("attach.zig");
+const health = @import("health.zig");
+const events = @import("events.zig");
 const Terminal = @import("terminal.zig");
 const Bytes = []const u8;
 const eq = Options.eq;
@@ -45,7 +47,7 @@ pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
     }
     try opt.resolve(init, if (img) |i| i.defaults else .{});
     try users.select(init, &opt.spec, opt.user == null);
-    const temporary = opt.remove or (!create and !opt.detached and (opt.name == null or opt.local));
+    const temporary = opt.remove or (opt.spec.restart.mode == .no and !create and !opt.detached and (opt.name == null or opt.local));
     const bundle = try runtime.create(.{
         .name = opt.name,
         .image = if (opt.local) null else opt.target,
@@ -60,6 +62,7 @@ pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
     const layers = if (img) |i| try unpacked.prepare(&store.?, i, bundle.path, if (temporary) null else try runtime.storage(bundle.id)) else null;
     defer if (layers) |l| l.close(io);
     try runtime.persist(bundle, opt.spec);
+    events.record(init, bundle.id, opt.name, "create", null);
     if (store) |*s| {
         s.close();
         store = null;
@@ -160,7 +163,7 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
     if (args.len < 3) return error.InvalidBundle;
     const lease = try std.fmt.parseInt(linux.fd_t, args[2], 10);
-    const result = try supervise(init, &runtime, id, def, args, detached);
+    const result = try retryLoop(&runtime, id, def, args, detached);
     if (def.info.auto_remove and detached and try Runtime.readPid(io, .cwd()) != null) {
         if (lease >= 3) _ = linux.close(lease);
         runtime.finishTemporary(id, def.info) catch |err| {
@@ -170,7 +173,59 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     return result;
 }
 
-fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.Definition, args: []const Bytes, detached: bool) !u8 {
+fn retryLoop(runtime: *Runtime, id: Bytes, def: Runtime.Definition, args: []const Bytes, detached: bool) !u8 {
+    const io = runtime.init.io;
+    const initial = (try runtime.readStatus(id)).restarts;
+    var attempts: u32 = 0;
+    var step: u32 = 0;
+    while (true) {
+        // A long-lived restart policy must not accumulate per-run allocations.
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var temp = runtime.*;
+        temp.arena = scratch.allocator();
+        temp.init.arena = &scratch;
+        const began = Io.Clock.awake.now(io);
+        const result = try supervise(temp.init, &temp, id, def, args, detached, initial +| attempts);
+        if (!def.spec.restart.retry(result, attempts) or try Runtime.readPid(io, .cwd()) == null) return result;
+        var status = try temp.readStatus(id);
+        if (status.state == .stopped) return result;
+        if (detached and attempts == 0) {
+            // Give the launcher time to observe even a very short first PID.
+            const startup = try Dir.cwd().openFile(io, ".", .{ .lock = .shared });
+            startup.close(io);
+        }
+        status.state = .restarting;
+        try temp.setStatus(id, status);
+        if (began.durationTo(Io.Clock.awake.now(io)).toSeconds() >= 10) step = 0;
+        const delay = @import("policy.zig").Restart.delay(step);
+        const backoff = Io.Clock.awake.now(io);
+        while (true) {
+            if (Dir.cwd().access(io, "stop.request", .{})) |_| {
+                status.state = .stopped;
+                status.reason = "stopped";
+                try temp.setStatus(id, status);
+                events.record(temp.init, id, def.info.name, "stop", result);
+                return result;
+            } else |err| if (err != error.FileNotFound) return err;
+            if (backoff.durationTo(Io.Clock.awake.now(io)).toMilliseconds() >= delay) break;
+            try Io.sleep(io, .fromMilliseconds(20), .awake);
+        }
+        // An overlapping live copy can still hold a reference to the old root.
+        const lock = while (true) {
+            if (temp.filesystem(id)) |file| break file else |err| if (err != error.FilesystemBusy) return err;
+            if (Dir.cwd().access(io, "stop.request", .{})) |_| return result else |_| {}
+            try Io.sleep(io, .fromMilliseconds(20), .awake);
+        };
+        defer lock.close(io);
+        try Runtime.reset(io, .cwd(), false);
+        attempts +|= 1;
+        step +|= 1;
+        events.record(temp.init, id, def.info.name, "restart", result);
+    }
+}
+
+fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.Definition, args: []const Bytes, detached: bool, restarts: u32) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     var dirs: std.ArrayList(Dir) = .empty;
@@ -212,7 +267,10 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
         helper.kill(io);
         Dir.cwd().deleteFile(io, "pasta.pid") catch {};
     };
-    var status = Runtime.Status{ .state = .running, .started_at_ms = files.now(io) };
+    var status = Runtime.Status{ .state = .running, .started_at_ms = files.now(io), .restarts = restarts };
+    var timer = if (def.spec.health != null) try health.start(runtime, id) else null;
+    defer if (timer) |*helper| helper.kill(io);
+    events.record(init, id, def.info.name, "start", null);
     try runtime.setStatus(id, status);
     const result = if (log) |l| try collect(init, &child, l, channel, pty) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
     const started = try Runtime.readPid(io, .cwd()) != null;
@@ -223,6 +281,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     status.oom_killed = if (group) |g| g.oom() else false;
     status.reason = if (status.oom_killed) "oom" else if (!started) "start-failed" else if (stopped) "stopped" else if (result >= 128) "signal" else "exited";
     try runtime.setStatus(id, status);
+    events.record(init, id, def.info.name, status.reason.?, result);
     if (def.info.auto_remove) {
         const exit = try Dir.cwd().openFile(io, "exit", .{ .mode = .write_only, .follow_symlinks = false });
         defer exit.close(io);
@@ -314,18 +373,36 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     spec.env = try opt.environment(init, def.spec.env);
     spec.cwd = opt.workdir orelse spec.cwd;
     spec.tty = opt.spec.tty;
+    spec.interactive = opt.spec.interactive;
     if (opt.detached and spec.tty) return error.DetachedExecTtyUnsupported;
     const dir = try runtime.dir.openDir(init.io, entry.id, .{ .follow_symlinks = false });
     defer dir.close(init.io);
-    const data = try dir.readFileAlloc(init.io, "config.json", arena, .limited(4 * 1024 * 1024));
-    const saved = try std.json.parseFromSliceLeaky(struct { process: struct { user: users.User } }, arena, data, .{ .ignore_unknown_fields = true });
     const user = if (opt.user) |u| blk: {
         spec.user = u;
         spec.groups = &.{};
         const root = try Dir.cwd().openDir(init.io, try arena.print("/proc/{d}/root", .{current.pid}), .{});
         defer root.close(init.io);
         break :blk try users.resolve(init, root, spec);
-    } else saved.process.user;
+    } else try execUser(init, dir);
+    var pty = if (spec.tty and !Terminal.isTty()) try Terminal.Pty.create() else null;
+    defer if (pty) |*p| p.close();
+    var child = try spawnExec(init, path, dir, entry.id, spec, user, opt.detached, pty, false);
+    if (pty) |*p| {
+        p.release();
+        return Terminal.relay(init, &child, p.*, opt.spec.interactive);
+    }
+    return Terminal.wait(init.io, &child);
+}
+
+pub fn execUser(init: std.process.Init, dir: Dir) !users.User {
+    const arena = init.arena.allocator();
+    const data = try dir.readFileAlloc(init.io, "config.json", arena, .limited(4 * 1024 * 1024));
+    const saved = try std.json.parseFromSliceLeaky(struct { process: struct { user: users.User } }, arena, data, .{ .ignore_unknown_fields = true });
+    return saved.process.user;
+}
+
+pub fn spawnExec(init: std.process.Init, path: Bytes, dir: Dir, id: Bytes, spec: Options.Spec, user: users.User, detached: bool, pty: ?Terminal.Pty, quiet: bool) !std.process.Child {
+    const arena = init.arena.allocator();
     const proc = try oci.process(arena, spec, user);
     const fd = linux.memfd_create("zctr-exec", linux.MFD.CLOEXEC);
     if (linux.errno(fd) != .SUCCESS) return error.ProcessConfigUnavailable;
@@ -334,23 +411,16 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     try process_file.writePositionalAll(init.io, try std.json.Stringify.valueAlloc(arena, proc, .{ .emit_null_optional_fields = false }), 0);
     var argv: std.ArrayList(Bytes) = .empty;
     var base = try Runtime.crun(arena, path);
-    if (try cg.recorded(init, dir, entry.id) != null) base[4] = "--cgroup-manager=cgroupfs";
+    if (try cg.recorded(init, dir, id) != null) base[4] = "--cgroup-manager=cgroupfs";
     try argv.appendSlice(arena, &base);
     try argv.append(arena, "exec");
-    if (opt.detached) try argv.append(arena, "-d");
-    try argv.appendSlice(arena, &.{ "--process", try arena.print("/proc/self/fd/{d}", .{fd}), entry.id });
-    var pty = if (spec.tty and !Terminal.isTty()) try Terminal.Pty.create() else null;
-    defer if (pty) |*p| p.close();
-    var child = try std.process.spawn(init.io, .{
+    if (detached) try argv.append(arena, "-d");
+    try argv.appendSlice(arena, &.{ "--process", try arena.print("/proc/self/fd/{d}", .{fd}), id });
+    return std.process.spawn(init.io, .{
         .argv = argv.items,
         .inherit_files = &.{process_file},
-        .stdin = if (pty) |p| .{ .file = p.slave } else if ((opt.spec.interactive or opt.spec.tty) and !opt.detached) .inherit else .ignore,
-        .stdout = if (pty) |p| .{ .file = p.slave } else if (opt.detached) .ignore else .inherit,
-        .stderr = if (pty) |p| .{ .file = p.slave } else if (opt.detached) .ignore else .inherit,
+        .stdin = if (pty) |p| .{ .file = p.slave } else if ((spec.interactive or spec.tty) and !detached) .inherit else .ignore,
+        .stdout = if (pty) |p| .{ .file = p.slave } else if (detached or quiet) .ignore else .inherit,
+        .stderr = if (pty) |p| .{ .file = p.slave } else if (detached or quiet) .ignore else .inherit,
     });
-    if (pty) |*p| {
-        p.release();
-        return Terminal.relay(init, &child, p.*, opt.spec.interactive);
-    }
-    return Terminal.wait(init.io, &child);
 }

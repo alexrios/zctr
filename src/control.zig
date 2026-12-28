@@ -38,7 +38,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (eq(cmd, "inspect")) {
         const s = try runtime.readStatus(entry.id);
         const def = try runtime.definition(entry.id);
-        const state: Bytes = if (entry.active) (if (paused) "paused" else if (entry.pid == null) "starting" else "running") else if (s.state == .running) "exited" else @tagName(s.state);
+        const state: Bytes = if (entry.active) (if (s.state == .restarting) "restarting" else if (paused) "paused" else if (entry.pid == null) "starting" else "running") else if (s.state == .running or s.state == .restarting) "exited" else @tagName(s.state);
         return files.json(init, .{
             .id = entry.id,
             .name = entry.info.name,
@@ -52,6 +52,8 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
             .started_at_ms = s.started_at_ms,
             .finished_at_ms = s.finished_at_ms,
             .restart_count = s.restarts,
+            .restart_policy = def.spec.restart,
+            .health = if (def.spec.health != null) try @import("health.zig").read(&runtime, entry.id) else null,
             .auto_remove = entry.info.auto_remove,
             .user = def.spec.user,
             .userns = def.spec.userns,
@@ -83,6 +85,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         try @import("cgroups.zig").freeze(&runtime, entry.id, stop);
         if (stop) try files.atomic(io, runtime.dir, pause_file, "") else try runtime.dir.deleteFile(io, pause_file);
     } else try Runtime.send(fd, @fromBackingInt(@intCast(sig)));
+    @import("events.zig").record(init, entry.id, entry.info.name, cmd, null);
     return files.stdout(init, "{s}\n", .{entry.id});
 }
 

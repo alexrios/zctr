@@ -3,6 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const volumes = @import("volumes.zig");
+const events = @import("events.zig");
 const files = @import("files.zig");
 const Options = @import("options.zig");
 const unpacked = @import("unpacked.zig");
@@ -21,7 +22,7 @@ data: Dir,
 data_path: Bytes,
 
 pub const Status = struct {
-    state: enum { created, running, stopped, exited } = .created,
+    state: enum { created, running, restarting, stopped, exited } = .created,
     started_at_ms: ?i64 = null,
     finished_at_ms: ?i64 = null,
     exit_code: ?u8 = null,
@@ -402,11 +403,20 @@ pub fn claim(self: *Runtime, target: Bytes) !Bundle {
         def.bundle = path;
         try files.write(self.init, self.data, try self.arena.print("{s}/definition.json", .{entry.id}), def);
     }
-    for ([_]Bytes{ "pid", "runtime.log", "stop.request", "paused", "input", "winsize", "pasta.pid" }) |file| {
+    try reset(io, dir, true);
+    return .{ .dir = dir, .id = entry.id, .live = live, .info = entry.info, .path = path };
+}
+
+pub fn reset(io: Io, dir: Dir, manual: bool) !void {
+    for ([_]Bytes{ "pid", "crun.log", "paused", "input", "winsize", "pasta.pid" }) |file| {
         dir.deleteFile(io, file) catch |err| if (err != error.FileNotFound) return err;
     }
+    if (manual) {
+        for ([_]Bytes{ "runtime.log", "stop.request" }) |file| {
+            dir.deleteFile(io, file) catch |err| if (err != error.FileNotFound) return err;
+        }
+    }
     try dir.deleteTree(io, "state");
-    return .{ .dir = dir, .id = entry.id, .live = live, .info = entry.info, .path = path };
 }
 
 pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
@@ -421,6 +431,7 @@ pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
         try files.atomic(self.init.io, self.data, try self.arena.print("{s}/name", .{entry.id}), name);
         break :blk entry.id;
     };
+    events.record(self.init, id, name, "rename", null);
     return files.stdout(self.init, "{s}\n", .{id});
 }
 
@@ -502,6 +513,7 @@ fn erase(self: *Runtime, id: Bytes, info: Info) !void {
         };
     }
     try self.dir.deleteTree(self.init.io, id);
+    events.record(self.init, id, info.name, "remove", null);
 }
 
 pub fn list(self: *Runtime, all: bool) !u8 {
@@ -579,7 +591,18 @@ pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
 }
 
 pub fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
-    const pid = entry.pid orelse return error.ContainerStarting;
+    const io = self.init.io;
+    const dir = try self.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    try files.atomic(io, dir, "stop.request", "");
+    const pid = entry.pid orelse blk: {
+        for (0..500) |_| {
+            if (!try self.active(dir, entry.id)) return;
+            if (try readPid(io, dir)) |pid| break :blk pid;
+            try Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+        return error.ContainerStarting;
+    };
     const path = try std.fs.path.join(self.arena, &.{ self.path, entry.id });
     // Pin the process before asking crun to confirm the ID, bundle and PID.
     // Never signal a numeric PID read from the filesystem.
@@ -599,7 +622,6 @@ pub fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
         try @import("cgroups.zig").freeze(self, entry.id, false);
         try self.dir.deleteFile(self.init.io, pause_file);
     } else |err| if (err != error.FileNotFound) return err;
-    try files.atomic(self.init.io, self.dir, try self.arena.print("{s}/stop.request", .{entry.id}), "");
     if (seconds != 0) try send(fd, @fromBackingInt(@intCast(entry.info.stop_signal)));
     if (seconds == 0 or !try exited(fd, @as(i32, seconds) * 1000)) {
         try send(fd, .KILL);

@@ -1,0 +1,182 @@
+//! Probes share exec's user, environment and working directory. A single
+//! optional timer process exits with its supervisor or the pinned workload.
+const std = @import("std");
+const linux = std.os.linux;
+const Io = std.Io;
+const Dir = Io.Dir;
+const Bytes = []const u8;
+const mem = std.mem;
+const Runtime = @import("containers.zig");
+const engine = @import("engine.zig");
+const files = @import("files.zig");
+const events = @import("events.zig");
+const eq = @import("options.zig").eq;
+
+pub const Status = struct {
+    status: enum { starting, healthy, unhealthy } = .starting,
+    failing_streak: u32 = 0,
+    checked_at_ms: ?i64 = null,
+    exit_code: ?u8 = null,
+    timed_out: bool = false,
+};
+
+pub fn read(runtime: *Runtime, id: Bytes) !Status {
+    return files.read(runtime.init, runtime.data, try runtime.arena.print("{s}/health.json", .{id}), Status) catch |err| switch (err) {
+        error.FileNotFound => .{},
+        else => return err,
+    };
+}
+
+fn write(runtime: *Runtime, id: Bytes, status: Status) !void {
+    try files.write(runtime.init, runtime.data, try runtime.arena.print("{s}/health.json", .{id}), status);
+}
+
+pub fn start(runtime: *Runtime, id: Bytes) !std.process.Child {
+    try write(runtime, id, .{});
+    return std.process.spawn(runtime.init.io, .{
+        .argv = &.{ "/proc/self/exe", "__health", try runtime.arena.print("{d}", .{linux.getpid()}) },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+}
+
+fn pidfd(pid: linux.pid_t) !linux.fd_t {
+    const fd = linux.pidfd_open(pid, 0);
+    if (linux.errno(fd) != .SUCCESS) return error.PidfdUnavailable;
+    return @intCast(fd);
+}
+
+pub fn monitor(init: std.process.Init, parent_arg: Bytes) !u8 {
+    const parent = try std.fmt.parseInt(linux.pid_t, parent_arg, 10);
+    if (parent <= 1 or linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or linux.getppid() != parent) return 0;
+    _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-health")}) catch {};
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    const path = try std.process.currentPathAlloc(init.io, runtime.arena);
+    try runtime.checkBundle(path);
+    const id = std.fs.path.basename(path);
+    const def = try runtime.definition(id);
+    const hc = def.spec.health orelse return error.HealthCheckNotConfigured;
+    if (!eq(path, def.bundle)) return error.InvalidBundle;
+    const begin = Io.Clock.awake.now(init.io);
+    const pid = while (begin.durationTo(Io.Clock.awake.now(init.io)).toSeconds() < 60) {
+        if (try Runtime.readPid(init.io, .cwd())) |value| break value;
+        try Io.sleep(init.io, .fromMilliseconds(10), .awake);
+    } else return error.ContainerStartTimeout;
+    const fd = pidfd(pid) catch return 0;
+    defer _ = linux.close(fd);
+    var starting = true;
+    while (true) {
+        const elapsed = begin.durationTo(Io.Clock.awake.now(init.io)).toMilliseconds();
+        const delay = if (starting and elapsed < hc.start_period_ms) @min(hc.start_interval_ms, @as(u32, @intCast(hc.start_period_ms - elapsed))) else hc.interval_ms;
+        if (try Runtime.exited(fd, @intCast(delay))) return 0;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var temp = runtime;
+        temp.init.arena = &arena;
+        temp.arena = arena.allocator();
+        const status = probe(&temp, .cwd(), id, def, pid) catch |err| switch (err) {
+            error.ContainerPaused, error.ProbeBusy => continue,
+            error.ContainerNotRunning => return 0,
+            else => return err,
+        };
+        starting = status.status == .starting;
+    }
+}
+
+pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
+    if (args.len != 2 or !eq(args[0], "run")) return error.Usage;
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    const entry = try runtime.lookup(args[1]);
+    if (!entry.active or entry.pid == null) return error.ContainerNotRunning;
+    const def = try runtime.definition(entry.id);
+    const dir = try runtime.dir.openDir(init.io, entry.id, .{ .follow_symlinks = false });
+    defer dir.close(init.io);
+    const status = try probe(&runtime, dir, entry.id, def, entry.pid.?);
+    _ = try files.json(init, status);
+    return if (status.exit_code == 0) 0 else 1;
+}
+
+fn probe(runtime: *Runtime, dir: Dir, id: Bytes, def: Runtime.Definition, pid: linux.pid_t) !Status {
+    const init = runtime.init;
+    const io = init.io;
+    const hc = def.spec.health orelse return error.HealthCheckNotConfigured;
+    const lock = dir.createFile(io, "health.lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+        error.WouldBlock => return error.ProbeBusy,
+        else => return err,
+    };
+    defer lock.close(io);
+    const workload = try pidfd(pid);
+    defer _ = linux.close(workload);
+    if (dir.access(io, "paused", .{})) |_| return error.ContainerPaused else |err| if (err != error.FileNotFound) return err;
+    const current = try Runtime.state(io, runtime.arena, def.bundle) orelse return error.ContainerNotRunning;
+    if (current.pid != pid or try Runtime.exited(workload, 0)) return error.ContainerNotRunning;
+    const user = try engine.execUser(init, dir);
+    var spec = def.spec;
+    spec.argv = hc.argv;
+    spec.interactive = false;
+    spec.tty = false;
+    var status = try read(runtime, id);
+    const previous = status.status;
+    const started = (try runtime.readStatus(id)).started_at_ms orelse return error.ContainerNotRunning;
+    const in_grace = previous == .starting and files.now(io) - started < hc.start_period_ms;
+    var child = try engine.spawnExec(init, def.bundle, dir, id, spec, user, false, null, true);
+    defer if (child.id != null) child.kill(io);
+    const fd = try pidfd(child.id.?);
+    defer _ = linux.close(fd);
+    status.timed_out = !try Runtime.exited(fd, @intCast(hc.timeout_ms));
+    if (status.timed_out) {
+        var budget: usize = 256;
+        try cancelChildren(io, child.id.?, fd, &budget, 0);
+        if (!try Runtime.exited(fd, 500)) child.kill(io);
+        status.exit_code = 124;
+    } else status.exit_code = files.code(try child.wait(io));
+    if (try Runtime.exited(workload, 0)) return error.ContainerNotRunning;
+    status.checked_at_ms = files.now(io);
+    if (status.exit_code == 0) {
+        status.failing_streak = 0;
+        status.status = .healthy;
+    } else if (!in_grace) {
+        status.failing_streak +|= 1;
+        if (status.failing_streak >= hc.retries) status.status = .unhealthy;
+    }
+    try write(runtime, id, status);
+    if (previous != status.status) events.record(init, id, def.info.name, @tagName(status.status), status.exit_code);
+    return status;
+}
+
+// crun exec is the direct parent of the probe. Pin each child then verify
+// parentage again before interrupting it. Never signal the workload PID.
+fn children(io: Io, pid: linux.pid_t, buffer: []u8) !Bytes {
+    var path: [96]u8 = undefined;
+    const file = try Dir.cwd().openFile(io, try mem.print(&path, "/proc/{d}/task/{d}/children", .{ pid, pid }), .{});
+    defer file.close(io);
+    return buffer[0..try file.readPositionalAll(io, buffer, 0)];
+}
+
+fn cancelChildren(io: Io, pid: linux.pid_t, fd: linux.fd_t, budget: *usize, depth: usize) anyerror!void {
+    if (depth > 32 or budget.* == 0 or try Runtime.exited(fd, 0)) return;
+    var buf: [4096]u8 = undefined;
+    var check: [4096]u8 = undefined;
+    var list = mem.tokenizeScalar(u8, children(io, pid, &buf) catch return, ' ');
+    while (list.next()) |raw| {
+        if (budget.* == 0) break;
+        budget.* -= 1;
+        const child = std.fmt.parseInt(linux.pid_t, raw, 10) catch continue;
+        const child_fd = pidfd(child) catch continue;
+        defer _ = linux.close(child_fd);
+        var again = mem.tokenizeScalar(u8, children(io, pid, &check) catch return, ' ');
+        while (again.next()) |now| {
+            if (eq(now, raw)) break;
+        } else continue;
+        if (try Runtime.exited(fd, 0)) return;
+        const before = budget.*;
+        try cancelChildren(io, child, child_fd, budget, depth + 1);
+        // Let a shell reap its own children before orphaning zombies to a
+        // container PID 1 which may not implement wait(2).
+        if (before != budget.* and try Runtime.exited(child_fd, 20)) continue;
+        try Runtime.send(child_fd, .KILL);
+    }
+}
