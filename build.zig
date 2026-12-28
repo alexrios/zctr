@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
 
     const unit = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/unit.zig"),
+        .link_libc = true,
         .target = target,
         .optimize = optimize,
     }) });
@@ -24,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const smoke = b.addSystemCommand(&.{ "bash", "test.sh" });
     smoke.addArtifactArg(exe);
     tests.dependOn(&smoke.step);
-    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py" }) |path| {
+    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py", "tests/build.py" }) |path| {
         const integration = b.addSystemCommand(&.{ "python3", path });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);

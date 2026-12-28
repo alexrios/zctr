@@ -94,7 +94,7 @@ pub fn start(init: std.process.Init, target: Bytes, attached: bool) !u8 {
     return startBundle(&runtime, bundle, layers, !attached);
 }
 
-fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Layers, detached: bool) !u8 {
+pub fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Layers, detached: bool) !u8 {
     const init = runtime.init;
     const io = init.io;
     const arena = runtime.arena;
@@ -118,8 +118,8 @@ fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Laye
         .cwd = .{ .dir = bundle.dir },
         .inherit_dirs = if (layers) |l| l.dirs else &.{},
         .inherit_files = if (layers) |l| &.{ bundle.live, l.lease } else &.{bundle.live},
-        .stdin = if (detached) .ignore else .inherit,
-        .stdout = if (detached) .ignore else .inherit,
+        .stdin = if (detached or bundle.info.build_step) .ignore else .inherit,
+        .stdout = if (bundle.info.build_step) .{ .file = .stderr() } else if (detached) .ignore else .inherit,
         .stderr = if (detached) .{ .file = log } else .inherit,
     });
     if (detached) {
@@ -147,7 +147,7 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
         const group = try cg.recorded(init, .cwd(), id);
         const cgroup = if (group) |path_group| try arena.print("{s}/payload", .{path_group["/sys/fs/cgroup".len..]}) else null;
         if (cgroup == null and def.spec.limits.requested()) return error.CgroupDelegationUnavailable;
-        const storage = if (def.info.auto_remove) null else try runtime.storage(id);
+        const storage = if (def.info.auto_remove and !def.info.build_step) null else try runtime.storage(id);
         if (args.len < 3) return error.InvalidBundle;
         try users.enter(init, def.spec);
         if (eq(def.spec.network, "pasta")) try network.enter(io, try std.fmt.parseInt(linux.fd_t, args[2], 10));

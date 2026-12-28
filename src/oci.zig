@@ -102,7 +102,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
     for (spec.mounts) |m| {
         if (eq(m.destination, "/tmp")) tmp = true;
     }
-    if (!tmp) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
+    if (!tmp and !spec.build_step) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
     for (spec.tmpfs) |raw| {
         const m = try temporary(arena, raw);
         for (mounts.items) |other| if (eq(other.destination, m.destination)) return error.DuplicateMount;

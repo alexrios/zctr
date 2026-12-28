@@ -9,6 +9,7 @@ const Bytes = []const u8;
 const Tree = @import("tree.zig");
 const Spec = @import("options.zig").Spec;
 const Writer = @This();
+pub const Owner = struct { uid: u32 = 0, gid: u32 = 0 };
 const Handle = *opaque {};
 const Entry = *opaque {};
 const Api = struct {
@@ -39,7 +40,10 @@ handle: Handle,
 io: Io,
 spec: Spec,
 arena: mem.Allocator,
-links: std.AutoHashMapUnmanaged(u64, [:0]const u8) = .empty,
+owner: ?Owner = null,
+mode: ?u16 = null,
+host_context: bool = false,
+links: std.AutoHashMapUnmanaged([3]u64, [:0]const u8) = .empty,
 remaining: u64 = 1024 * 1024 * 1024,
 
 pub fn open(init: std.process.Init, spec: Spec, file: Io.File) !Writer {
@@ -110,9 +114,9 @@ pub fn add(self: *Writer, parent: Dir, name: Bytes, path: Bytes, st: linux.Statx
     defer api.entry_free(e);
     const z = try std.posix.toPosixPath(path);
     api.entry_set_pathname(e, &z);
-    api.entry_set_uid(e, inner(st.uid, self.spec.keep_uid));
-    api.entry_set_gid(e, inner(st.gid, self.spec.keep_gid));
-    api.entry_set_mode(e, st.mode & 0o171777);
+    api.entry_set_uid(e, if (self.owner) |o| o.uid else inner(st.uid, self.spec.keep_uid));
+    api.entry_set_gid(e, if (self.owner) |o| o.gid else inner(st.gid, self.spec.keep_gid));
+    api.entry_set_mode(e, if (self.mode) |mode| kind | mode else st.mode & 0o171777);
     api.entry_set_size(e, 0);
     api.entry_set_mtime(e, 0, 0);
     var target: [Dir.max_path_bytes]u8 = undefined;
@@ -122,7 +126,7 @@ pub fn add(self: *Writer, parent: Dir, name: Bytes, path: Bytes, st: linux.Statx
         target[n] = 0;
         api.entry_set_symlink(e, target[0..n :0]);
     } else if (kind == 0o100000 and st.nlink > 1) {
-        const found = try self.links.getOrPut(self.arena, st.ino);
+        const found = try self.links.getOrPut(self.arena, .{ st.dev_major, st.dev_minor, st.ino });
         if (found.found_existing) {
             link = true;
             api.entry_set_hardlink(e, found.value_ptr.*);
@@ -135,7 +139,7 @@ pub fn add(self: *Writer, parent: Dir, name: Bytes, path: Bytes, st: linux.Statx
     if (fd >= 0) {
         const source = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
         if ((try source.stat(self.io)).inode != st.ino) return error.SourceChanged;
-        try self.attributes(e, fd);
+        if (!self.host_context) try self.attributes(e, fd);
         if (kind == 0o100000) {
             if (st.size > self.remaining) return error.ContentTooLarge;
             self.remaining -= st.size;

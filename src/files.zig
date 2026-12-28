@@ -124,3 +124,16 @@ pub fn outputParent(init: std.process.Init, path: Bytes, tree: bool) !Dir {
     }
     return dir;
 }
+
+/// Read a regular configuration file without blocking on a FIFO or device.
+pub fn readRegular(init: std.process.Init, dir: Dir, path: Bytes, limit: usize) !Bytes {
+    const fd = try std.posix.openat(dir.handle, path, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true, .NOFOLLOW = true }, 0);
+    const file = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(init.io);
+    const st = try file.stat(init.io);
+    if (st.kind != .file) return error.ExpectedRegularFile;
+    if (st.size > limit) return error.ContentTooLarge;
+    const bytes = try init.arena.allocator().alloc(u8, @intCast(st.size));
+    if (try file.readPositionalAll(init.io, bytes, 0) != bytes.len) return error.SourceChanged;
+    return bytes;
+}

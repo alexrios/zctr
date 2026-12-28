@@ -43,6 +43,7 @@ pub const Spec = struct {
     keep_gid: u32 = 0,
     uid_count: u32 = 0,
     gid_count: u32 = 0,
+    build_step: bool = false,
     interactive: bool = false,
     tty: bool = false,
     discard_logs: bool = false,

@@ -21,7 +21,7 @@ pub fn run(init: std.process.Init, action: Action) !u8 {
     return 0;
 }
 
-fn execute(init: std.process.Init, action: Action, out: *Io.Writer) !void {
+pub fn execute(init: std.process.Init, action: Action, out: *Io.Writer) !void {
     var cache = Store.openCache(init, if (action == .images) .read else .edit) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -243,6 +243,7 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
     const arena = store.arena;
     var plan: Plan = .{};
     var roots = Set.init(arena);
+    try @import("buildcache.zig").retain(store, &roots);
     var refs = Set.init(arena);
     for (try records(store, .exclusive)) |ref| {
         try roots.put(ref.digest, {});

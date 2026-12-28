@@ -28,6 +28,8 @@ const usage =
     \\       zctr commit CONTAINER [IMAGE]
     \\       zctr mount [--timeout SECONDS] CONTAINER
     \\       zctr unmount CONTAINER
+    \\       zctr build -t IMAGE [-f FILE] [--build-arg NAME=VALUE] [--target STAGE] [--no-cache] CONTEXT
+    \\       zctr builder ls|du|prune [--json]
     \\       zctr images
     \\       zctr rmi IMAGE
     \\       zctr gc [--dry-run]
@@ -107,6 +109,9 @@ fn run(init: std.process.Init) !u8 {
     if (eq(cmd, "__health") and params.len == 1) return @import("health.zig").monitor(init, params[0]);
     if (eq(cmd, "healthcheck")) return @import("health.zig").run(init, params);
     if (eq(cmd, "events")) return @import("events.zig").run(init, params);
+    if (eq(cmd, "build")) return @import("builder.zig").run(init, params);
+    if (eq(cmd, "__build-layer")) return @import("buildroot.zig").pack(init, params);
+    if (eq(cmd, "builder")) return @import("buildcache.zig").run(init, params);
     if (eq(cmd, "__fs")) return @import("filesystem.zig").internal(init, params);
     if (eq(cmd, "cp") or eq(cmd, "mount") or eq(cmd, "unmount") or eq(cmd, "diff") or eq(cmd, "commit") or eq(cmd, "export")) return @import("filesystem.zig").run(init, cmd, params);
     if (eq(cmd, "save") or eq(cmd, "load") or eq(cmd, "import")) return @import("transport.zig").run(init, cmd, params);

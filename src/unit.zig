@@ -3,4 +3,6 @@ test {
     _ = @import("time.zig");
     _ = @import("policy.zig");
     _ = @import("dns.zig");
+    _ = @import("context.zig");
+    _ = @import("buildconfig.zig");
 }

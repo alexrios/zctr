@@ -41,6 +41,7 @@ pub const Info = struct {
     name: ?Bytes,
     image: ?Bytes,
     auto_remove: bool,
+    build_step: bool = false,
     log: ?output.Config = null,
     created_at_ms: i64 = 0,
     stop_signal: u8 = 15,
