@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 
 def digest(data):
@@ -493,16 +494,22 @@ def test_detached(root):
         assert "layers=0, partials=0, active=1" in zctr("gc")
         assert not (leases / first).exists() and (leases / last).exists()
 
-        # Simulate a runtime crash. Only target this fixture's verified
-        # crun parent, pinned with a pidfd before checking its identity.
+        # Detached crun exits and the supervisor adopts the workload.
+        # Pin the supervisor and verify its bundle before simulating a crash.
         bundle = bundles / last
         pid = int((bundle / "pid").read_text())
-        parent = Path("/proc") / Path(f"/proc/{pid}/stat").read_text().split()[3]
+        deadline = time.monotonic() + 5
+        while True:
+            parent = Path("/proc") / Path(f"/proc/{pid}/stat").read_text().split()[3]
+            if (parent / "comm").read_text().strip() == "zctr-watch":
+                break
+            assert time.monotonic() < deadline, "workload was not adopted"
+            time.sleep(.01)
         supervisor = os.pidfd_open(int(parent.name))
         workload = os.pidfd_open(pid)
         try:
-            if ((parent / "comm").read_text().strip() != "crun" or
-                    os.fsencode(bundle) not in (parent / "cmdline").read_bytes().split(b"\0")):
+            if ((parent / "comm").read_text().strip() != "zctr-watch" or
+                    not (parent / "cwd").samefile(bundle)):
                 raise AssertionError("unexpected runtime process")
             signal.pidfd_send_signal(supervisor, signal.SIGKILL)
             assert select.select([supervisor], [], [], 5)[0]

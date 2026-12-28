@@ -198,8 +198,8 @@ pub fn create(self: *Runtime, info: Info) !Bundle {
     const io = self.init.io;
     const lock = try self.guard();
     defer lock.close(io);
-    for (try self.scan()) |entry| {
-        if (info.name) |name| {
+    if (info.name) |name| {
+        for (try self.scan()) |entry| {
             if (mem.eql(u8, name, entry.info.name orelse "") or mem.eql(u8, name, entry.id))
                 return error.ContainerNameInUse;
         }

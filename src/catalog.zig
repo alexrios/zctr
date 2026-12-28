@@ -306,6 +306,7 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
             const digest = if (legacy) try arena.print("sha256:{s}", .{entry.name}) else blk: {
                 var buf: [2 * Dir.max_path_bytes + 73]u8 = undefined;
                 const lease = try layer_cache.readLease(io, file, entry.name, &buf);
+                if (!live) live = try Runtime.hasWorkload(io, arena, lease.bundle);
                 if (!live) if (lease.definition) |path| {
                     const record = try std.fs.path.join(arena, &.{ path, "definition.json" });
                     if (Dir.accessAbsolute(io, record, .{})) |_| {
@@ -313,7 +314,6 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
                         continue;
                     } else |err| if (err != error.FileNotFound) return err;
                 };
-                if (!live) live = try Runtime.hasWorkload(io, arena, lease.bundle);
                 break :blk try arena.dupe(u8, lease.digest);
             };
             if (live) {

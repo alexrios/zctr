@@ -332,7 +332,7 @@ directories and obsolete cache bookkeeping files.
 
 Pulls and startup hold a shared cache lock. Removal and GC wait for those
 operations. Each container holds a lease for its image, so unrelated
-images can be collected during a run. If crun dies while its workload
+images can be collected during a run. If the supervisor dies while its workload
 survives, GC checks the saved runtime state before releasing the image.
 If the cache is busy or a different cache is selected during container
 removal, the next GC can reclaim the expired lease as metadata. A damaged
@@ -354,7 +354,12 @@ sees neither the private mounts nor the container root as a global mount.
 
 A fresh zctr process sets up the user and mount namespaces, maps the calling
 user, makes mount propagation private and mounts the overlay. It then becomes
-crun. The parent stays in the host namespaces. The kernel releases the mounts
+crun. The parent stays in the host namespaces. For detached runs, crun
+exits after startup and the Linux child subreaper `zctr-watch` adopts the
+workload, handles its logs and records its exit status. With `--network=none`
+or `--network=host`, this leaves one resident supervisor per container.
+The default pasta network also needs its own networking process.
+The kernel releases the mounts
 when the namespaces go away. A failed namespace or mount operation stops
 startup with exit status 125.
 

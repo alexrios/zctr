@@ -164,12 +164,15 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
         try users.enter(init, def.spec);
         if (eq(def.spec.network, "pasta")) try network.enter(io, try std.fmt.parseInt(linux.fd_t, args[2], 10));
         if (def.spec.rootfs == null) try overlay.enter(io, arena, args[3..], storage, def.spec);
-        try oci.write(init, def.spec, cgroup);
+        // The supervisor supplies an existing PTY through inherited stdio.
+        var spec = def.spec;
+        if (detached) spec.tty = false;
+        try oci.write(init, spec, cgroup);
         var base = try Runtime.crun(arena, path);
         if (cgroup != null) base[4] = "--cgroup-manager=cgroupfs";
-        const command = [_]Bytes{ "run", "--bundle", path, "--pid-file", try arena.print("{s}/pid", .{path}), id };
+        const command = [_]Bytes{ "--bundle", path, "--pid-file", try arena.print("{s}/pid", .{path}), id };
         const log = [_]Bytes{ "--log", try arena.print("{s}/crun.log", .{path}) };
-        return std.process.replace(io, .{ .argv = if (detached) &(base ++ log ++ command) else &(base ++ command) });
+        return std.process.replace(io, .{ .argv = if (detached) &(base ++ log ++ [_]Bytes{ "run", "--detach" } ++ command) else &(base ++ [_]Bytes{"run"} ++ command) });
     }
     if (detached and linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
@@ -266,6 +269,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
         _ = linux.close(channel);
         Dir.cwd().deleteFile(io, "input") catch {};
     };
+    if (detached) _ = try std.posix.prctl(.SET_CHILD_SUBREAPER, .{1});
     var child = try std.process.spawn(io, .{
         .argv = command.items,
         .inherit_dirs = dirs.items,
@@ -288,7 +292,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     defer if (timer) |*helper| helper.kill(io);
     events.record(init, id, def.info.name, "start", null);
     try runtime.setStatus(id, status);
-    const result = if (log) |l| try collect(init, &child, l, channel, pty) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
+    const result = if (detached) try watchDetached(init, &child, log, channel, pty, if (net) |n| n.id else null) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
     const started = try Runtime.readPid(io, .cwd()) != null;
     const stopped = if (Dir.cwd().access(io, "stop.request", .{})) |_| true else |_| false;
     status.finished_at_ms = files.now(io);
@@ -309,6 +313,59 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
         if (detail.len != 0) try Io.File.stderr().writeStreamingAll(io, detail);
     }
     return result;
+}
+
+// crun exits after publishing the PID. Keep its pipes open for the
+// adopted workload, including when it already exited during startup.
+fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, channel: linux.fd_t, pty: ?Terminal.Pty, network_pid: ?linux.pid_t) !u8 {
+    const io = init.io;
+    var launcher = child.*;
+    launcher.stdin = null;
+    launcher.stdout = null;
+    launcher.stderr = null;
+    child.id = null;
+    const term = try launcher.wait(io);
+    if (!term.success()) return files.code(term);
+    const pid = try Runtime.readPid(io, .cwd()) orelse return error.InvalidContainerPid;
+    // The intermediate crun process can outlive its launcher briefly.
+    // Verify parentage before forwarding signals or waiting on the PID.
+    var info: linux.siginfo_t = undefined;
+    const flags = linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT;
+    for (0..1000) |_| {
+        switch (linux.errno(linux.waitid(.PID, pid, &info, flags, null))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            .CHILD => try Io.sleep(io, .fromMilliseconds(1), .awake),
+            else => return error.RuntimeWaitFailed,
+        }
+    } else return error.RuntimeWaitFailed;
+    // Reap adopted launch helpers without consuming the workload's status.
+    while (linux.errno(linux.waitid(.ALL, 0, &info, flags, null)) == .SUCCESS) {
+        const exited = info.fields.common.first.piduid.pid;
+        if (exited <= 0 or exited == pid or exited == network_pid) break;
+        var status: i32 = 0;
+        _ = linux.waitpid(exited, &status, 0);
+    }
+    child.id = pid;
+    if (@import("builtin").mode != .debug) _ = std.c.dl_iterate_phdr(releaseStartupCode, null);
+    if (log) |l| return collect(init, child, l, channel, pty);
+    return files.code(try child.wait(io));
+}
+
+// A detached supervisor spends most of its life waiting. Drop only full
+// file-backed pages of the main executable's read-only text. The kernel
+// faults log handling and exit paths back in on demand.
+fn releaseStartupCode(info: *std.c.dl_phdr_info, _: usize, _: ?*anyopaque) callconv(.c) c_int {
+    if (@intFromPtr(info.phdr) != std.c.getauxval(std.elf.AT.PHDR)) return 0;
+    const page = std.heap.pageSize();
+    for (info.phdr[0..info.phnum]) |segment| {
+        if (segment.type != .LOAD or !segment.flags.X or segment.flags.W) continue;
+        const addr = info.addr + segment.vaddr;
+        const first = mem.alignForward(usize, addr, page);
+        const end = mem.alignBackward(usize, addr + segment.filesz, page);
+        if (end > first) _ = linux.madvise(@ptrFromInt(first), end - first, linux.MADV.DONTNEED);
+    }
+    return 1;
 }
 
 fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel: linux.fd_t, pty: ?Terminal.Pty) !u8 {
