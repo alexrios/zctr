@@ -50,6 +50,7 @@ const Network = struct {
     prefix: u8,
     created_at_ms: i64,
     internal: bool,
+    owner: ?Bytes = null,
 };
 
 const Member = struct {
@@ -90,7 +91,7 @@ fn list(runtime: *Runtime, dir: Dir) ![]const Network {
     return result.items;
 }
 
-fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool) !void {
+fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, owner: ?Bytes) !void {
     if (!valid(name)) return error.InvalidNetwork;
     var taken: [256]bool = @splat(false);
     for (try list(runtime, dir)) |n| {
@@ -106,6 +107,7 @@ fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool) !void {
         .prefix = @intCast(prefix),
         .created_at_ms = files.now(runtime.init.io),
         .internal = internal,
+        .owner = owner,
     });
 }
 
@@ -143,7 +145,13 @@ pub fn allocate(runtime: *Runtime, id: Bytes, spec: *Options.Spec) !void {
     const dir = try directory(runtime);
     defer dir.close(io);
     const endpoints = try runtime.arena.dupe(Endpoint, spec.networks);
-    for (endpoints) |*endpoint| try reserve(runtime, dir, id, endpoint);
+    for (endpoints) |*endpoint| {
+        if (spec.project) |project| {
+            const info = try read(runtime, dir, endpoint.name);
+            if (!eq(info.owner orelse "", project.owner)) return error.NetworkOwnedOutsideProject;
+        }
+        try reserve(runtime, dir, id, endpoint);
+    }
     if (spec.ports.len > 0 and !outbound(endpoints)) return error.InternalNetworkCannotPublish;
     spec.networks = endpoints;
 }
@@ -222,7 +230,7 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
         if (eq(cmd, "create")) {
             const internal = args.len == 3 and eq(args[1], "--internal");
             if (args.len != 2 and !internal) return error.Usage;
-            try create(&runtime, dir, name, internal);
+            try create(&runtime, dir, name, internal, null);
             try out.print("{s}\n", .{name});
         } else if (eq(cmd, "connect") or eq(cmd, "disconnect")) {
             const id = try change(&runtime, dir, args[1..], eq(cmd, "connect"));
@@ -263,4 +271,26 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     }
     try Io.File.stdout().writeStreamingAll(io, buf.written());
     return 0;
+}
+
+pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: bool) !void {
+    const dir = try directory(runtime);
+    defer dir.close(runtime.init.io);
+    const info = read(runtime, dir, name) catch |err| switch (err) {
+        error.NetworkNotFound => return create(runtime, dir, name, internal, owner),
+        else => return err,
+    };
+    if (!eq(info.owner orelse "", owner)) return error.NetworkOwnedOutsideProject;
+    if (info.internal != internal) return error.RecreateProjectNetwork;
+}
+
+pub fn projectRemove(runtime: *Runtime, owner: Bytes) !void {
+    const dir = try directory(runtime);
+    defer dir.close(runtime.init.io);
+    const entries = try runtime.scan();
+    for (try list(runtime, dir)) |net| {
+        if (!eq(net.owner orelse "", owner) or (try members(runtime, entries, net)).len != 0) continue;
+        try dir.deleteFile(runtime.init.io, net.name);
+        try links.cleanup(runtime.init, net.key);
+    }
 }

@@ -1,4 +1,6 @@
 test {
+    _ = @import("yaml.zig");
+    _ = @import("interpolate.zig");
     _ = @import("registry.zig");
     _ = @import("time.zig");
     _ = @import("policy.zig");

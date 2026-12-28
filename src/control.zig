@@ -9,6 +9,13 @@ const files = @import("files.zig");
 const engine = @import("engine.zig");
 const Bytes = []const u8;
 
+pub fn stateName(entry: Runtime.Entry, s: Runtime.Status, paused: bool) Bytes {
+    if (!entry.active) return if (s.state == .running or s.state == .restarting) "exited" else @tagName(s.state);
+    if (s.state == .restarting) return "restarting";
+    if (paused) return "paused";
+    return if (entry.pid == null) "starting" else "running";
+}
+
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (args.len == 0) return error.Usage;
     const io = init.io;
@@ -38,7 +45,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (eq(cmd, "inspect")) {
         const s = try runtime.readStatus(entry.id);
         const def = try runtime.definition(entry.id);
-        const state: Bytes = if (entry.active) (if (s.state == .restarting) "restarting" else if (paused) "paused" else if (entry.pid == null) "starting" else "running") else if (s.state == .running or s.state == .restarting) "exited" else @tagName(s.state);
+        const state = stateName(entry, s, paused);
         return files.json(init, .{
             .id = entry.id,
             .name = entry.info.name,
@@ -55,6 +62,8 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
             .restart_policy = def.spec.restart,
             .health = if (def.spec.health != null) try @import("health.zig").read(&runtime, entry.id) else null,
             .auto_remove = entry.info.auto_remove,
+            .project = if (def.spec.project) |p| p.name else null,
+            .service = if (def.spec.project) |p| p.service else null,
             .user = def.spec.user,
             .userns = def.spec.userns,
             .cwd = def.spec.cwd,

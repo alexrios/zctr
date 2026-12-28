@@ -51,6 +51,9 @@ pub fn monitor(init: std.process.Init, parent_arg: Bytes) !u8 {
     const parent = try std.fmt.parseInt(linux.pid_t, parent_arg, 10);
     if (parent <= 1 or linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or linux.getppid() != parent) return 0;
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-health")}) catch {};
+    // Keep short-lived crun exec intermediates local to the probe loop.
+    // A supervising subreaper may be waiting on the workload itself.
+    _ = try std.posix.prctl(.SET_CHILD_SUBREAPER, .{1});
     var runtime = try Runtime.open(init);
     defer runtime.close();
     const path = try std.process.currentPathAlloc(init.io, runtime.arena);
@@ -76,6 +79,13 @@ pub fn monitor(init: std.process.Init, parent_arg: Bytes) !u8 {
         var temp = runtime;
         temp.init.arena = &arena;
         temp.arena = arena.allocator();
+        defer {
+            var status: i32 = 0;
+            while (true) {
+                const result = linux.waitpid(-1, &status, linux.W.NOHANG);
+                if (result == 0 or linux.errno(result) != .SUCCESS) break;
+            }
+        }
         const status = probe(&temp, .cwd(), id, def, pid) catch |err| switch (err) {
             error.ContainerPaused, error.ProbeBusy => continue,
             error.ContainerNotRunning => return 0,

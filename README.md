@@ -7,6 +7,7 @@ can still change.
 zctr builds, pulls and pushes OCI images, checks digests and runs containers through
 crun with shared read-only layers, persistent OverlayFS writes, volumes,
 interactive terminals, pasta, named networks, cgroup limits and bounded logs.
+It can start multi-service projects from a Compose file.
 
 ```sh
 mise install
@@ -16,12 +17,12 @@ mise run build
 
 Requires an unprivileged Linux account, user namespaces, OverlayFS, crun,
 pasta and libarchive.so.13. Multi-user images need subordinate IDs and
-the installed newuidmap and newgidmap helpers.
+the installed newuidmap and newgidmap helpers. Compose requires libyaml-0.so.2.
 
 ## Still to cover
 
 - Further isolation and recovery testing
-- Compose support
+- More Compose directives and build instructions
 - Cross-architecture testing, benchmarks and release packaging
 
 ## How it works
@@ -36,4 +37,4 @@ zctr rejects UID 0. It checks runtime identity before sending signals and
 never falls back to privileged execution. Digests check content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)

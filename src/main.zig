@@ -29,6 +29,7 @@ const usage =
     \\       zctr mount [--timeout SECONDS] CONTAINER
     \\       zctr unmount CONTAINER
     \\       zctr build -t IMAGE [-f FILE] [--build-arg NAME=VALUE] [--target STAGE] [--no-cache] CONTEXT
+    \\       zctr compose [-f FILE] [-p NAME] up|down|start|stop|restart|ps|logs|exec|build|pull|config [OPTIONS]
     \\       zctr builder ls|du|prune [--json]
     \\       zctr images
     \\       zctr rmi IMAGE
@@ -109,6 +110,7 @@ fn run(init: std.process.Init) !u8 {
     if (eq(cmd, "__health") and params.len == 1) return @import("health.zig").monitor(init, params[0]);
     if (eq(cmd, "healthcheck")) return @import("health.zig").run(init, params);
     if (eq(cmd, "events")) return @import("events.zig").run(init, params);
+    if (eq(cmd, "compose")) return @import("compose.zig").run(init, params);
     if (eq(cmd, "build")) return @import("builder.zig").run(init, params);
     if (eq(cmd, "__build-layer")) return @import("buildroot.zig").pack(init, params);
     if (eq(cmd, "builder")) return @import("buildcache.zig").run(init, params);

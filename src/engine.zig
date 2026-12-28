@@ -23,7 +23,11 @@ const Bytes = []const u8;
 const eq = Options.eq;
 
 pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
-    var opt = try Options.parse(init, args, if (create) .create else .run);
+    return launchOptions(init, try Options.parse(init, args, if (create) .create else .run), create, null);
+}
+
+pub fn launchOptions(init: std.process.Init, selected: Options, create: bool, result_id: ?*Bytes) !u8 {
+    var opt = selected;
     const io = init.io;
     const arena = init.arena.allocator();
     var runtime = try Runtime.open(init);
@@ -43,6 +47,9 @@ pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
     } else {
         store = try image.Store.open(init, opt.target, opt.policy);
         img = try store.?.resolve();
+        if (opt.spec.digest) |expected| {
+            if (!eq(expected, img.?.digest)) return error.ImageChangedDuringStartup;
+        }
         opt.spec.digest = img.?.digest;
     }
     try opt.resolve(init, if (img) |i| i.defaults else .{});
@@ -69,6 +76,10 @@ pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
     }
     if (create) {
         keep = true;
+        if (result_id) |out| {
+            out.* = bundle.id;
+            return 0;
+        }
         return files.stdout(init, "{s}\n", .{bundle.id});
     }
     const result = try startBundle(&runtime, bundle, layers, opt.detached);

@@ -145,7 +145,7 @@ pub fn tmpTarget(raw: Bytes) Bytes {
     return if (mem.cutScalar(u8, raw, ':')) |p| p[0] else raw;
 }
 
-const Info = struct { name: Bytes, anonymous: bool, created_at_ms: i64 };
+const Info = struct { name: Bytes, anonymous: bool, created_at_ms: i64, owner: ?Bytes = null };
 
 fn open(init: std.process.Init) !Dir {
     const base = try files.private(init.io, .cwd(), try files.base(init, .data));
@@ -153,7 +153,7 @@ fn open(init: std.process.Init) !Dir {
     return files.private(init.io, base, "volumes");
 }
 
-fn ensure(init: std.process.Init, volumes: Dir, name: Bytes, anonymous: bool) !void {
+fn ensure(init: std.process.Init, volumes: Dir, name: Bytes, anonymous: bool, owner: ?Bytes) !void {
     if (!Runtime.validName(name)) return error.InvalidVolumeName;
     const io = init.io;
     volumes.createDir(io, name, .fromMode(0o700)) catch |err| {
@@ -163,20 +163,21 @@ fn ensure(init: std.process.Init, volumes: Dir, name: Bytes, anonymous: bool) !v
         try files.checkPrivate(existing);
         const info = try files.read(init, existing, "volume.json", Info);
         if (!eq(info.name, name)) return error.InvalidVolume;
+        if (owner) |token| if (!eq(info.owner orelse "", token)) return error.VolumeOwnedOutsideProject;
         return;
     };
     errdefer volumes.deleteTree(io, name) catch {};
     const dir = try volumes.openDir(io, name, .{ .follow_symlinks = false });
     defer dir.close(io);
-    try files.write(init, dir, "volume.json", Info{ .name = name, .anonymous = anonymous, .created_at_ms = files.now(io) });
+    try files.write(init, dir, "volume.json", Info{ .name = name, .anonymous = anonymous, .created_at_ms = files.now(io), .owner = owner });
 }
 
-pub fn reserve(init: std.process.Init, mounts: []const Mount) !void {
+pub fn reserve(init: std.process.Init, mounts: []const Mount, owner: ?Bytes) !void {
     if (mounts.len == 0) return;
     const volumes = try open(init);
     defer volumes.close(init.io);
     for (mounts) |m| {
-        if (m.kind == .volume) try ensure(init, volumes, m.source, m.anonymous);
+        if (m.kind == .volume) try ensure(init, volumes, m.source, m.anonymous, owner);
     }
 }
 
@@ -331,7 +332,7 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
         const arg = if (args.len == 2) args[1] else "";
         if (eq(cmd, "create")) {
             const name = if (args.len == 1) try files.nonce(init) else arg;
-            try ensure(init, volumes, name, args.len == 1);
+            try ensure(init, volumes, name, args.len == 1, null);
             try out.writer.print("{s}\n", .{name});
         } else {
             const counts = try references(&runtime);
@@ -380,4 +381,28 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     }
     try Io.File.stdout().writeStreamingAll(io, out.written());
     return 0;
+}
+
+// The caller holds the same guard used for container definitions.
+pub fn projectCreate(init: std.process.Init, name: Bytes, owner: Bytes) !void {
+    const dir = try open(init);
+    defer dir.close(init.io);
+    try ensure(init, dir, name, false, owner);
+}
+
+pub fn projectRemove(runtime: *Runtime, owner: Bytes) !void {
+    const init = runtime.init;
+    const dir = try open(init);
+    defer dir.close(init.io);
+    const counts = try references(runtime);
+    var it = dir.iterate();
+    var names: std.ArrayList(Bytes) = .empty;
+    while (try it.next(init.io)) |item| {
+        if (item.kind != .directory or !Runtime.validName(item.name) or counts.contains(item.name)) continue;
+        const sub = try dir.openDir(init.io, item.name, .{ .follow_symlinks = false });
+        defer sub.close(init.io);
+        const info = try files.read(init, sub, "volume.json", Info);
+        if (eq(info.owner orelse "", owner)) try names.append(runtime.arena, try runtime.arena.dupe(u8, item.name));
+    }
+    for (names.items) |name| try remove(init, dir, name);
 }

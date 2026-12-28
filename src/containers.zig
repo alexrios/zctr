@@ -126,7 +126,7 @@ pub fn persist(self: *Runtime, bundle: Bundle, spec: Options.Spec) !void {
     defer lock.close(io);
     var configured = spec;
     try @import("networks.zig").allocate(self, bundle.id, &configured);
-    try volumes.reserve(self.init, spec.mounts);
+    try volumes.reserve(self.init, spec.mounts, if (spec.project) |project| project.owner else null);
     errdefer volumes.release(self, spec.mounts) catch {};
     try self.setStatus(bundle.id, .{});
     try files.write(self.init, dir, "definition.json", Definition{ .spec = configured, .info = bundle.info, .bundle = bundle.path });

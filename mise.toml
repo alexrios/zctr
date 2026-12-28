@@ -20,3 +20,7 @@ run = "python3 tests/workloads.py zig-out/bin/zctr"
 [tasks.test-registry]
 depends = ["build"]
 run = "python3 tests/registry.py zig-out/bin/zctr"
+
+[tasks.test-compose]
+depends = ["build"]
+run = "python3 tests/compose_workloads.py zig-out/bin/zctr"

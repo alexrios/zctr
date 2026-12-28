@@ -26,12 +26,17 @@ env: List = .empty,
 env_files: List = .empty,
 workdir: ?Bytes = null,
 entrypoint: ?Bytes = null,
+entrypoint_args: ?[]const Bytes = null,
+clear_command: bool = false,
 user: ?Bytes = null,
 stop_signal: ?u8 = null,
 spec: Spec = .{},
 health: policy_spec.Overrides = .{},
 
+pub const Project = struct { name: Bytes, owner: Bytes, service: Bytes, hash: Bytes };
+
 pub const Spec = struct {
+    project: ?Project = null,
     argv: []const Bytes = &.{},
     env: []const Bytes = &.{},
     cwd: Bytes = "/",
@@ -239,12 +244,14 @@ pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults)
     const arena = init.arena.allocator();
     const spec = &self.spec;
     var argv: List = .empty;
-    if (self.entrypoint) |v| {
+    if (self.entrypoint_args) |values| {
+        try argv.appendSlice(arena, values);
+    } else if (self.entrypoint) |v| {
         if (v.len != 0) try argv.append(arena, v);
     } else try argv.appendSlice(arena, defaults.Entrypoint orelse &.{});
     if (self.command.len != 0) {
         try argv.appendSlice(arena, self.command);
-    } else if (self.entrypoint == null) try argv.appendSlice(arena, defaults.Cmd orelse &.{});
+    } else if (self.entrypoint == null and self.entrypoint_args == null and !self.clear_command) try argv.appendSlice(arena, defaults.Cmd orelse &.{});
     if (argv.items.len == 0 or argv.items[0].len == 0) return error.MissingCommand;
     for (argv.items) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidCommand;
     spec.argv = argv.items;
