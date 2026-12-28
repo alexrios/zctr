@@ -25,6 +25,7 @@ const Opt = struct {
     file: ?Bytes = null,
     target: ?Bytes = null,
     platform: ?image.Platform = null,
+    format: image.Schema = .oci,
     context: Bytes = "",
     args: Vars = .empty,
     cache: bool = true,
@@ -46,6 +47,8 @@ const Opt = struct {
                 opt.target = v;
             } else if (try Options.value(args, &i, "--platform")) |v| {
                 opt.platform = try image.Platform.parse(v);
+            } else if (try Options.value(args, &i, "--format")) |v| {
+                opt.format = std.meta.stringToEnum(image.Schema, v) orelse return error.InvalidImageFormat;
             } else if (try Options.value(args, &i, "--network")) |v| {
                 if (!eq(v, "none") and !eq(v, "pasta")) return error.InvalidBuildNetwork;
                 opt.network = v;
@@ -123,7 +126,8 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     const dir = try cache.open(&store);
     defer dir.close(io);
     var builder = Builder{ .init = init, .store = &store, .dir = dir, .context = context, .filter = filter, .opt = opt, .arena = arena };
-    const result = try builder.build(rows);
+    var result = try builder.build(rows);
+    if (opt.format == .docker) result = try store.assembleFormat(result.config, result.layers, .docker);
     try unpacked.verify(&store, result);
     try store.tag(tag, result.digest);
     if (!opt.quiet) std.debug.print("Built {s} ({d}/{d} cached)\n", .{ try tag.canonical(arena), builder.hits, builder.steps });
@@ -198,13 +202,7 @@ fn from(self: *Builder, value: Bytes) !void {
         if (selected_platform) |p| if (!stage.img.platform.matches(p)) return error.NoMatchingPlatform;
         inherited = try stage.args.clone(self.arena);
         break :blk stage.img;
-    } else if (eq(args[0], "scratch")) try self.store.assemble(.{
-        .architecture = target.architecture,
-        .variant = target.variant,
-        .os = "linux",
-        .config = .{},
-        .rootfs = .{ .type = "layers", .diff_ids = &.{} },
-    }, &.{}) else blk: {
+    } else if (eq(args[0], "scratch")) try self.store.emptyScratch(target) else blk: {
         var upstream = try image.Store.open(self.init, args[0], self.opt.policy);
         defer upstream.close();
         upstream.target = target;

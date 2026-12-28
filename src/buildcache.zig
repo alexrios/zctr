@@ -61,6 +61,13 @@ pub fn retain(store: *Store, roots: *std.StringHashMap(void)) !void {
 }
 
 pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
+    if (args.len >= 1) {
+        const work = @import("workbuild.zig");
+        if (eq(args[0], "from")) return work.from(init, args[1..]);
+        if (eq(args[0], "config")) return work.config(init, args[1..]);
+        if (eq(args[0], "copy") or eq(args[0], "add")) return work.copy(init, args[1..], eq(args[0], "add"));
+        if (eq(args[0], "run")) return work.runStep(init, args[1..]);
+    }
     if (args.len < 1 or args.len > 2) return error.Usage;
     const prune = eq(args[0], "prune");
     const json = args.len == 2 and eq(args[1], "--json");

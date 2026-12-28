@@ -29,6 +29,10 @@ const Request = struct {
     timeout: u32 = 900,
     output: Bytes = "-",
     tag: ?Bytes = null,
+    format: image.Schema = .oci,
+    squash: bool = false,
+    rm_after: bool = false,
+    author: ?Bytes = null,
 };
 
 fn split(raw: Bytes) ?[2]Bytes {
@@ -77,6 +81,17 @@ fn parse(init: std.process.Init, cmd: Bytes, args: []const Bytes) !Request {
             req.output = v;
             pos += 1;
         },
+        .commit => while (pos < args.len and mem.startsWith(u8, args[pos], "-")) : (pos += 1) {
+            if (eq(args[pos], "--squash")) {
+                req.squash = true;
+            } else if (eq(args[pos], "--rm")) {
+                req.rm_after = true;
+            } else if (try Options.value(args, &pos, "--format") orelse try Options.value(args, &pos, "-f")) |v| {
+                req.format = std.meta.stringToEnum(image.Schema, v) orelse return error.InvalidImageFormat;
+            } else if (try Options.value(args, &pos, "--author")) |v| {
+                req.author = v;
+            } else return error.Usage;
+        },
         else => {},
     };
     if (args.len <= pos) return error.Usage;
@@ -103,7 +118,7 @@ fn runningRoot(init: std.process.Init, entry: Runtime.Entry, path: Bytes) !Dir {
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     var runtime = try Runtime.open(init);
     defer runtime.close();
-    if (eq(cmd, "unmount")) {
+    if (eq(cmd, "unmount") or eq(cmd, "umount")) {
         if (args.len != 1) return error.Usage;
         return unmount(&runtime, args[0]);
     }
@@ -119,17 +134,20 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (entry.active and req.action != .extract and req.action != .insert) return error.StopContainerForFilesystemAccess;
     if (req.action == .insert and def.spec.read_only) return error.ReadOnlyContainer;
     const lock = try runtime.filesystem(entry.id);
-    defer lock.close(io);
+    var lock_open = true;
+    defer if (lock_open) lock.close(io);
     const dir = try runtime.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
     defer dir.close(io);
     const path = try std.fs.path.join(arena, &.{ runtime.path, entry.id });
     const running = if (entry.active) try runningRoot(init, entry, path) else null;
     defer if (running) |root| root.close(io);
+    const overrides = if (req.action == .commit) try @import("workbuild.zig").loadOverrides(&runtime, entry.id) else @import("workbuild.zig").Overrides{};
     guard.close(io);
     held = false;
 
     var store = try image.Store.open(init, "local", .never);
     defer store.close();
+    store.target = null;
     const img = try store.inspect(def.spec.digest.?);
     var layers: ?unpacked.Layers = null;
     defer if (layers) |l| l.close(io);
@@ -169,23 +187,35 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     const result = files.code(try child.wait(io));
     if (result != 0) return result;
     if (dest) |*file| try file.replace(io);
-    if (tar) |file| return commit(init, &store, img, entry.id, file, req.tag);
+    if (tar) |file| {
+        const out_digest = try commit(&store, img, entry.id, file, req, overrides);
+        if (req.rm_after) {
+            lock.close(io);
+            lock_open = false;
+            try runtime.removeCommitted(entry.id, entry.info);
+        }
+        return files.stdout(init, "{s}\n", .{out_digest});
+    }
     return 0;
 }
 
-fn commit(init: std.process.Init, store: *image.Store, img: image.Image, id: Bytes, tar: Io.File, name: ?Bytes) !u8 {
+fn commit(store: *image.Store, img: image.Image, id: Bytes, tar: Io.File, req: Request, overrides_in: @import("workbuild.zig").Overrides) !Bytes {
     const arena = store.arena;
-    const ref = try Reference.parse(arena, name orelse try arena.print("local/snapshot:{s}", .{id[0..12]}));
+    const ref = try Reference.parse(arena, req.tag orelse try arena.print("local/snapshot:{s}", .{id[0..12]}));
     const desc = try store.putFile("application/vnd.oci.image.layer.v1.tar", tar, image.max_compressed);
-    const layers = try std.mem.concat(arena, image.Descriptor, &.{ img.layers, &.{desc} });
+    const layers = if (req.squash) try arena.dupe(image.Descriptor, &.{desc}) else try std.mem.concat(arena, image.Descriptor, &.{ img.layers, &.{desc} });
     var cfg = img.config;
-    cfg.rootfs.diff_ids = try mem.concat(arena, Bytes, &.{ img.diff_ids, &.{desc.digest} });
-    cfg.history = try mem.concat(arena, image.History, &.{ cfg.history orelse &.{}, &.{.{ .created_by = "zctr commit" }} });
+    cfg.rootfs.diff_ids = if (req.squash) try arena.dupe(Bytes, &.{desc.digest}) else try mem.concat(arena, Bytes, &.{ img.diff_ids, &.{desc.digest} });
+    var ov = overrides_in;
+    if (req.author) |a| ov.author = a;
+    try @import("workbuild.zig").applyOverrides(arena, &cfg, ov);
+    const hist = image.History{ .created_by = ov.created_by orelse "zctr commit", .author = ov.author };
+    cfg.history = if (req.squash) try arena.dupe(image.History, &.{hist}) else try mem.concat(arena, image.History, &.{ cfg.history orelse &.{}, &.{hist} });
     cfg.created = null;
-    const result = try store.assemble(cfg, layers);
+    const result = try store.assembleFormat(cfg, layers, req.format);
     try unpacked.verify(store, result);
     try store.tag(ref, result.digest);
-    return files.stdout(init, "{s}\n", .{result.digest});
+    return result.digest;
 }
 
 fn mounted(init: std.process.Init, dir: Dir, path: Bytes, nonce: Bytes, pid: linux.pid_t) !u8 {
@@ -327,7 +357,7 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
             return error.ReadOnlyRemountFailed;
         return serve(init, args[1], req.timeout);
     }
-    const flatten = req.action == .@"export";
+    const flatten = req.action == .@"export" or (req.action == .commit and req.squash);
     const upper = if (!flatten) try Dir.cwd().openDir(io, "scratch/fs/upper", .{ .iterate = true, .follow_symlinks = false }) else null;
     defer if (upper) |u| u.close(io);
     const count = args.len - 3 - @as(usize, @intFromBool(args.len > 3 and eq(args[3], "--whiteouts")));

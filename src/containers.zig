@@ -482,6 +482,10 @@ pub fn logs(self: *Runtime, target: Bytes, view: output.View) !u8 {
     return 0;
 }
 
+pub fn removeCommitted(self: *Runtime, id: Bytes, info: Info) !void {
+    try self.remove(id, info);
+}
+
 fn remove(self: *Runtime, id: Bytes, info: Info) !void {
     const lock = try self.guard();
     defer lock.close(self.init.io);

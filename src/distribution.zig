@@ -24,6 +24,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     const pull = eq(cmd, "pull");
     const history = eq(cmd, "history");
     var platform: ?image.Platform = null;
+    var format: ?image.Schema = null;
     var json = false;
     var name: ?Bytes = null;
     var dest: ?Bytes = null;
@@ -32,6 +33,9 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         const arg = args[i];
         if (try Options.value(args, &i, "--platform")) |v| {
             platform = try image.Platform.parse(v);
+        } else if (eq(cmd, "push") and mem.startsWith(u8, arg, "--format")) {
+            const v = (try Options.value(args, &i, "--format")) orelse return error.Usage;
+            format = std.meta.stringToEnum(image.Schema, v) orelse return error.InvalidImageFormat;
         } else if (eq(arg, "--json")) {
             json = true;
         } else if (mem.startsWith(u8, arg, "-")) return error.Usage else if (name == null) {
@@ -41,9 +45,22 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         } else return error.Usage;
     }
     const input = name orelse return error.Usage;
+    if (eq(cmd, "push") and platform == null) {
+        const dst_ref = try registry.Reference.parse(arena, input);
+        if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
+        var edit_store = try local(init, input);
+        defer edit_store.close();
+        const canonical = try dst_ref.canonical(arena);
+        const key = Content.hash(canonical);
+        const top_digest = edit_store.dir.readFileAlloc(init.io, try arena.print("refs/{s}", .{key[7..]}), arena, .limited(72)) catch |err| switch (err) {
+            error.FileNotFound => return error.ImageNotCached,
+            else => return err,
+        };
+        return @import("manifest.zig").pushAny(init, &edit_store, top_digest, dst_ref, format, json);
+    }
     var store = if (pull) try image.Store.open(init, input, .always) else try local(init, input);
     defer store.close();
-    if (platform) |p| store.target = p;
+    store.target = platform orelse image.Platform{};
     const img = try store.resolve();
     const ref = store.client.?.ref;
     if (pull) {
@@ -57,7 +74,11 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         try store.tag(to, img.digest);
         return files.stdout(init, "{s}\n", .{try to.canonical(arena)});
     }
-    if (eq(cmd, "push")) return push(init, &store, img, json);
+    if (eq(cmd, "push")) {
+        const dst_ref = store.client.?.ref;
+        if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
+        return @import("manifest.zig").pushAny(init, &store, img.manifest_digest, dst_ref, format, json);
+    }
     if (history) {
         const records = img.config.history orelse &.{};
         if (json) return files.json(init, records);
@@ -94,7 +115,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     });
 }
 
-fn upload(store: *image.Store, base: Bytes, desc: image.Descriptor) !bool {
+pub fn uploadBlob(store: *image.Store, base: Bytes, desc: image.Descriptor) !bool {
     const client = &store.client.?;
     const arena = store.arena;
     const blob = try std.Uri.parse(try arena.print("{s}/blobs/{s}", .{ base, desc.digest }));
@@ -119,24 +140,4 @@ fn upload(store: *image.Store, base: Bytes, desc: image.Descriptor) !bool {
     if (put.status != .created) return error.RegistryBlobUploadFailed;
     if (put.digest) |d| if (!eq(d, desc.digest)) return error.DigestMismatch;
     return true;
-}
-
-fn push(init: std.process.Init, store: *image.Store, img: image.Image, json: bool) !u8 {
-    const client = &store.client.?;
-    const ref = client.ref;
-    if (mem.startsWith(u8, ref.selector, "sha256:")) return error.TagRequired;
-    const arena = store.arena;
-    client.cfg = try @import("auth.zig").config(init, ref.host);
-    const base = try arena.print("{s}/v2/{s}", .{ try client.cfg.url(arena), ref.repository });
-    const data = try store.metadata(.manifests, img.manifest_digest, null);
-    const doc = try store.document(data);
-    var uploaded: usize = @intFromBool(try upload(store, base, doc.config.?));
-    for (img.layers) |layer| uploaded += @intFromBool(try upload(store, base, layer));
-    const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, ref.selector }));
-    const reply = try client.request(.PUT, uri, .{ .data = data }, doc.mediaType orelse "application/vnd.oci.image.manifest.v1+json", false);
-    if (reply.status != .created) return error.RegistryManifestUploadFailed;
-    if (reply.digest) |d| if (!eq(img.manifest_digest, d)) return error.DigestMismatch;
-    const reused = img.layers.len + 1 - uploaded;
-    if (json) return files.json(init, .{ .digest = img.manifest_digest, .uploaded = uploaded, .reused = reused });
-    return files.stdout(init, "{s} uploaded={d} reused={d}\n", .{ img.manifest_digest, uploaded, reused });
 }

@@ -45,9 +45,17 @@ pub fn launchOptions(init: std.process.Init, selected: Options, create: bool, re
         if (st.uid != linux.getuid()) return error.RootfsMustBeOwnedByCaller;
         opt.spec.rootfs = path;
         opt.spec.root_identity = .{ .inode = st.ino, .major = st.dev_major, .minor = st.dev_minor };
+    } else if (create and eq(opt.target, "scratch")) {
+        store = try image.Store.open(init, "local/scratch", .never);
+        store.?.target = null;
+        store.?.publish_reference = false;
+        img = try store.?.emptyScratch(opt.platform orelse .{});
+        opt.spec.digest = img.?.digest;
     } else {
         store = try image.Store.open(init, opt.target, opt.policy);
+        if (opt.platform) |p| store.?.target = p;
         img = try store.?.resolve();
+        if (!create and !img.?.platform.matches(.{})) return error.NoMatchingPlatform;
         if (opt.spec.digest) |expected| {
             if (!eq(expected, img.?.digest)) return error.ImageChangedDuringStartup;
         }
@@ -99,7 +107,9 @@ pub fn start(init: std.process.Init, target: Bytes, attached: bool) !u8 {
     if (def.spec.digest) |digest| {
         var store = try image.Store.openCache(init, .read);
         defer store.close();
+        store.target = null;
         const img = try store.inspect(digest);
+        if (!img.platform.matches(.{})) return error.NoMatchingPlatform;
         for (img.layers) |desc| try store.ensureLayer(desc);
         layers = try unpacked.prepare(&store, img, bundle.path, try runtime.storage(bundle.id));
     }

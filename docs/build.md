@@ -66,3 +66,40 @@ the command. COPY still reads local inputs. Layers use sorted paths and
 normalized timestamps. Reproducible output requires pinned inputs and
 deterministic commands. Time, network responses and package indexes can
 still affect RUN output.
+
+## Scripted working containers and Buildah parity
+
+Reference version: **Buildah 1.33.7** (`image-spec 1.1.0-rc.5`, `runtime-spec 1.1.0`).
+
+In addition to `Containerfile` builds (`--format oci|docker`), `zctr`
+supports scripted working-container builds and multi-platform manifest
+lists mapped to Buildah workflows:
+
+| Buildah 1.33.7 workflow | `zctr` equivalent |
+| --- | --- |
+| `buildah bud [--format oci\|docker] [--platform P]` | `zctr build [--format oci\|docker] [--platform P]` |
+| `buildah from [scratch\|IMAGE]` | `zctr from [--name N] [--platform P] scratch\|IMAGE` (or `zctr builder from`) |
+| `buildah mount` / `buildah umount` | `zctr mount CONTAINER` / `zctr umount CONTAINER` (`unmount`) |
+| `buildah copy` / `buildah add` | `zctr builder copy [--chown U:G] [--chmod M] [--from IMG] CONTAINER SRC... DEST` / `zctr builder add` |
+| `buildah run` | `zctr builder run [--network none\|pasta] [-u U] [-w DIR] [-e K=V] CONTAINER [--] CMD...` |
+| `buildah config` | `zctr builder config [--env K=V\|K-] [--label K=V\|K-] [--workingdir D] [--user U] [--port P] [--volume V\|V-] [--entrypoint E] [--cmd C] [--shell S] [--stop-signal SIG] [--healthcheck ...] [--author A] [--created-by B] CONTAINER` |
+| `buildah commit [--format oci\|docker] [--squash] [--rm]` | `zctr commit [--format oci\|docker] [--squash] [--rm] [--author A] CONTAINER [IMAGE]` |
+| `buildah push ... oci: / docker-archive: / docker://` | `zctr save [--format oci-dir\|oci\|docker]` and `zctr push [--format oci\|docker]` |
+| `buildah manifest create / add / remove / inspect / push` | `zctr manifest create`, `add`, `remove`, `inspect [--remote]`, `push [--format oci\|docker]` |
+
+```sh
+cid=$(zctr from --name app-work scratch)
+root=$(zctr mount "$cid")
+mkdir -p "$root/etc" && echo "custom" > "$root/etc/app.conf"
+zctr umount "$cid"
+zctr builder copy --chmod 755 "$cid" ./busybox /bin/busybox
+zctr builder run --network=none "$cid" /bin/busybox sh -ec 'echo ok > /ready'
+zctr builder config --env MODE=prod --workingdir / --cmd '["/bin/busybox","cat","/ready"]' "$cid"
+zctr commit --format oci --squash --rm "$cid" local/app:amd64
+```
+
+Limits relative to Buildah: cross-architecture `RUN` via user-mode QEMU,
+remote HTTP/Git `ADD` URLs, automatic tar unpacking in `ADD` and BuildKit
+`RUN --mount` secrets/caches are intentionally unsupported. Newly
+auto-created parent directories in `COPY --chown` remain root-owned
+(`0:0`), matching BuildKit/Dockerfile behavior unless created beforehand.

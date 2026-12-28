@@ -20,6 +20,7 @@ remove: bool = false,
 name: ?Bytes = null,
 log: ?Log.Config = null,
 policy: image.Policy = .missing,
+platform: ?image.Platform = null,
 local: bool = false,
 target: Bytes = "",
 command: []const Bytes = &.{},
@@ -225,6 +226,8 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             break;
         } else if (try value(args, &pos, "--pull")) |v| {
             opt.policy = std.meta.stringToEnum(image.Policy, v) orelse return error.Usage;
+        } else if (try value(args, &pos, "--platform")) |v| {
+            opt.platform = try image.Platform.parse(v);
         } else return error.Usage;
     }
     if (pos >= args.len or ((opt.local or mode == .exec) and pos + 1 == args.len)) return error.Usage;

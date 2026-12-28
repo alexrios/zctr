@@ -28,11 +28,14 @@ zctr rm demo
 - `diff [--json]` lists additions (A), copy-ups (C) and deletions (D).
   Metadata changes and ownership initialization can also cause copy-ups.
   JSON mode writes one record per change.
-- `commit CONTAINER [IMAGE]` writes the private changes as a new OCI layer.
-  The default tag is `local/snapshot:<short-id>`. The image inherits the
-  original image configuration. Runtime environment overrides and mounted
-  volumes are excluded. Files written by applications can contain secrets.
-  Inspect changes before distributing a snapshot.
+- `commit [--format oci|docker] [--squash] [--rm] [--author NAME] CONTAINER [IMAGE]`
+  writes the private changes as a new OCI or Docker v2 schema 2 layer (or
+  a single flattened layer with `--squash`), applying any metadata set
+  through `zctr builder config`. `--rm` removes the stopped container
+  after publication. The default tag is `local/snapshot:<short-id>`.
+  Runtime environment overrides and mounted volumes are excluded. Files
+  written by applications can contain secrets. Inspect changes before
+  distributing a snapshot.
 - `export [-o FILE]` flattens the merged tree into a tar stream without
   the image configuration. `save` preserves the image and its layers.
   Snapshots preserve supported user attributes and hard links, strip

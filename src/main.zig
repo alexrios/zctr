@@ -56,9 +56,12 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
     if (eq(cmd, "compose")) return @import("compose.zig").run(init, params);
     if (eq(cmd, "build")) return @import("builder.zig").run(init, params);
     if (eq(cmd, "__build-layer")) return @import("buildroot.zig").pack(init, params);
+    if (eq(cmd, "__work-copy")) return @import("workbuild.zig").copyInternal(init, params);
+    if (eq(cmd, "from")) return @import("workbuild.zig").from(init, params);
     if (eq(cmd, "builder")) return @import("buildcache.zig").run(init, params);
+    if (eq(cmd, "manifest")) return @import("manifest.zig").run(init, params);
     if (eq(cmd, "__fs")) return @import("filesystem.zig").internal(init, params);
-    if (eq(cmd, "cp") or eq(cmd, "mount") or eq(cmd, "unmount") or eq(cmd, "diff") or eq(cmd, "commit") or eq(cmd, "export")) return @import("filesystem.zig").run(init, cmd, params);
+    if (eq(cmd, "cp") or eq(cmd, "mount") or eq(cmd, "unmount") or eq(cmd, "umount") or eq(cmd, "diff") or eq(cmd, "commit") or eq(cmd, "export")) return @import("filesystem.zig").run(init, cmd, params);
     if (eq(cmd, "save") or eq(cmd, "load") or eq(cmd, "import")) return @import("transport.zig").run(init, cmd, params);
     if (eq(cmd, "login") or eq(cmd, "logout")) return @import("auth.zig").run(init, params, eq(cmd, "login"));
     if (eq(cmd, "attach") and params.len == 1) return @import("attach.zig").run(init, params[0]);

@@ -18,7 +18,7 @@ const Pack = @import("pack.zig");
 const Changes = @import("changes.zig");
 const Context = @import("context.zig");
 const Operation = union(enum) { run, workdir: Bytes, copy: Context.Plan, destination: Bytes };
-const Destination = struct { path: Bytes, directory: bool };
+pub const Destination = struct { path: Bytes, directory: bool };
 
 pub const mime = "application/vnd.oci.image.layer.v1.tar";
 
@@ -133,7 +133,7 @@ pub fn pack(init: std.process.Init, args: []const Bytes) !u8 {
 // to /bin/tool on a merged-/usr image must leave /bin -> usr/bin intact.
 // openat2 anchors absolute links and ".." at the image root. No host paths
 // are opened through a path supplied by the image.
-fn resolveDestination(init: std.process.Init, root: Dir, path: Bytes) !Destination {
+pub fn resolveDestination(init: std.process.Init, root: Dir, path: Bytes) !Destination {
     try files.absolute(path);
     const arena = init.arena.allocator();
     const root_path = try root.realPathFileAlloc(init.io, ".", arena);

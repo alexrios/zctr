@@ -44,6 +44,8 @@ pub const Platform = struct {
     }
 };
 
+pub const Schema = enum { oci, docker };
+
 pub const Descriptor = struct {
     mediaType: Bytes,
     digest: Bytes,
@@ -58,6 +60,14 @@ pub const Descriptor = struct {
         if (eq(mime, "application/vnd.oci.image.layer.v1.tar") or
             eq(mime, "application/vnd.docker.image.rootfs.diff.tar")) return .none;
         return error.UnsupportedLayerType;
+    }
+
+    pub fn layerMime(self: Descriptor, schema: Schema) !Bytes {
+        return switch (try self.compression()) {
+            .none => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar" else "application/vnd.docker.image.rootfs.diff.tar",
+            .gzip => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar+gzip" else "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            .zstd => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar+zstd" else error.DockerZstdLayerUnsupported,
+        };
     }
 };
 
@@ -74,6 +84,13 @@ pub const Document = struct {
             if (platform.matches(target) and isManifest(entry.mediaType)) return entry;
         }
         return error.NoMatchingPlatform;
+    }
+    pub fn validManifest(mime: Bytes) bool {
+        return isManifest(mime);
+    }
+
+    pub fn validIndex(mime: Bytes) bool {
+        return eq(mime, "application/vnd.oci.image.index.v1+json") or eq(mime, "application/vnd.docker.distribution.manifest.list.v2+json");
     }
 };
 
@@ -312,13 +329,44 @@ pub const Store = struct {
     }
 
     pub fn assemble(self: *Store, cfg: Config, layers: []const Descriptor) !Image {
+        return self.assembleFormat(cfg, layers, .oci);
+    }
+
+    pub fn assembleFormat(self: *Store, cfg: Config, layers: []const Descriptor, schema: Schema) !Image {
         const opt: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
         const data = try std.json.Stringify.valueAlloc(self.arena, cfg, opt);
         if (data.len > max_json) return error.ContentTooLarge;
-        const desc = try self.put("application/vnd.oci.image.config.v1+json", data);
-        const manifest = Document{ .schemaVersion = 2, .mediaType = "application/vnd.oci.image.manifest.v1+json", .config = desc, .layers = layers };
-        const blob = try self.put(manifest.mediaType.?, try std.json.Stringify.valueAlloc(self.arena, manifest, opt));
+        const cfg_mime: Bytes = if (schema == .oci) "application/vnd.oci.image.config.v1+json" else "application/vnd.docker.container.image.v1+json";
+        const man_mime: Bytes = if (schema == .oci) "application/vnd.oci.image.manifest.v1+json" else "application/vnd.docker.distribution.manifest.v2+json";
+        const desc = try self.put(cfg_mime, data);
+        const mapped = try self.arena.alloc(Descriptor, layers.len);
+        for (layers, mapped) |src, *dst| {
+            if (schema == .docker and (try src.compression()) == .zstd) {
+                const tmp = try self.temporary();
+                defer tmp.close(self.io);
+                _ = try @import("layer.zig").decode(self, src, tmp, 1024 * 1024 * 1024);
+                dst.* = try self.putFile("application/vnd.docker.image.rootfs.diff.tar", tmp, max_compressed);
+            } else {
+                dst.* = src;
+                dst.mediaType = try src.layerMime(schema);
+            }
+        }
+        const manifest = Document{ .schemaVersion = 2, .mediaType = man_mime, .config = desc, .layers = mapped };
+        const blob = try self.put(man_mime, try std.json.Stringify.valueAlloc(self.arena, manifest, opt));
+        const saved_target = self.target;
+        self.target = null;
+        defer self.target = saved_target;
         return self.inspect(blob.digest);
+    }
+
+    pub fn emptyScratch(self: *Store, target: Platform) !Image {
+        return self.assemble(.{
+            .architecture = target.architecture,
+            .variant = target.variant,
+            .os = "linux",
+            .config = .{},
+            .rootfs = .{ .type = "layers", .diff_ids = &.{} },
+        }, &.{});
     }
 
     /// Reads the selected manifest and config for startup and collection.

@@ -12,11 +12,11 @@ the image, root filesystem or exec target. Later arguments, including
 | --- | --- |
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
 | [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` |
-| [Manage images](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `rmi`, `gc`, `save`, `load`, `import` |
-| [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount`, `commit`, `export` |
+| [Manage images](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `add`, `remove`, `inspect`, `push` |
+| [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md) | `volume create`, `ls`, `inspect`, `rm`, `prune` |
 | [Connect containers](networks.md) | `port`, `network create`, `ls`, `inspect`, `connect`, `disconnect`, `rm`, `prune` |
-| [Build](build.md) | `build`, `builder ls`, `du`, `prune` |
+| [Build](build.md) | `build`, `from`, `builder from`, `copy`, `add`, `run`, `config`, `ls`, `du`, `prune` |
 | [Compose](compose.md) | `compose config`, `pull`, `build`, `up`, `ps`, `logs`, `exec`, `stop`, `start`, `restart`, `down` |
 
 Use `zctr container ls` for `zctr ps` and `zctr image ls` for `zctr images`.

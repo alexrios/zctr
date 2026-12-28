@@ -77,10 +77,10 @@ reference version and map its workflows to zctr commands and acceptance
 tests. Reuse the coverage from distribution, filesystems and builds
 (milestones 9, 12 and 14). Track remaining gaps until verified.
 
-| Milestone | Status | Acceptance test |
-| --- | --- | --- |
-| 19. Buildah image builds | Pending | Build from scratch and from a base image, both with a Containerfile and through scripted working-container operations. Mount, copy files, run commands, configure metadata, commit and publish OCI and Docker images. Compare files, ownership, configuration and runtime behavior with Buildah. Verify multi-platform manifests and cleanup after failure. |
-| 20. Skopeo image operations | Pending | Inspect remote manifests and list tags without downloading layers. Copy and sync multi-platform images between disposable registries, OCI layouts and archives. Compare results with Skopeo, verify digest preservation and format conversion, test signing and trust-policy rejection, and confirm remote deletion affects only the selected image. |
+| Milestone | Status | Acceptance test | Progress and evidence |
+| --- | --- | --- | --- |
+| 19. Buildah image builds | Verified | Build from scratch and from a base image, both with a Containerfile and through scripted working-container operations. Mount, copy files, run commands, configure metadata, commit and publish OCI and Docker images. Compare files, ownership, configuration and runtime behavior with Buildah. Verify multi-platform manifests and cleanup after failure. | Pinned against **Buildah 1.33.7** in [docs/build.md](docs/build.md) and `tests/buildah_parity.py`. Verified `from` (`scratch` and base image), writable `mount`/`umount`, `builder copy`/`add` (globs, `--chown`, `--chmod`, `--from`), `builder run`, `builder config` (set/unset), `commit` (`--format oci\|docker`, `--squash`, `--rm`), `build --format docker`, side-by-side file/ownership (`1001:1002`)/config/runtime parity with Buildah 1.33.7, `manifest create/add/remove/inspect/push` (`amd64`+`arm64` OCI index and Docker manifest list, read back by Buildah), GC preservation and failure cleanup. |
+| 20. Skopeo image operations | Pending | Inspect remote manifests and list tags without downloading layers. Copy and sync multi-platform images between disposable registries, OCI layouts and archives. Compare results with Skopeo, verify digest preservation and format conversion, test signing and trust-policy rejection, and confirm remote deletion affects only the selected image. | — |
 
 ## Baseline
 

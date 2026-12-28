@@ -123,6 +123,64 @@ fn inspect(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !ima
     return reader.inspect(digest);
 }
 
+fn indexSummary(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !struct { layers: usize, bytes: usize } {
+    _ = scratch.reset(.retain_capacity);
+    var reader = store.*;
+    reader.arena = scratch.allocator();
+    reader.target = null;
+    const doc = try reader.document(try reader.metadata(.manifests, digest, null));
+    const entries = doc.manifests orelse return error.NoMatchingPlatform;
+    var layers_count: usize = 0;
+    var bytes_count: usize = 0;
+    for (entries) |entry| {
+        reader.dir.access(reader.io, try reader.blobPath(entry.digest), .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        const img = try reader.inspect(entry.digest);
+        layers_count += img.layers.len;
+        for (img.layers) |l| bytes_count += l.size;
+    }
+    return .{ .layers = layers_count, .bytes = bytes_count };
+}
+
+fn retainGraph(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes, blobs: *std.BufSet, layers: *std.BufSet) !void {
+    _ = scratch.reset(.retain_capacity);
+    var reader = store.*;
+    reader.arena = scratch.allocator();
+    reader.target = null;
+    const doc = try reader.document(try reader.metadata(.manifests, digest, null));
+    try blobs.insert(digest[7..]);
+    if (doc.manifests) |entries| {
+        var found_member = false;
+        for (entries) |entry| {
+            reader.dir.access(reader.io, try reader.blobPath(entry.digest), .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            found_member = true;
+            const img = try reader.inspect(entry.digest);
+            try blobs.insert(img.manifest_digest[7..]);
+            try blobs.insert(img.config_digest[7..]);
+            for (img.layers, img.diff_ids) |desc, diff_id| {
+                try blobs.insert(desc.digest[7..]);
+                try layers.insert(diff_id[7..]);
+            }
+        }
+        // Empty indexes from `manifest create` have zero entries; non-empty
+        // upstream indexes must have at least one cached platform manifest.
+        if (entries.len != 0 and !found_member) return error.MissingManifestMember;
+        return;
+    }
+    const img = try reader.inspect(digest);
+    try blobs.insert(img.manifest_digest[7..]);
+    try blobs.insert(img.config_digest[7..]);
+    for (img.layers, img.diff_ids) |desc, diff_id| {
+        try blobs.insert(desc.digest[7..]);
+        try layers.insert(diff_id[7..]);
+    }
+}
+
 const ImageRow = struct {
     reference: Bytes,
     digest: Bytes,
@@ -159,7 +217,15 @@ fn list(store: *Store, out: *Io.Writer, view: Listing) !void {
                 for (img.layers) |layer| size += layer.size;
                 row.layers = img.layers.len;
                 row.stored_bytes = size;
-            } else |err| row.failure = @errorName(err);
+            } else |err| switch (err) {
+                error.NoMatchingPlatform => {
+                    if (indexSummary(store, &scratch, ref.digest)) |summary| {
+                        row.layers = summary.layers;
+                        row.stored_bytes = summary.bytes;
+                    } else |inner| row.failure = @errorName(inner);
+                },
+                else => row.failure = @errorName(err),
+            }
         }
         var row = entry.value_ptr.*;
         row.reference = ref.name;
@@ -332,14 +398,7 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
     var layers = std.BufSet.init(arena);
     var keys = roots.keyIterator();
     while (keys.next()) |digest| {
-        const img = try inspect(store, &scratch, digest.*);
-        try blobs.insert(img.digest[7..]);
-        try blobs.insert(img.manifest_digest[7..]);
-        try blobs.insert(img.config_digest[7..]);
-        for (img.layers, img.diff_ids) |desc, diff_id| {
-            try blobs.insert(desc.digest[7..]);
-            try layers.insert(diff_id[7..]);
-        }
+        try retainGraph(store, &scratch, digest.*, &blobs, &layers);
     }
 
     const names = try subdir(io, store.dir, "names");
