@@ -128,3 +128,16 @@ Both runs used native ReleaseSafe. Samples came from smaps_rollup at
 0.2 seconds and then once per second. The regression in
 [tests/recovery.py](https://github.com/alexrios/zctr/blob/main/tests/recovery.py) bounds reads while waiting and
 checks that stopping the workload still reports exit code 137.
+
+## Follow-up on detached supervisor memory
+
+Detached launches now invoke `crun run --detach` under `zctr-watch` as a
+Linux child subreaper and drop clean executable pages after startup with
+`madvise(MADV_DONTNEED)`. `crun` exits once the PID file is published,
+leaving one `zctr-watch` supervisor per detached container (`1,210 KiB`
+PSS alongside `1,496 KiB` BusyBox PSS with `--network=none` in a fresh
+`tests/benchmark.py` sample). In separate sequential Alpine ramps on the
+same workstation, total PSS fell from `49.91` to `19.34 MiB` across 50
+idle containers and from `2.835` to `1.991 MiB` for a single idle
+container after dropping startup text pages and skipping unnamed scan
+lookups on `create`.
