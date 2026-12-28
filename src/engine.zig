@@ -307,12 +307,8 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     defer if (timer) |*helper| helper.kill(io);
     events.record(init, id, def.info.name, "start", null);
     try runtime.setStatus(id, status);
-    const keep_pids = [3]?linux.pid_t{
-        if (net) |n| n.id else null,
-        if (local_network) |ln| ln.id else null,
-        if (timer) |t| t.id else null,
-    };
-    const result = if (detached) try watchDetached(init, &child, log, channel, pty, keep_pids) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
+    const helpers = [3]*?std.process.Child{ &net, &local_network, &timer };
+    const result = if (detached) try watchDetached(init, &child, log, channel, pty, helpers) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
     const started = try Runtime.readPid(io, .cwd()) != null;
     const stopped = if (Dir.cwd().access(io, "stop.request", .{})) |_| true else |_| false;
     status.finished_at_ms = files.now(io);
@@ -335,9 +331,74 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     return result;
 }
 
+fn clearHelperPid(helpers: [3]*?std.process.Child, exited: linux.pid_t) void {
+    std.debug.assert(exited > 0);
+    for (helpers) |slot| {
+        if (slot.*) |*helper| {
+            if (helper.id == exited) {
+                std.debug.assert(helper.stdin == null);
+                helper.id = null;
+            }
+        }
+    }
+}
+
+fn waitStatusCode(status: u32) u8 {
+    if (std.posix.W.IFEXITED(status)) return std.posix.W.EXITSTATUS(status);
+    if (std.posix.W.IFSIGNALED(status)) {
+        const sig: u8 = @intCast(@backingInt(std.posix.W.TERMSIG(status)));
+        std.debug.assert(sig > 0);
+        return 128 +| sig;
+    }
+    std.debug.assert(!std.posix.W.IFEXITED(status));
+    return 125;
+}
+
+// As a subreaper, zctr-watch can inherit transient grandchildren (such as
+// crun exec clones inside the container PID namespace when zctr-health exits).
+// Reaping every terminated child unblocks zap_pid_ns_processes() on PID 1.
+fn waitSubreaper(
+    io: Io,
+    child: *std.process.Child,
+    helpers: [3]*?std.process.Child,
+) !u8 {
+    const target = child.id orelse unreachable;
+    std.debug.assert(target > 1);
+    defer {
+        if (child.stdin) |f| f.close(io);
+        if (child.stdout) |f| f.close(io);
+        if (child.stderr) |f| f.close(io);
+        child.stdin = null;
+        child.stdout = null;
+        child.stderr = null;
+        child.id = null;
+    }
+    for (0..1_048_576) |_| {
+        var status: u32 = 0;
+        const rc = linux.waitpid(-1, @ptrCast(&status), 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.RuntimeWaitFailed,
+        }
+        const exited: linux.pid_t = @intCast(rc);
+        std.debug.assert(exited > 0);
+        if (exited == target) return waitStatusCode(status);
+        clearHelperPid(helpers, exited);
+    }
+    return error.RuntimeWaitFailed;
+}
+
 // crun exits after publishing the PID. Keep its pipes open for the
 // adopted workload, including when it already exited during startup.
-fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, channel: linux.fd_t, pty: ?Terminal.Pty, keep_pids: [3]?linux.pid_t) !u8 {
+fn watchDetached(
+    init: std.process.Init,
+    child: *std.process.Child,
+    log: ?Log,
+    channel: linux.fd_t,
+    pty: ?Terminal.Pty,
+    helpers: [3]*?std.process.Child,
+) !u8 {
     const io = init.io;
     var launcher = child.*;
     launcher.stdin = null;
@@ -359,19 +420,21 @@ fn watchDetached(init: std.process.Init, child: *std.process.Child, log: ?Log, c
             else => return error.RuntimeWaitFailed,
         }
     } else return error.RuntimeWaitFailed;
-    // Reap adopted launch helpers without consuming the workload's or live helpers' status.
+    // Reap adopted launch helpers without consuming the workload's status.
     for (0..64) |_| {
         var info = mem.zeroes(linux.siginfo_t);
         if (linux.errno(linux.waitid(.ALL, 0, &info, flags, null)) != .SUCCESS) break;
         const exited = info.fields.common.first.piduid.pid;
-        if (exited <= 0 or exited == pid or exited == keep_pids[0] or exited == keep_pids[1] or exited == keep_pids[2]) break;
+        if (exited <= 0 or exited == pid) break;
         var status: i32 = 0;
-        _ = linux.waitpid(exited, &status, 0);
+        if (linux.errno(linux.waitpid(exited, &status, 0)) == .SUCCESS) {
+            clearHelperPid(helpers, exited);
+        }
     }
     child.id = pid;
     if (@import("builtin").mode != .debug) _ = std.c.dl_iterate_phdr(releaseStartupCode, null);
-    if (log) |l| return collect(init, child, l, channel, pty);
-    return files.code(try child.wait(io));
+    if (log) |l| return collect(init, child, l, channel, pty, helpers);
+    return waitSubreaper(io, child, helpers);
 }
 
 // A detached supervisor spends most of its life waiting. Drop only full
@@ -390,7 +453,14 @@ fn releaseStartupCode(info: *std.c.dl_phdr_info, _: usize, _: ?*anyopaque) callc
     return 1;
 }
 
-fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel: linux.fd_t, pty: ?Terminal.Pty) !u8 {
+fn collect(
+    init: std.process.Init,
+    child: *std.process.Child,
+    log: Log,
+    channel: linux.fd_t,
+    pty: ?Terminal.Pty,
+    helpers: [3]*?std.process.Child,
+) !u8 {
     const io = init.io;
     const input = if (pty) |p| p.master else if (child.stdin) |stdin| stdin.handle else -1;
     if (input >= 0) {
@@ -449,7 +519,7 @@ fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel:
             };
         }
     }
-    return files.code(try child.wait(io));
+    return waitSubreaper(io, child, helpers);
 }
 
 pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {

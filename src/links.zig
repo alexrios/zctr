@@ -88,6 +88,7 @@ pub fn start(init: std.process.Init, dir: Dir, pid: linux.pid_t, live: ?Bytes) !
 }
 
 pub fn stop(init: std.process.Init, child: *std.process.Child) void {
+    if (child.id == null) return;
     const io = init.io;
     const fd = pidfd(child.id.?) catch return child.kill(io);
     defer _ = linux.close(fd);

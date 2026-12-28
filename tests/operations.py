@@ -102,6 +102,31 @@ def exercise(root):
     actions = [json.loads(line)["action"] for line in events.splitlines()]
     assert actions == ["create", "start", "unhealthy", "healthy", "stopped", "remove"], actions
 
+    for action in (("stop", "-t", "0"), ("kill",)):
+        for attempt in range(6):
+            rcid = start("--health-cmd", "true", "--health-interval=10ms",
+                         "--health-retries=2", "ops", bb, "sleep", "120")
+            wait(rcid, lambda data: data["health"]["status"] == "healthy")
+            time.sleep(0.006 + (attempt % 5) * 0.002)
+            z(*action, rcid)
+            z("wait", rcid)
+            health_after = inspect(rcid)["health"]
+            assert health_after["status"] == "healthy" and health_after["failing_streak"] == 0, (action, attempt, health_after)
+            remove(rcid)
+
+    scid = start("--health-cmd", "test -e /ok", "--health-interval=60s", "--health-retries=2", "ops", bb, "sleep", "120")
+    z("exec", scid, bb, "touch", "/ok")
+    assert json.loads(z("healthcheck", "run", scid))["status"] == "healthy"
+    z("exec", scid, bb, "rm", "/ok")
+    dip = json.loads(z("healthcheck", "run", scid, status=1))
+    assert dip["status"] == "healthy" and dip["failing_streak"] == 1, dip
+    tripped = json.loads(z("healthcheck", "run", scid, status=1))
+    assert tripped["status"] == "unhealthy" and tripped["failing_streak"] == 2, tripped
+    z("exec", scid, bb, "touch", "/ok")
+    recovered = json.loads(z("healthcheck", "run", scid))
+    assert recovered["status"] == "healthy" and recovered["failing_streak"] == 0, recovered
+    remove(scid)
+
     cid = start("--health-cmd", "/bin/busybox sleep 60; true", "--health-timeout=120ms",
                 "--health-retries=1", "ops", bb, "sleep", "120")
     result = json.loads(z("healthcheck", "run", cid, status=1))

@@ -11,4 +11,5 @@ test {
     _ = @import("buildconfig.zig");
     _ = @import("cgroups.zig");
     _ = @import("trust.zig");
+    _ = @import("health.zig");
 }

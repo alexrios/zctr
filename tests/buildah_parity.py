@@ -334,24 +334,29 @@ def compare_with_buildah(root, host):
         (root / sub).mkdir(mode=0o700, exist_ok=True)
     b_cmd = ["buildah", "unshare", "buildah", "--root", str(root / "bstorage"),
              "--runroot", str(root / "brunroot"), "--storage-driver=vfs"]
+    def b_run(*args):
+        res = subprocess.run([*b_cmd, *[str(a) for a in args]], env=b_env, text=True, capture_output=True, timeout=60)
+        assert res.returncode == 0, (args, res.returncode, res.stdout[-400:], res.stderr[-800:])
+        return res.stdout.strip()
+
     try:
         # Build the exact same image from scratch via scripted commands in BOTH Buildah 1.33.7 and zctr.
         payload = root / "app.txt"
         payload.write_text("parity-payload\n")
         cmd_json = '["sh","-ec","printf \'%s:%s:%s:%s:%s\' \\"$APP_MODE\\" \\"$(pwd)\\" \\"$(stat -c %u:%g:%a /srv/app.txt)\\" \\"$(cat /srv/link.txt)\\" \\"$(cat /srv/gen.txt)\\""]'
 
-        bcid = subprocess.check_output([*b_cmd, "from", "scratch"], env=b_env, text=True).strip()
-        subprocess.run([*b_cmd, "copy", "--chmod", "0755", bcid, str(busybox), "/bin/busybox"], env=b_env, check=True)
-        subprocess.run([*b_cmd, "run", "--isolation=chroot", bcid, "/bin/busybox", "mkdir", "-p", "/srv"], env=b_env, check=True)
-        subprocess.run([*b_cmd, "copy", "--chown", "1001:1002", "--chmod", "0640", bcid, str(payload), "/srv/app.txt"], env=b_env, check=True)
-        subprocess.run([*b_cmd, "run", "--isolation=chroot", bcid, "/bin/busybox", "sh", "-ec",
-                        "ln -s app.txt /srv/link.txt && echo generated > /srv/gen.txt"], env=b_env, check=True)
-        subprocess.run([*b_cmd, "config", "--env", "APP_MODE=prod", "--workingdir", "/srv",
-                        "--label", "org.parity=1", "--port", "9000/tcp",
-                        "--entrypoint", '["/bin/busybox"]', "--cmd", cmd_json, bcid], env=b_env, check=True)
+        bcid = b_run("from", "scratch")
+        b_run("copy", "--chmod", "0755", bcid, busybox, "/bin/busybox")
+        b_run("run", "--isolation=chroot", bcid, "/bin/busybox", "mkdir", "-p", "/srv")
+        b_run("copy", "--chown", "1001:1002", "--chmod", "0640", bcid, payload, "/srv/app.txt")
+        b_run("run", "--isolation=chroot", bcid, "/bin/busybox", "sh", "-ec",
+              "ln -s app.txt /srv/link.txt && echo generated > /srv/gen.txt")
+        b_run("config", "--env", "APP_MODE=prod", "--workingdir", "/srv",
+              "--label", "org.parity=1", "--port", "9000/tcp",
+              "--entrypoint", '["/bin/busybox"]', "--cmd", cmd_json, bcid)
         b_oci = root / "buildah-oci"
-        subprocess.run([*b_cmd, "commit", "--rm", bcid, "local/b-scripted:v1"], env=b_env, check=True, capture_output=True)
-        subprocess.run([*b_cmd, "push", "local/b-scripted:v1", f"oci:{b_oci}"], env=b_env, check=True, capture_output=True)
+        b_run("commit", "--rm", bcid, "local/b-scripted:v1")
+        b_run("push", "local/b-scripted:v1", f"oci:{b_oci}")
 
         zcid = z("from", "--name", "z-scripted", "scratch")
         z("builder", "copy", "--chmod=755", zcid, busybox, "/bin/busybox")

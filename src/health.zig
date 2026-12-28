@@ -28,7 +28,13 @@ pub fn read(runtime: *Runtime, id: Bytes) !Status {
 }
 
 fn write(runtime: *Runtime, id: Bytes, status: Status) !void {
-    try files.write(runtime.init, runtime.data, try runtime.arena.print("{s}/health.json", .{id}), status);
+    std.debug.assert(Runtime.validId(id));
+    if (status.exit_code == @as(?u8, 0)) std.debug.assert(status.failing_streak == 0);
+    const path = try runtime.arena.print("{s}/health.json", .{id});
+    files.write(runtime.init, runtime.data, path, status) catch |err| switch (err) {
+        error.FileNotFound => return error.ContainerNotRunning,
+        else => return err,
+    };
 }
 
 pub fn start(runtime: *Runtime, id: Bytes) !std.process.Child {
@@ -42,9 +48,64 @@ pub fn start(runtime: *Runtime, id: Bytes) !std.process.Child {
 }
 
 fn pidfd(pid: linux.pid_t) !linux.fd_t {
-    const fd = linux.pidfd_open(pid, 0);
-    if (linux.errno(fd) != .SUCCESS) return error.PidfdUnavailable;
-    return @intCast(fd);
+    std.debug.assert(pid > 0);
+    const rc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {
+            const fd: linux.fd_t = @intCast(rc);
+            std.debug.assert(fd >= 0);
+            return fd;
+        },
+        .SRCH => return error.ProcessNotFound,
+        else => return error.PidfdUnavailable,
+    }
+}
+
+const task_scan_max: u32 = 65_536;
+
+fn stopping(io: Io, dir: Dir) !bool {
+    std.debug.assert(dir.handle != -1);
+    std.debug.assert(dir.handle >= 0 or dir.handle == std.posix.AT.FDCWD);
+    if (dir.access(io, "stop.request", .{})) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    }
+}
+
+// Linux clears a dying init's namespaces in switch_task_namespaces() before
+// put_nsproxy() tears down mounts and before exit_notify() sets EXIT_ZOMBIE.
+// Check for any live thread namespace so shutdown never records a failed probe.
+fn hasLiveNamespace(io: Io, pid: linux.pid_t) !bool {
+    std.debug.assert(pid > 0);
+    std.debug.assert(task_scan_max == 65_536);
+    var path_buf: [64]u8 = undefined;
+    const leader_ns = try mem.print(&path_buf, "/proc/{d}/ns/mnt", .{pid});
+    if (Dir.accessAbsolute(io, leader_ns, .{ .follow_symlinks = true })) |_| return true else |_| {}
+    const tasks_path = try mem.print(&path_buf, "/proc/{d}/task", .{pid});
+    var tasks = Dir.cwd().openDir(io, tasks_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer tasks.close(io);
+    var it = tasks.iterate();
+    var checked: u32 = 0;
+    while (checked < task_scan_max) : (checked += 1) {
+        const entry = (it.next(io) catch return false) orelse break;
+        if (entry.kind != .directory) continue;
+        var sub_buf: [48]u8 = undefined;
+        const tid_ns = mem.print(&sub_buf, "{s}/ns/mnt", .{entry.name}) catch continue;
+        if (tasks.access(io, tid_ns, .{ .follow_symlinks = true })) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn workloadExiting(io: Io, pid: linux.pid_t, workload: linux.fd_t) !bool {
+    std.debug.assert(pid > 1);
+    std.debug.assert(workload >= 0);
+    if (try Runtime.exited(workload, 0)) return true;
+    return !try hasLiveNamespace(io, pid);
 }
 
 pub fn monitor(init: std.process.Init, parent_arg: Bytes) !u8 {
@@ -109,41 +170,92 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     return if (status.exit_code == 0) 0 else 1;
 }
 
-fn probe(runtime: *Runtime, dir: Dir, id: Bytes, def: Runtime.Definition, pid: linux.pid_t) !Status {
-    const init = runtime.init;
-    const io = init.io;
-    const hc = def.spec.health orelse return error.HealthCheckNotConfigured;
-    const lock = dir.createFile(io, "health.lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
-        error.WouldBlock => return error.ProbeBusy,
-        else => return err,
-    };
-    defer lock.close(io);
-    const workload = try pidfd(pid);
-    defer _ = linux.close(workload);
-    if (dir.access(io, "paused", .{})) |_| return error.ContainerPaused else |err| if (err != error.FileNotFound) return err;
-    const current = try Runtime.state(io, runtime.arena, def.bundle) orelse return error.ContainerNotRunning;
-    if (current.pid != pid or try Runtime.exited(workload, 0)) return error.ContainerNotRunning;
-    const user = try engine.execUser(init, dir);
+fn runProbeChild(
+    init: std.process.Init,
+    def: Runtime.Definition,
+    dir: Dir,
+    id: Bytes,
+    hc: @import("policy.zig").Health,
+    user: @import("users.zig").User,
+) !struct { timed_out: bool, exit_code: u8 } {
+    std.debug.assert(hc.timeout_ms > 0);
+    std.debug.assert(hc.argv.len > 0);
     var spec = def.spec;
     spec.argv = hc.argv;
     spec.interactive = false;
     spec.tty = false;
-    var status = try read(runtime, id);
-    const previous = status.status;
-    const started = (try runtime.readStatus(id)).started_at_ms orelse return error.ContainerNotRunning;
-    const in_grace = previous == .starting and files.now(io) - started < hc.start_period_ms;
     var child = try engine.spawnExec(init, def.bundle, dir, id, spec, user, false, null, true);
-    defer if (child.id != null) child.kill(io);
+    defer if (child.id != null) child.kill(init.io);
     const fd = try pidfd(child.id.?);
     defer _ = linux.close(fd);
-    status.timed_out = !try Runtime.exited(fd, @intCast(hc.timeout_ms));
-    if (status.timed_out) {
+    const timed_out = !try Runtime.exited(fd, @intCast(hc.timeout_ms));
+    if (timed_out) {
         var budget: usize = 256;
-        try cancelChildren(io, child.id.?, fd, &budget, 0);
-        if (!try Runtime.exited(fd, 500)) child.kill(io);
-        status.exit_code = 124;
-    } else status.exit_code = files.code(try child.wait(io));
-    if (try Runtime.exited(workload, 0)) return error.ContainerNotRunning;
+        try cancelChildren(init.io, child.id.?, fd, &budget, 0);
+        if (!try Runtime.exited(fd, 500)) child.kill(init.io);
+        return .{ .timed_out = true, .exit_code = 124 };
+    }
+    return .{ .timed_out = false, .exit_code = files.code(try child.wait(init.io)) };
+}
+
+fn probe(
+    runtime: *Runtime,
+    dir: Dir,
+    id: Bytes,
+    def: Runtime.Definition,
+    pid: linux.pid_t,
+) !Status {
+    std.debug.assert(pid > 1);
+    std.debug.assert(id.len > 0);
+    const init = runtime.init;
+    const io = init.io;
+    const hc = def.spec.health orelse return error.HealthCheckNotConfigured;
+    const lock = dir.createFile(io, "health.lock", .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = .fromMode(0o600),
+    }) catch |err| switch (err) {
+        error.WouldBlock => return error.ProbeBusy,
+        error.FileNotFound => return error.ContainerNotRunning,
+        else => return err,
+    };
+    defer lock.close(io);
+    const workload = pidfd(pid) catch |err| switch (err) {
+        error.ProcessNotFound => return error.ContainerNotRunning,
+        else => return err,
+    };
+    defer _ = linux.close(workload);
+    if (try stopping(io, dir) or try workloadExiting(io, pid, workload)) {
+        return error.ContainerNotRunning;
+    }
+    if (dir.access(io, "paused", .{})) |_| {
+        return error.ContainerPaused;
+    } else |err| if (err != error.FileNotFound) return err;
+    const current = (Runtime.state(io, runtime.arena, def.bundle) catch |err| switch (err) {
+        error.ContainerStateUnavailable => if (try stopping(io, dir) or
+            try workloadExiting(io, pid, workload)) null else return err,
+        else => return err,
+    }) orelse return error.ContainerNotRunning;
+    if (current.pid != pid or try stopping(io, dir) or try workloadExiting(io, pid, workload)) {
+        return error.ContainerNotRunning;
+    }
+    const user = engine.execUser(init, dir) catch |err| switch (err) {
+        error.FileNotFound => return error.ContainerNotRunning,
+        else => return err,
+    };
+    var status = try read(runtime, id);
+    const previous = status.status;
+    const container_status = try runtime.readStatus(id);
+    if (container_status.state != .running) return error.ContainerNotRunning;
+    const started = container_status.started_at_ms orelse return error.ContainerNotRunning;
+    const in_grace = previous == .starting and files.now(io) - started < hc.start_period_ms;
+    const outcome = try runProbeChild(init, def, dir, id, hc, user);
+    status.timed_out = outcome.timed_out;
+    status.exit_code = outcome.exit_code;
+    if (try stopping(io, dir) or try workloadExiting(io, pid, workload)) {
+        return error.ContainerNotRunning;
+    }
     status.checked_at_ms = files.now(io);
     if (status.exit_code == 0) {
         status.failing_streak = 0;
@@ -153,7 +265,9 @@ fn probe(runtime: *Runtime, dir: Dir, id: Bytes, def: Runtime.Definition, pid: l
         if (status.failing_streak >= hc.retries) status.status = .unhealthy;
     }
     try write(runtime, id, status);
-    if (previous != status.status) events.record(init, id, def.info.name, @tagName(status.status), status.exit_code);
+    if (previous != status.status) {
+        events.record(init, id, def.info.name, @tagName(status.status), status.exit_code);
+    }
     return status;
 }
 
@@ -189,4 +303,15 @@ fn cancelChildren(io: Io, pid: linux.pid_t, fd: linux.fd_t, budget: *usize, dept
         if (before != budget.* and try Runtime.exited(child_fd, 20)) continue;
         try Runtime.send(child_fd, .KILL);
     }
+}
+
+test "shutdown markers and live mount namespace checks" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expect(!try stopping(io, tmp.dir));
+    try files.atomic(io, tmp.dir, "stop.request", "");
+    try std.testing.expect(try stopping(io, tmp.dir));
+    try std.testing.expect(try hasLiveNamespace(io, linux.getpid()));
+    try std.testing.expect(!try hasLiveNamespace(io, std.math.maxInt(linux.pid_t)));
 }
