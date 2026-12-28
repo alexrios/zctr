@@ -166,6 +166,45 @@ COPY assets/message /dangling/file
     assert json.loads(z("builder", "du", "--json"))
     z("builder", "prune")
     assert json.loads(z("builder", "ls", "--json")) == []
+
+    # Exercise -f, COPY globs, --chown, external --from, predefined ARGs,
+    # continuation comments, HEALTHCHECK NONE and --platform builds.
+    (ctx / "assets/one.txt").write_text("one")
+    (ctx / "assets/two.txt").write_text("two")
+    alt = root / "custom.Containerfile"
+    alt.write_text("""FROM demo:latest
+ARG TARGETOS
+ARG TARGETARCH
+COPY --from=tools:only /bin/busybox /opt/busybox
+SHELL ["/opt/busybox", "sh", "-ec"]
+COPY --chown=42:43 --chmod=640 assets/*.txt /notes/
+RUN test "$TARGETOS" = linux && \\
+    # inline comment inside continuation
+    test -n "$TARGETARCH" && test -f /notes/one.txt && test -f /notes/two.txt
+HEALTHCHECK NONE
+CMD ["/opt/busybox", "stat", "-c", "%u:%g:%a", "/notes/one.txt"]
+""")
+    build(ctx, "-f", alt, tag="extended:v1")
+    ext_meta = json.loads(z("image", "inspect", "extended:v1"))
+    assert ext_meta["config"]["Healthcheck"]["Test"] == ["NONE"]
+    cid = z("create", "--network=none", "--userns=single", "extended:v1")
+    z("cp", cid + ":/notes/one.txt", root / "copied-note")
+    assert (root / "copied-note").read_text() == "one"
+    z("rm", cid)
+
+    foreign_recipe = root / "foreign.Containerfile"
+    foreign_recipe.write_text("""FROM --platform=$TARGETPLATFORM scratch
+ARG TARGETARCH
+ENV BUILT_FOR=$TARGETARCH
+COPY assets/one.txt /arch.txt
+""")
+    build(ctx, "-f", foreign_recipe, "--platform=linux/arm64", tag="foreign:arm64")
+    arm_meta = json.loads(z("image", "inspect", "--platform=linux/arm64", "foreign:arm64"))
+    assert arm_meta["platform"]["architecture"] == "arm64"
+    assert "BUILT_FOR" in arm_meta["environment_keys"]
+    foreign_recipe.write_text("FROM --platform=linux/riscv64 scratch\nRUN [\"/bin/true\"]\n")
+    assert "ForeignBuildRunUnsupported" in build(ctx, "-f", foreign_recipe, status=125)[1]
+
     assert not z("ps", "-a").splitlines()[1:]
     assert not list((root / "run/zctr/containers").iterdir())
     assert not list((root / "data/zctr/containers").iterdir())

@@ -68,11 +68,13 @@ on a resource name.
 
 - Top-level `name`, `services`, `networks` and `volumes`. One container per
   service, up to 128 services. Plain scalars preserve their spelling.
-- `image` and local `build` as a path or a map of `context`, `dockerfile`,
-  `args` and `target`. See [build syntax](build.md).
+- `image`, `pull_policy` (`missing`, `always`, `never` or `build`) and
+  local `build` as a path or a map of `context`, `dockerfile`, `args`
+  and `target`. See [build syntax](build.md).
 - `container_name`, `command`, `entrypoint`, `working_dir`, `hostname`,
-  `user`, `stdin_open`, `tty`, `read_only` and `tmpfs`. A string command
-  is split into arguments. Specify a shell explicitly for shell expansion.
+  `user`, `group_add`, `cap_add`, `cap_drop`, `stdin_open`, `tty`,
+  `read_only` and `tmpfs`. A string command is split into arguments.
+  Specify a shell explicitly for shell expansion.
 - `environment` as a list or mapping and `env_file` as one path or a
   list. Service variables override environment files. Interpolation uses
   the shell first and then a single-line `.env` next to the Compose file.
@@ -92,8 +94,9 @@ on a resource name.
   computed before creation. Cycles and missing dependencies fail.
 - `healthcheck` with `test`, `interval`, `timeout`, `start_period`,
   `start_interval`, `retries` or `disable`. Use `restart`, `stop_signal`,
-  `stop_grace_period` in whole seconds, `mem_limit`, `cpus` and `pids_limit`
-  for runtime policy.
+  `stop_grace_period` in whole seconds, `mem_limit`, `memswap_limit`,
+  `cpus`, `cpu_shares`, `cpuset`, `pids_limit` and `ulimits` for runtime
+  policy.
 
 Unsupported directives fail validation. Examples include profiles,
 external resources, secrets, deployment replicas, remote build contexts,

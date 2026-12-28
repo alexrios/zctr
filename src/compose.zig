@@ -226,7 +226,7 @@ fn prepare(self: *Compose) !u8 {
             continue;
         }
         if (service.build) |args| {
-            var build = self.flags.build or self.flags.cmd == .build;
+            var build = self.flags.build or self.flags.cmd == .build or service.force_build;
             if (!build and !self.flags.no_build) {
                 var local = try image.Store.open(init, service.options.target, .never);
                 defer local.close();
@@ -242,7 +242,7 @@ fn prepare(self: *Compose) !u8 {
         }
         if (self.flags.cmd == .up) {
             const selected = self.project.services.getPtr(name).?;
-            var store = try image.Store.open(init, service.options.target, if (service.build != null) .never else .missing);
+            var store = try image.Store.open(init, service.options.target, if (service.build != null) .never else service.options.policy);
             defer store.close();
             const img = try store.resolve();
             selected.options.spec.digest = img.digest;

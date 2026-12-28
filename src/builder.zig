@@ -24,6 +24,7 @@ const Opt = struct {
     tag: ?Bytes = null,
     file: ?Bytes = null,
     target: ?Bytes = null,
+    platform: ?image.Platform = null,
     context: Bytes = "",
     args: Vars = .empty,
     cache: bool = true,
@@ -43,6 +44,8 @@ const Opt = struct {
                 opt.file = v;
             } else if (try Options.value(args, &i, "--target")) |v| {
                 opt.target = v;
+            } else if (try Options.value(args, &i, "--platform")) |v| {
+                opt.platform = try image.Platform.parse(v);
             } else if (try Options.value(args, &i, "--network")) |v| {
                 if (!eq(v, "none") and !eq(v, "pasta")) return error.InvalidBuildNetwork;
                 opt.network = v;
@@ -114,6 +117,7 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     const filter = try Context.Filter.load(init, context, inside orelse "Containerfile");
     var store = try image.Store.open(init, "local/build", .never);
     defer store.close();
+    store.target = null;
     var verified: image.Store.Verified = .empty;
     store.verified = &verified;
     const dir = try cache.open(&store);
@@ -154,26 +158,57 @@ fn build(self: *Builder, lines: []const syntax.Line) !image.Image {
     return self.stages.items[self.stages.items.len - 1].img;
 }
 
+fn builtinArg(arena: mem.Allocator, name: Bytes, target: image.Platform) !?Bytes {
+    if (eq(name, "BUILDOS") or eq(name, "TARGETOS")) return "linux";
+    if (eq(name, "BUILDARCH")) return image.arch;
+    if (eq(name, "BUILDPLATFORM")) return try arena.print("linux/{s}", .{image.arch});
+    if (eq(name, "TARGETARCH")) return target.architecture;
+    if (eq(name, "TARGETVARIANT")) return target.variant orelse "";
+    if (eq(name, "TARGETPLATFORM")) return if (target.variant) |v|
+        try arena.print("linux/{s}/{s}", .{ target.architecture, v })
+    else
+        try arena.print("linux/{s}", .{target.architecture});
+    return null;
+}
+
 fn from(self: *Builder, value: Bytes) !void {
     if (self.stages.items.len >= 64) return error.TooManyStages;
-    const args = try syntax.words(self.arena, self.global, value);
+    var raw = value;
+    var selected_platform = self.opt.platform;
+    if (mem.startsWith(u8, raw, "--")) {
+        const pair = syntax.first(raw);
+        const flag = mem.cutPrefix(u8, pair[0], "--platform=") orelse return error.InvalidFrom;
+        var pre = try self.global.clone(self.arena);
+        const default_target = self.opt.platform orelse image.Platform{};
+        inline for (.{ "BUILDPLATFORM", "BUILDOS", "BUILDARCH", "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT" }) |k| {
+            if (!pre.contains(k)) try pre.put(self.arena, k, (try builtinArg(self.arena, k, default_target)).?);
+        }
+        selected_platform = try image.Platform.parse(try syntax.expand(self.arena, pre, flag));
+        raw = pair[1];
+    }
+    const args = try syntax.words(self.arena, self.global, raw);
     if (args.len != 1 and !(args.len == 3 and std.ascii.eqlIgnoreCase(args[1], "AS"))) return error.InvalidFrom;
     const name = if (args.len == 3) args[2] else null;
     if (name) |n| if (!Runtime.validName(n) or std.ascii.isDigit(n[0]) or self.find(n) != null) return error.InvalidStageName;
     if (!self.opt.quiet) std.debug.print("Stage {d} FROM\n", .{self.stages.items.len});
+    const target = selected_platform orelse image.Platform{};
     var inherited: Vars = .empty;
     const base = if (self.find(args[0])) |index| blk: {
         const stage = self.stages.items[index];
+        if (selected_platform) |p| if (!stage.img.platform.matches(p)) return error.NoMatchingPlatform;
         inherited = try stage.args.clone(self.arena);
         break :blk stage.img;
     } else if (eq(args[0], "scratch")) try self.store.assemble(.{
-        .architecture = image.arch,
+        .architecture = target.architecture,
+        .variant = target.variant,
         .os = "linux",
         .config = .{},
         .rootfs = .{ .type = "layers", .diff_ids = &.{} },
     }, &.{}) else blk: {
         var upstream = try image.Store.open(self.init, args[0], self.opt.policy);
         defer upstream.close();
+        upstream.target = target;
+        upstream.publish_reference = false;
         upstream.quiet = self.opt.quiet;
         upstream.verified = self.store.verified;
         break :blk try upstream.resolve();
@@ -188,7 +223,9 @@ fn argument(self: *Builder, value: Bytes) !void {
     const stage = if (self.stages.items.len > 0) &self.stages.items[self.stages.items.len - 1] else null;
     const vars = if (stage) |s| try s.variables(self.arena) else self.global;
     const target = if (stage) |s| &s.args else &self.global;
-    const v = self.opt.args.get(name) orelse if (pair) |p| try syntax.expand(self.arena, vars, p[1]) else target.get(name) orelse self.global.get(name) orelse "";
+    const plat = if (stage) |s| s.img.platform else (self.opt.platform orelse image.Platform{});
+    const auto = try builtinArg(self.arena, name, plat);
+    const v = self.opt.args.get(name) orelse if (pair) |p| try syntax.expand(self.arena, vars, p[1]) else target.get(name) orelse self.global.get(name) orelse auto orelse "";
     try target.put(self.arena, name, v);
 }
 
@@ -200,11 +237,22 @@ fn copyPlan(self: *Builder, stage: Stage, vars: Vars, line: syntax.Line) !Source
     while (mem.startsWith(u8, raw, "--")) {
         const pair = syntax.first(raw);
         raw = pair[1];
-        if (mem.cutPrefix(u8, pair[0], "--from=")) |name| {
+        if (mem.cutPrefix(u8, pair[0], "--from=")) |raw_name| {
             if (line.op != .COPY or from_image != null) return error.InvalidCopySource;
-            const index = self.find(name) orelse return error.UnknownCopyStage;
-            if (index + 1 == self.stages.items.len) return error.CircularBuildStage;
-            from_image = self.stages.items[index].img;
+            const name = try syntax.expand(self.arena, vars, raw_name);
+            if (self.find(name)) |index| {
+                if (index + 1 == self.stages.items.len) return error.CircularBuildStage;
+                from_image = self.stages.items[index].img;
+            } else {
+                if (std.fmt.parseInt(usize, name, 10) catch null != null) return error.UnknownCopyStage;
+                var ext = try image.Store.open(self.init, name, self.opt.policy);
+                defer ext.close();
+                ext.target = stage.img.platform;
+                ext.publish_reference = false;
+                ext.quiet = self.opt.quiet;
+                ext.verified = self.store.verified;
+                from_image = try ext.resolve();
+            }
         } else if (mem.cutPrefix(u8, pair[0], "--chmod=")) |v| {
             mode = std.fmt.parseInt(u9, try syntax.expand(self.arena, vars, v), 8) catch return error.InvalidFileMode;
         } else if (mem.cutPrefix(u8, pair[0], "--chown=")) |v| {
@@ -254,6 +302,7 @@ fn step(self: *Builder, line: syntax.Line) !void {
     const inputs = if (desc) |d| d.digest else if (source) |src| try cache.key(arena, .{ .from = src.from.?.manifest_digest, .plan = src.plan }) else "";
     const key = try cache.key(arena, .{
         .parent = base.manifest_digest,
+        .platform = base.platform,
         .op = line.op,
         .instruction = line.value,
         .input = inputs,
@@ -276,6 +325,7 @@ fn step(self: *Builder, line: syntax.Line) !void {
     switch (line.op) {
         .RUN => {
             if (mem.startsWith(u8, line.value, "--")) return error.UnsupportedRunOption;
+            if (!base.platform.matches(.{})) return error.ForeignBuildRunUnsupported;
             const argv = try syntax.command(arena, defaults.Shell, line.value);
             if (argv.len == 0 or argv[0].len == 0) return error.MissingCommand;
             var env = vars;

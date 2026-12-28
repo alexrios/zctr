@@ -207,6 +207,53 @@ services:
             client.wait()
     compose("down", "-v")
     assert Path("input").read_text() == "hello world\n"
+
+    # Exercise security/runtime options, pull_policy, ulimits, healthcheck disable,
+    # --force-recreate and COMPOSE_PROJECT_NAME precedence.
+    file.write_text("""services:
+  box:
+    image: local/tools
+    pull_policy: never
+    container_name: custom-box
+    hostname: boxhost
+    working_dir: /tmp/work
+    entrypoint: ["/bin/busybox", "sh", "-ec"]
+    command: ["echo $(/bin/busybox hostname):$(pwd):$(ulimit -n) >/tmp/work/out && exec /bin/busybox sleep 60"]
+    read_only: true
+    tmpfs: ["/tmp/work:size=4m,mode=1777"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    ulimits:
+      nofile: {soft: "1024", hard: "2048"}
+    healthcheck:
+      disable: true
+    network_mode: none
+    stop_grace_period: 0s
+""")
+    env_proj = dict(os.environ, COMPOSE_PROJECT_NAME="envproj")
+    subprocess.run([binary, "compose", "up", "-d"], env=env_proj, check=True, capture_output=True, timeout=20)
+    try:
+        rows = json.loads(subprocess.check_output([binary, "compose", "ps", "--json"], env=env_proj, text=True))
+        first_id = rows[0]["id"]
+        assert rows[0]["name"] == "custom-box"
+        deadline = time.monotonic() + 5
+        while True:
+            chk = subprocess.run([binary, "compose", "exec", "-T", "box", "/bin/busybox", "cat", "/tmp/work/out"],
+                                 env=env_proj, capture_output=True, text=True, timeout=5)
+            if chk.returncode == 0 and chk.stdout.strip():
+                assert chk.stdout.strip() == "boxhost:/tmp/work:1024", chk.stdout
+                break
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        cap_line = subprocess.check_output([binary, "compose", "exec", "-T", "box", "/bin/busybox", "grep", "^CapEff:", "/proc/self/status"],
+                                           env=env_proj, text=True).strip()
+        assert int(cap_line.split()[1], 16) == 1
+        subprocess.run([binary, "compose", "up", "-d", "--force-recreate"], env=env_proj, check=True, capture_output=True, timeout=20)
+        recreated = json.loads(subprocess.check_output([binary, "compose", "ps", "--json"], env=env_proj, text=True))[0]["id"]
+        assert recreated != first_id
+    finally:
+        subprocess.run([binary, "compose", "down", "-v"], env=env_proj, check=True, capture_output=True, timeout=20)
+
     assert not z("ps", "-a").splitlines()[1:]
 
 

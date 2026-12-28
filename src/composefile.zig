@@ -22,6 +22,7 @@ pub const Service = struct {
     name: Bytes,
     options: Options,
     build: ?[]const Bytes,
+    force_build: bool = false,
     explicit_image: bool,
     needs: []const Dependency,
 };
@@ -255,19 +256,47 @@ fn health(self: *Project, v: Value) !@import("policy.zig").Overrides {
     return result;
 }
 
+fn ulimits(self: *Project, args: *List, v: Value) !void {
+    const entries = try map(v);
+    for (entries.keys(), entries.values()) |name, spec| {
+        const formatted = if (spec == .object) blk: {
+            const m = try fields("ulimit", spec, "soft hard");
+            const soft = try string(m.get("soft") orelse return error.InvalidUlimit);
+            const hard = try string(m.get("hard") orelse return error.InvalidUlimit);
+            break :blk try self.arena.print("{s}={s}:{s}", .{ name, soft, hard });
+        } else try self.arena.print("{s}={s}", .{ name, try string(spec) });
+        try args.appendSlice(self.arena, &.{ "--ulimit", formatted });
+    }
+}
+
 fn parseService(self: *Project, name: Bytes, v: Value) !Service {
-    const settings = try fields("service", v, "image build container_name command entrypoint environment env_file working_dir hostname user " ++
-        "ports volumes networks network_mode depends_on healthcheck restart read_only " ++
-        "mem_limit cpus pids_limit stop_signal stop_grace_period tty stdin_open tmpfs");
+    const settings = try fields("service", v, "image build pull_policy container_name command entrypoint environment env_file working_dir hostname user group_add " ++
+        "ports volumes networks network_mode depends_on healthcheck restart read_only cap_add cap_drop " ++
+        "mem_limit memswap_limit cpus cpu_shares cpuset pids_limit ulimits stop_signal stop_grace_period tty stdin_open tmpfs");
     const arena = self.arena;
     const container = if (settings.get("container_name")) |n| try string(n) else try arena.print("{s}-{s}-1", .{ self.name, name });
     const tag = if (settings.get("image")) |val| try string(val) else if (settings.contains("build")) try std.ascii.allocLowerString(arena, try arena.print("local/{s}-{s}:latest", .{ self.name, name })) else return error.ServiceImageRequired;
     _ = try @import("registry.zig").Reference.parse(arena, tag);
+    var force_build = false;
     var args: List = .empty;
     try args.appendSlice(arena, &.{ "--name", container });
-    inline for (.{ "working_dir", "hostname", "user", "restart", "stop_signal", "mem_limit", "cpus", "pids_limit" }, .{ "--workdir", "--hostname", "--user", "--restart", "--stop-signal", "--memory", "--cpus", "--pids-limit" }) |key, flag| {
+    if (settings.get("pull_policy")) |val| {
+        const pol = try string(val);
+        if (eq(pol, "build")) {
+            if (!settings.contains("build")) return error.BuildDefinitionRequired;
+            force_build = true;
+            try args.appendSlice(arena, &.{ "--pull", "never" });
+        } else if (eq(pol, "missing") or eq(pol, "always") or eq(pol, "never")) {
+            try args.appendSlice(arena, &.{ "--pull", pol });
+        } else return error.InvalidPullPolicy;
+    }
+    inline for (.{ "working_dir", "hostname", "user", "restart", "stop_signal", "mem_limit", "memswap_limit", "cpus", "cpu_shares", "cpuset", "pids_limit" }, .{ "--workdir", "--hostname", "--user", "--restart", "--stop-signal", "--memory", "--memory-swap", "--cpus", "--cpu-shares", "--cpuset-cpus", "--pids-limit" }) |key, flag| {
         if (settings.get(key)) |value| try args.appendSlice(arena, &.{ flag, try string(value) });
     }
+    inline for (.{ "group_add", "cap_add", "cap_drop" }, .{ "--group-add", "--cap-add", "--cap-drop" }) |key, flag| {
+        if (settings.get(key)) |items| for (try array(items)) |item| try args.appendSlice(arena, &.{ flag, try string(item) });
+    }
+    if (settings.get("ulimits")) |lim| try self.ulimits(&args, lim);
     inline for (.{ "read_only", "tty", "stdin_open" }, .{ "--read-only", "--tty", "--interactive" }) |key, flag| {
         if (settings.get(key)) |value| if (try boolean(value)) try args.append(arena, flag);
     }
@@ -319,5 +348,5 @@ fn parseService(self: *Project, name: Bytes, v: Value) !Service {
         try env_files.append(arena, try arena.dupe(u8, &hash));
     }
     options.spec.project = .{ .name = self.name, .service = name, .owner = self.owner, .hash = try @import("buildcache.zig").key(arena, .{ .service = v, .files = env_files.items, .environment = options.env.items }) };
-    return .{ .name = name, .options = options, .build = if (settings.get("build")) |build| try self.buildArgs(tag, build) else null, .explicit_image = settings.contains("image"), .needs = if (settings.get("depends_on")) |needs| try self.depends(needs) else &.{} };
+    return .{ .name = name, .options = options, .build = if (settings.get("build")) |build| try self.buildArgs(tag, build) else null, .force_build = force_build, .explicit_image = settings.contains("image"), .needs = if (settings.get("depends_on")) |needs| try self.depends(needs) else &.{} };
 }
