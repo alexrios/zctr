@@ -144,7 +144,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
             .uidMappings = users.keepMappings(spec.keep_uid, spec.uid_count),
             .gidMappings = users.keepMappings(spec.keep_gid, spec.gid_count),
             .rootfsPropagation = "private",
-            .maskedPaths = .{ "/proc/kcore", "/proc/keys", "/proc/timer_list", "/proc/sysrq-trigger", "/proc/acpi", "/proc/scsi", "/proc/asound", "/proc/interrupts", "/proc/sched_debug", "/sys/firmware" },
+            .maskedPaths = .{ "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/sysrq-trigger", "/proc/acpi", "/proc/scsi", "/proc/asound", "/proc/interrupts", "/proc/sched_debug", "/sys/firmware", "/sys/devices/virtual/powercap" },
             .readonlyPaths = .{ "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys" },
             .seccomp = .{
                 .defaultAction = "SCMP_ACT_ALLOW",

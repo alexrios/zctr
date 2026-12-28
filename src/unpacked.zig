@@ -138,7 +138,7 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
     cache.access(io, try arena.print("{s}/{s}", .{ key, proof }), .{}) catch |err| {
         if (err != error.FileNotFound) return err;
         const name = try arena.print(".{s}.lock", .{key});
-        lock = try cache.createFile(io, name, .{ .truncate = false, .lock = .exclusive });
+        lock = try cache.createFile(io, name, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
     };
 
     if (cache.openDir(io, key, .{ .follow_symlinks = false })) |dir| {
@@ -152,7 +152,7 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
             if (err != error.FileNotFound) return err;
             const content = try layer.decode(store, desc, null, limit);
             try content.check(id, cached.info.size);
-            try dir.writeFile(io, .{ .sub_path = proof, .data = "" });
+            try @import("files.zig").atomic(io, dir, proof, "");
         };
         dir.access(io, "owners", .{}) catch |err| {
             if (err != error.FileNotFound) return err;
@@ -178,7 +178,7 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
     const tar = if (plain)
         try store.dir.openFile(io, try store.blobPath(desc.digest), .{ .follow_symlinks = false })
     else
-        try dir.createFile(io, "layer.tar", .{ .read = true, .exclusive = true });
+        try dir.createFile(io, "layer.tar", .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
     defer tar.close(io);
     if (!plain) try dir.deleteFile(io, "layer.tar");
     const before = if (plain) try tar.stat(io) else null;
@@ -190,7 +190,7 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
         break :blk data;
     } else try layer.decode(store, desc, tar, limit);
     try content.check(id, null);
-    const owners = try dir.createFile(io, "owners", .{ .exclusive = true });
+    const owners = try dir.createFile(io, "owners", .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer owners.close(io);
     const whiteouts = try layer.extract(io, root, tar, owners);
     if (before) |stat| {
@@ -202,8 +202,9 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
         .whiteouts = whiteouts,
         .stamp = try stamp(io, root, arena, content.size, whiteouts),
     };
-    try dir.writeFile(io, .{ .sub_path = "info.json", .data = try std.json.Stringify.valueAlloc(arena, info, .{}) });
-    try dir.writeFile(io, .{ .sub_path = proof, .data = "" });
+    const files = @import("files.zig");
+    try files.atomic(io, dir, "info.json", try std.json.Stringify.valueAlloc(arena, info, .{}));
+    try files.atomic(io, dir, proof, "");
     try cache.renamePreserve(stage, cache, key, io);
     return .{ .root = root, .info = info };
 }

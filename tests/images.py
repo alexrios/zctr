@@ -143,11 +143,11 @@ def test_link_attributes(base):
             item.pax_headers = {"SCHILY.xattr.user.comment": "fixture",
                                 "SCHILY.xattr.user.overlay.opaque": "y"}
             archive.addfile(item, io.BytesIO(data))
+            sym = tarfile.TarInfo("var/álias")
+            sym.type, sym.linkname = tarfile.SYMTYPE, "文字"
+            archive.addfile(sym)
             alias = tarfile.TarInfo("var/alias")
             alias.type, alias.linkname = tarfile.LNKTYPE, target
-            archive.addfile(alias)
-            alias = tarfile.TarInfo("var/álias")
-            alias.type, alias.linkname = tarfile.SYMTYPE, "文字"
             archive.addfile(alias)
         data = buf.getvalue()
         return blob(data, "application/vnd.oci.image.layer.v1.tar"), digest(data)
@@ -160,8 +160,47 @@ def test_link_attributes(base):
     assert (path / "source").stat().st_mode & 0o7777 == 0o755
     assert os.getxattr(path / "source", "user.comment") == b"fixture"
     assert "user.overlay.opaque" not in os.listxattr(path / "source")
-    for target in ("/outside", "../outside", "var/../../outside"):
+    for target in ("/outside", "../outside", "var/../../outside", "var/álias"):
         run(image(base, linked(target)), error="UnsafeLayerPath")
+
+    def crafted(member):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            archive.addfile(member, io.BytesIO(b"x") if member.isfile() and member.size else None)
+        raw = buf.getvalue()
+        return blob(raw, "application/vnd.oci.image.layer.v1.tar"), digest(raw)
+
+    trailing = tarfile.TarInfo("var/badfile/")
+    trailing.type, trailing.size, trailing.mode = tarfile.REGTYPE, 1, 0o644
+    run(image(base, crafted(trailing)), error="InvalidArchive")
+
+    trailing_sym = tarfile.TarInfo("var/badsym/")
+    trailing_sym.type, trailing_sym.linkname = tarfile.SYMTYPE, "target"
+    run(image(base, crafted(trailing_sym)), error="UnsafeLayerPath")
+
+    empty_sym = tarfile.TarInfo("var/emptylink")
+    empty_sym.type, empty_sym.linkname = tarfile.SYMTYPE, ""
+    run(image(base, crafted(empty_sym)), error="UnsafeLayerPath")
+
+    escape = tarfile.TarInfo("var/../../escape")
+    escape.type, escape.size, escape.mode = tarfile.REGTYPE, 1, 0o644
+    run(image(base, crafted(escape)), error="UnsafeLayerPath")
+
+    # A higher layer replacing a directory with a symlink must not break
+    # subordinate ownership application on obscured lower entries.
+    lower_buf = io.BytesIO()
+    with tarfile.open(fileobj=lower_buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        d = tarfile.TarInfo("legacy")
+        d.type, d.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(d)
+        owned = tarfile.TarInfo("legacy/item")
+        owned.size, owned.mode, owned.uid, owned.gid = 2, 0o644, 42, 42
+        archive.addfile(owned, io.BytesIO(b"ok"))
+    lower_raw = lower_buf.getvalue()
+    lower_owned = blob(lower_raw, "application/vnd.oci.image.layer.v1.tar"), digest(lower_raw)
+    replaced = layer({".wh.legacy": b"", "real": b"target", "legacy": "real"})
+    assert run(image(base, lower_owned, replaced), "/bin/busybox cat /legacy") == "target"
+    assert not list(layers.glob(".*.partial"))
 
 
 def test_layer_limit(base):

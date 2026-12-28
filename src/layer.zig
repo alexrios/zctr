@@ -95,6 +95,7 @@ fn apply(io: Io, root: Dir, tar: Io.File, owners: Io.File, pass: enum { entries,
     defer it.close();
     while (try it.next()) |entry| {
         if (std.fs.path.isAbsolute(entry.name)) return error.UnsafeLayerPath;
+        if (entry.kind != .directory and mem.endsWith(u8, entry.name, "/")) return error.UnsafeLayerPath;
         const name = std.fs.path.basename(entry.name);
         if (entry.kind == .directory and mem.eql(u8, name, ".")) continue;
         if (!validName(name)) return error.UnsafeLayerPath;
@@ -158,7 +159,7 @@ fn apply(io: Io, root: Dir, tar: Io.File, owners: Io.File, pass: enum { entries,
                 if (linux.errno(linux.linkat(src.handle, &from, parent.handle, &to, 0)) != .SUCCESS) return error.LayerLinkFailed;
             },
             .sym_link => {
-                if (mem.findScalar(u8, entry.link_name, 0) != null) return error.UnsafeLayerPath;
+                if (entry.link_name.len == 0 or mem.findScalar(u8, entry.link_name, 0) != null) return error.UnsafeLayerPath;
                 try parent.symLink(io, entry.link_name, name, .{});
             },
             .file => {

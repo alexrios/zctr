@@ -151,7 +151,7 @@ fn owners(io: Io, lower: Io.Dir, root: Io.Dir, spec: Spec) !void {
         const name = std.fs.path.basename(path);
         if (std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".") or std.mem.findScalar(u8, name, 0) != null) return error.InvalidLayerCache;
         const parent = layer.openPath(io, root, std.fs.path.dirname(path) orelse "", false) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
             else => return err,
         };
         defer parent.close(io);

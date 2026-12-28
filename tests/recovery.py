@@ -43,22 +43,54 @@ def prepare(root):
 def defaults(root):
     args = ("run", "--rm", *single, "--network=none")
     probe = """
-        /bin/busybox grep -E '^(NoNewPrivs|Seccomp|CapEff|CapBnd):' /proc/self/status
+        /bin/busybox grep -E '^(NoNewPrivs|Seccomp|CapEff|CapBnd|CapAmb):' /proc/self/status
         /bin/busybox awk '$5 == "/proc/sys" && $6 ~ /^ro,/ { print "sys:ro" }' /proc/self/mountinfo
+        /bin/busybox awk '$5 == "/proc/irq" && $6 ~ /^ro,/ { print "irq:ro" }' /proc/self/mountinfo
         /bin/busybox awk '$5 == "/proc/kcore" { print "kcore:masked" }' /proc/self/mountinfo
+        /bin/busybox awk '$5 == "/proc/keys" { print "keys:masked" }' /proc/self/mountinfo
         for file in /proc/self/fd/*; do /bin/busybox readlink "$file" || true; done
     """
     with (root / "private-host-descriptor").open("w") as fd:
         lines = run(*args, tag, busybox, "sh", "-ec", probe, fds=(fd.fileno(),))
     assert "private-host-descriptor" not in lines
-    assert "sys:ro" in lines and "kcore:masked" in lines, lines
+    assert "sys:ro" in lines and "irq:ro" in lines and "kcore:masked" in lines and "keys:masked" in lines, lines
     assert "NoNewPrivs:\t1" in lines and "Seccomp:\t2" in lines, lines
-    for key in ("CapEff", "CapBnd"):
+    for key in ("CapEff", "CapBnd", "CapAmb"):
         assert key + ":\t0000000000000000" in lines, lines
+    assert "Operation not permitted" in run(*args, tag, busybox, "unshare", "-U", "true", expect=1)
     cap = run(*args, "--cap-drop=ALL", "--cap-add=CHOWN", tag, busybox, "grep", "^CapEff:", "/proc/self/status")
     assert int(cap.split()[1], 16) == 1
     assert "InvalidCapability" in run(*args, "--cap-add=INVALID", tag, busybox, "true", expect=125)
     run(*args, "--tmpfs=/proc/sys", tag, busybox, "true", expect=125)
+    run(*args, tag, "/nonexistent-binary", expect=125)
+    assert not list((root / "cache/zctr/leases").iterdir())
+
+    # Verify exec also closes host/config descriptors and enforces seccomp + NoNewPrivs.
+    cid = run("run", "-d", *single, "--network=none", "-e", "SECRET_ENV=canary", tag, busybox, "sleep", "30")
+    try:
+        with (root / "exec-host-descriptor").open("w") as fd:
+            exec_out = run("exec", "-e", "EXEC_ENV=canary2", cid, busybox, "sh", "-ec", probe, fds=(fd.fileno(),))
+        assert "exec-host-descriptor" not in exec_out and "zctr-exec" not in exec_out, exec_out
+        assert "NoNewPrivs:\t1" in exec_out and "Seccomp:\t2" in exec_out, exec_out
+        for key in ("CapEff", "CapBnd", "CapAmb"):
+            assert key + ":\t0000000000000000" in exec_out, exec_out
+        assert "Operation not permitted" in run("exec", cid, busybox, "unshare", "-U", "true", expect=1)
+    finally:
+        run("rm", "-f", cid)
+
+    # Engine-owned cache and data metadata must stay private (mode & 0o077 == 0).
+    for store_root in (root / "cache/zctr", root / "data/zctr", root / "runtime/zctr"):
+        assert store_root.stat().st_mode & 0o077 == 0
+        for item in store_root.rglob("*"):
+            if "rootfs" in item.parts:
+                continue
+            assert not item.lstat().st_mode & 0o077, (item, oct(item.lstat().st_mode))
+    world_cache = root / "world-cache"
+    (world_cache / "zctr").mkdir(parents=True)
+    (world_cache / "zctr").chmod(0o777)
+    bad_env = dict(os.environ, XDG_CACHE_HOME=str(world_cache))
+    bad = subprocess.run([binary, "images"], env=bad_env, capture_output=True, text=True, timeout=10)
+    assert bad.returncode == 125 and "UnsafeRuntimeDirectory" in bad.stderr
     assert run("ps", "-aq") == ""
 
 

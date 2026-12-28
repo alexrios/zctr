@@ -165,8 +165,12 @@ pub const Store = struct {
         const ref = try registry.Reference.parse(init.arena.allocator(), name);
         var store = try openCache(init, .use);
         errdefer store.close();
-        inline for (.{ "refs", "blobs/sha256", "names", "leases" }) |path| {
-            try store.dir.createDirPath(init.io, path);
+        inline for (.{ "refs", "blobs", "blobs/sha256", "names", "leases" }) |path| {
+            const sub = try store.dir.createDirPathOpen(init.io, path, .{
+                .permissions = .fromMode(0o700),
+                .open_options = .{ .follow_symlinks = false },
+            });
+            sub.close(init.io);
         }
         store.client = registry.Client.init(init, ref, if (policy == .never) .{ .host = ref.host } else try @import("auth.zig").config(init, ref.host));
         store.policy = policy;
@@ -183,6 +187,10 @@ pub const Store = struct {
             .open_options = .{ .follow_symlinks = false },
         }) else try Dir.cwd().openDir(init.io, path, .{ .follow_symlinks = false });
         errdefer dir.close(init.io);
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st)) != .SUCCESS or
+            !st.mask.UID or !st.mask.MODE or st.uid != linux.getuid() or st.mode & 0o002 != 0) return error.UnsafeRuntimeDirectory;
         return .{
             .dir = dir,
             .quiet = @import("cli.zig").silent(init),
@@ -372,7 +380,7 @@ pub const Store = struct {
     }
 
     pub fn save(self: *Store, path: Bytes, bytes: Bytes) !void {
-        var tmp = try self.dir.createFileAtomic(self.io, path, .{ .replace = true });
+        var tmp = try self.dir.createFileAtomic(self.io, path, .{ .replace = true, .permissions = .fromMode(0o600) });
         defer tmp.deinit(self.io);
         try tmp.file.writeStreamingAll(self.io, bytes);
         try tmp.replace(self.io);
