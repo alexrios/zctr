@@ -5,8 +5,8 @@ in Zig. Use trusted images and disposable data. The CLI and storage formats
 can still change.
 
 zctr pulls public OCI images, checks digests and runs containers through
-crun with shared read-only image layers, persistent OverlayFS writes, interactive terminals,
-pasta networking and bounded logs.
+crun with shared read-only layers, persistent OverlayFS writes, volumes,
+interactive terminals, pasta networking, cgroup limits and bounded logs.
 
 ```sh
 mise install
@@ -15,11 +15,11 @@ mise run build
 ```
 
 Requires an unprivileged Linux account, user namespaces, OverlayFS, crun,
-pasta and libarchive.so.13.
+pasta and libarchive.so.13. Multi-user images need subordinate IDs and
+the installed newuidmap and newgidmap helpers.
 
 ## Still to cover
 
-- Persistent volumes, resource accounting and cgroups v2 limits
 - Named networks and further isolation and recovery testing
 - Private registries, image transfer, builds and Compose
 - Health checks, restart policies, richer logs and filesystem tools

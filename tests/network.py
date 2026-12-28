@@ -35,6 +35,13 @@ def check(port, protocol, payload):
             time.sleep(.01)
 
 
+dad = Path("/proc/sys/net/ipv6/conf/default/accept_dad")
+original = dad.read_text() if dad.exists() else None
+addresses = run("run", "--pull=never", "--rm", image, "sh", "-ec",
+                "if test -r /proc/net/if_inet6; then cat /proc/net/if_inet6; fi")
+for line in addresses.splitlines():
+    assert not int(line.split()[4], 16) & 0x40, "pasta handed out a tentative IPv6 address"
+assert not original or dad.read_text() == original
 isolated = run("run", "--pull=never", "--rm", "--network=none", image, "cat", "/proc/net/dev")
 assert [line.split(":")[0].strip() for line in isolated.splitlines()[2:]] == ["lo"]
 host = run("run", "--pull=never", "--rm", "--network=host", image, "readlink", "/proc/self/ns/net")

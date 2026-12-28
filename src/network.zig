@@ -111,12 +111,43 @@ fn ready(fd: linux.fd_t) !void {
     if (linux.sendto(fd, "1", 1, linux.MSG.NOSIGNAL, null, 0) != 1) return error.NetworkSetupFailed;
 }
 
-pub fn enter(fd: linux.fd_t) !void {
+pub fn enter(io: Io, fd: linux.fd_t) !void {
     if (fd < 3) return error.InvalidBundle;
     defer _ = linux.close(fd);
     if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.NetworkNamespaceUnavailable;
+    // Only this private namespace has a single peer (pasta). Older pasta
+    // versions copy addresses without IFA_F_NODAD, delaying the first connect.
+    const path = "/proc/sys/net/ipv6/conf/default/accept_dad";
+    if (Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false })) |setting| {
+        defer setting.close(io);
+        setting.writeStreamingAll(io, "0") catch {};
+    } else |_| {}
     try ready(fd);
     try readReady(fd);
+    const start_time = Io.Clock.awake.now(io);
+    while (try tentative(io)) {
+        if (start_time.durationTo(Io.Clock.awake.now(io)).toMilliseconds() >= 5000) return error.Ipv6AddressNotReady;
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+}
+
+fn tentative(io: Io) !bool {
+    const file = Io.Dir.cwd().openFile(io, "/proc/net/if_inet6", .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    var buf: [32768]u8 = undefined;
+    const n = try file.readPositionalAll(io, &buf, 0);
+    if (n == buf.len) return error.TooManyIpv6Addresses;
+    var lines = mem.tokenizeScalar(u8, buf[0..n], '\n');
+    while (lines.next()) |line| {
+        var fields = mem.tokenizeScalar(u8, line, ' ');
+        for (0..4) |_| _ = fields.next() orelse return error.InvalidIpv6State;
+        const flags = try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidIpv6State, 16);
+        if (flags & 0x40 != 0) return true;
+    }
+    return false;
 }
 
 pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Options.Spec) !?std.process.Child {

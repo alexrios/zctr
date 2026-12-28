@@ -66,6 +66,10 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
             .tty = def.spec.tty,
             .interactive = def.spec.interactive,
             .read_only = def.spec.read_only or def.spec.rootfs != null,
+            .limits = def.spec.limits,
+            .ulimits = def.spec.ulimits,
+            .oom_killed = s.oom_killed,
+            .mounts = def.spec.mounts,
             .network = def.spec.network,
             .ports = def.spec.ports,
             .stop_signal = def.spec.stop_signal,
@@ -82,7 +86,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (eq(cmd, "pause") or eq(cmd, "unpause")) {
         const stop = eq(cmd, "pause");
         if (stop == paused) return error.InvalidContainerState;
-        try Runtime.send(fd, if (stop) .STOP else .CONT);
+        try @import("cgroups.zig").freeze(&runtime, entry.id, stop);
         if (stop) try files.atomic(io, runtime.dir, pause_file, "") else try runtime.dir.deleteFile(io, pause_file);
     } else try Runtime.send(fd, @fromBackingInt(@intCast(sig)));
     return files.stdout(init, "{s}\n", .{entry.id});

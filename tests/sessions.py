@@ -118,9 +118,14 @@ def check():
         os.write(master, b"exit 0\n")
         assert p.wait(timeout=5) == 0
     assert inspect()["pid"] == state["pid"]
-    command("pause", cid)
-    assert inspect()["state"] == "paused"
-    command("unpause", cid)
+    if (temp / "runtime/zctr/containers" / cid / "cgroup").exists():
+        command("pause", cid)
+        assert inspect()["state"] == "paused"
+        command("unpause", cid)
+    else:
+        result = subprocess.run([binary, "pause", cid], capture_output=True, timeout=5)
+        assert result.returncode == 125 and b"CgroupDelegationUnavailable" in result.stderr
+        print("No delegated cgroup, verified the explicit pause error")
     command("kill", cid)
     assert command("wait", cid) == "137"
     assert inspect()["finished_at_ms"] >= state["started_at_ms"] >= state["created_at_ms"]

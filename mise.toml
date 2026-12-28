@@ -12,3 +12,7 @@ run = "zig build test-alpine -Doptimize=ReleaseSafe --summary all"
 
 [tasks.check]
 run = "zig fmt --check build.zig src"
+
+[tasks.test-workloads]
+depends = ["build"]
+run = "python3 tests/workloads.py zig-out/bin/zctr"

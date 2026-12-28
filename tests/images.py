@@ -145,12 +145,16 @@ def test_link_attributes(base):
             alias = tarfile.TarInfo("var/alias")
             alias.type, alias.linkname = tarfile.LNKTYPE, target
             archive.addfile(alias)
+            alias = tarfile.TarInfo("var/álias")
+            alias.type, alias.linkname = tarfile.SYMTYPE, "文字"
+            archive.addfile(alias)
         data = buf.getvalue()
         return blob(data, "application/vnd.oci.image.layer.v1.tar"), digest(data)
 
     link = linked("var/source")
     assert run(image(base, link), "/bin/busybox cat /var/alias") == "shared-hardlink"
     path = layers / link[1][7:] / "rootfs/var"
+    assert os.readlink(path / "álias") == "文字"
     assert (path / "source").samefile(path / "alias")
     assert (path / "source").stat().st_mode & 0o7777 == 0o755
     assert os.getxattr(path / "source", "user.comment") == b"fixture"
@@ -393,6 +397,53 @@ def test_catalog(root):
     assert not any(p.is_file() for p in root.rglob("*"))
 
 
+def test_storage(root):
+    busybox = Path(shutil.which("busybox")).read_bytes()
+    base = layer({"bin/busybox": busybox, "work/initial": b"seed", "unsafe": "/work"})
+    name = "fixture@" + image(base)["digest"]
+    bind = root.parent / "host directory"
+    bind.mkdir()
+    (bind / "source").write_bytes(b"host")
+    flags = ("--network=none", "--pull=never", "--userns=single")
+    zctr("volume", "create", "../bad", error="InvalidVolumeName")
+    assert zctr("volume", "create", "persist") == "persist"
+    assert json.loads(zctr("volume", "inspect", "persist"))["mountpoint"] is None
+    assert zctr("run", "--rm", *flags, "-v", "persist:/work", "-v", f"{bind}:/bind:ro",
+                "--read-only", "--tmpfs", "/scratch:size=2m,mode=1777", name,
+                "set -e; /bin/busybox cat initial /bind/source; echo data >row; "
+                "! /bin/busybox touch /bind/extra; echo scratch >/scratch/file; "
+                "! /bin/busybox touch /new") == "seedhost"
+    assert not (bind / "extra").exists()
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}:/tmp/data:ro", name, "/bin/busybox cat /tmp/data/source") == "host"
+    zctr("run", "--rm", *flags, "--tmpfs", "/dev/shm", name, "true", error="ReservedMountPath")
+    zctr("run", "--rm", *flags, "--tmpfs", "/foo", "--tmpfs", "/foo/bar", name, "true", error="OverlappingMounts")
+    assert zctr("run", "--rm", *flags, "--mount", "type=volume,source=persist,target=/work,readonly",
+                "--mount", f"type=bind,src={bind}/source,dst=/file", name,
+                "/bin/busybox cat row /file; echo changed >/file; ! echo x >row") == "data\nhost"
+    assert (bind / "source").read_text() == "changed\n"
+    assert zctr("run", "--rm", *flags, "-v", "/work", name, "/bin/busybox cat initial") == "seed"
+    assert zctr("volume", "ls", "-q") == "persist"
+    cid = zctr("create", *flags, "-v", "persist:/work", name, "/bin/busybox cat row")
+    assert json.loads(zctr("volume", "inspect", "persist"))["references"] == 1
+    zctr("volume", "rm", "persist", error="VolumeInUse")
+    zctr("start", cid)
+    assert zctr("wait", cid) == "0"
+    zctr("volume", "create", "unreferenced")
+    assert zctr("volume", "prune") == "unreferenced"
+    zctr("volume", "rm", "persist", error="VolumeInUse")
+    assert zctr("logs", cid) == "data"
+    zctr("rm", cid)
+    zctr("volume", "rm", "persist")
+    assert not zctr("volume", "ls", "-q")
+    assert (bind / "source").read_text() == "changed\n"
+    zctr("run", "--rm", *flags, "-v", f"{bind}:/../escape", name, "true", error="InvalidContainerPath")
+    bad = subprocess.run([sys.argv[1], "run", "--rm", *flags, "-v", f"{bind}:/unsafe", name, "true"],
+                         capture_output=True, timeout=10)
+    assert bad.returncode == 125 and b"UnsafeMountDestination" in bad.stderr, bad
+    zctr("rmi", name)
+    zctr("gc")
+
+
 def test_persistence(root):
     base = layer({"bin/busybox": Path(shutil.which("busybox")).read_bytes(),
                   "work/value": b"original", "work/once": b"one"}, True)
@@ -486,6 +537,7 @@ with tempfile.TemporaryDirectory() as cache:
     blobs = root / "blobs/sha256"
     layers = root / "layers/v1"
     test_catalog(root)
+    test_storage(root)
     test_persistence(root)
     test_detached(root)
 print("Offline image catalog and garbage collection tests passed")

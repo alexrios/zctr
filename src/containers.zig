@@ -2,6 +2,7 @@
 //! lock and the image lease even when the CLI has detached.
 const std = @import("std");
 const linux = std.os.linux;
+const volumes = @import("volumes.zig");
 const files = @import("files.zig");
 const Options = @import("options.zig");
 const unpacked = @import("unpacked.zig");
@@ -26,6 +27,7 @@ pub const Status = struct {
     exit_code: ?u8 = null,
     reason: ?Bytes = null,
     restarts: u32 = 0,
+    oom_killed: bool = false,
 };
 
 pub const Definition = struct {
@@ -118,6 +120,10 @@ pub fn persist(self: *Runtime, bundle: Bundle, spec: Options.Spec) !void {
     const io = self.init.io;
     const dir = try self.data.openDir(io, bundle.id, .{ .follow_symlinks = false });
     defer dir.close(io);
+    const lock = try self.guard();
+    defer lock.close(io);
+    try volumes.reserve(self.init, spec.mounts);
+    errdefer volumes.release(self, spec.mounts) catch {};
     try self.setStatus(bundle.id, .{});
     try files.write(self.init, dir, "definition.json", Definition{ .spec = spec, .info = bundle.info, .bundle = bundle.path });
 }
@@ -391,12 +397,28 @@ fn remove(self: *Runtime, id: Bytes, info: Info) !void {
 }
 
 fn erase(self: *Runtime, id: Bytes, info: Info) !void {
+    const io = self.init.io;
+    const dir = try self.dir.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    try @import("cgroups.zig").cleanup(self.init, dir, id);
     const fs_path = try self.arena.print("{s}/fs", .{id});
-    if (self.data.access(self.init.io, fs_path, .{})) |_| {
-        var child = try std.process.spawn(self.init.io, .{ .argv = &.{ "/proc/self/exe", "__clean", id }, .stdin = .ignore, .stdout = .ignore });
+    if (self.data.access(io, fs_path, .{})) |_| {
+        const stage = try self.arena.print(".remove-{s}", .{id});
+        const dest = try self.arena.print("{s}/{s}", .{ id, stage });
+        try self.data.renamePreserve(fs_path, self.data, dest, io);
+        errdefer self.data.renamePreserve(dest, self.data, fs_path, io) catch {};
+        var child = try std.process.spawn(io, .{ .argv = &.{ "/proc/self/exe", "__clean", id, stage }, .stdin = .ignore, .stdout = .ignore });
         if (!(try child.wait(self.init.io)).success()) return error.WritableLayerCleanupFailed;
     } else |err| if (err != error.FileNotFound) return err;
+    const mounts = if (info.auto_remove) blk: {
+        const def = self.definition(id) catch |err| switch (err) {
+            error.FileNotFound => break :blk @as([]const volumes.Mount, &.{}),
+            else => return err,
+        };
+        break :blk def.spec.mounts;
+    } else &.{};
     try self.data.deleteTree(self.init.io, id);
+    try volumes.release(self, mounts);
     if (info.image != null) {
         const path = try std.fs.path.join(self.arena, &.{ self.path, id });
         unpacked.release(self.init, path) catch |err| switch (err) {
@@ -496,7 +518,12 @@ pub fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
     defer _ = linux.close(fd);
     const current = try state(self.init.io, self.arena, path) orelse return self.waitIdle(entry.id);
     if (try exited(fd, 0)) return self.waitIdle(entry.id);
-    if (current.pid != pid or !mem.eql(u8, current.status, "running")) return error.ContainerIdentityMismatch;
+    if (current.pid != pid or (!mem.eql(u8, current.status, "running") and !mem.eql(u8, current.status, "paused"))) return error.ContainerIdentityMismatch;
+    const pause_file = try self.arena.print("{s}/paused", .{entry.id});
+    if (self.dir.access(self.init.io, pause_file, .{})) |_| {
+        try @import("cgroups.zig").freeze(self, entry.id, false);
+        try self.dir.deleteFile(self.init.io, pause_file);
+    } else |err| if (err != error.FileNotFound) return err;
     try files.atomic(self.init.io, self.dir, try self.arena.print("{s}/stop.request", .{entry.id}), "");
     if (seconds != 0) try send(fd, @fromBackingInt(@intCast(entry.info.stop_signal)));
     if (seconds == 0 or !try exited(fd, @as(i32, seconds) * 1000)) {

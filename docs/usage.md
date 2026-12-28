@@ -113,7 +113,10 @@ loopback and `--network=host` explicitly shares the host network. Local
 rootfs runs default to none unless ports are requested. Automatic port
 forwarding is disabled. The supervisor sets up networking before executing
 the command and reaps pasta on exit. The image receives a read-only DNS
-resolver file when connected.
+resolver file when connected. For IPv6 on the single-peer pasta link,
+zctr configures [duplicate address detection](https://docs.kernel.org/networking/ip-sysctl.html)
+inside the new namespace only and waits for tentative addresses to clear.
+It leaves the host settings unchanged.
 
 ```sh
 zctr run --rm alpine wget -qO- https://example.com
@@ -126,6 +129,63 @@ zctr rm -f web
 Use repeated `-p [ADDRESS:][HOST_PORT:]PORT[/tcp|udp]`. The default address
 is 127.0.0.1. An empty or zero host port selects an ephemeral port. Specify
 a non-loopback address only when external access is intended.
+
+## Mounts and volumes
+
+```sh
+zctr volume create pgdata
+zctr run -d --name database --env-file ./postgres.env \
+  -v pgdata:/var/lib/postgresql/data -p 127.0.0.1::5432 postgres:17
+zctr volume inspect pgdata
+zctr volume ls
+zctr stop database
+zctr rm database
+zctr run --rm --mount type=volume,src=pgdata,dst=/data,ro alpine ls /data
+zctr run --rm -v "$PWD:/src:ro" alpine ls /src
+```
+
+Use a private env file containing POSTGRES_PASSWORD for the database example.
+A named volume is created on demand and persists until explicitly removed.
+`-v /data` and unoverridden image Volumes allocate anonymous volumes.
+`--rm` releases the container's unshared anonymous volumes. On first use,
+zctr copies the image directory into the volume with mapped ownership.
+Use `volume-nocopy` in a long mount or `:nocopy` in a short one to skip
+the initial contents. The mountpoint in `volume inspect` is null until
+initialization. Volume data lives under `$XDG_DATA_HOME/zctr/volumes`.
+
+A bind source is an existing file or directory. Use an absolute path or
+one starting with a dot in short syntax. Use `--userns=keep-id` for
+host-owned files. The default mount is writable. Use `:ro` or `,readonly`
+to prevent writes. Mount destinations must be absolute, free of symlink
+components and distinct from reserved system paths. Overlapping user mounts
+are rejected. The engine never removes a bind source.
+
+`volume rm NAME` deletes the named volume and its contents.
+`volume prune` deletes **all unreferenced volumes**, including named ones.
+Both check created, running and stopped definitions under the lifecycle lock.
+
+## Resource limits
+
+```sh
+zctr run -d --name limited --memory 256m --cpus 0.5 --pids-limit 128 \
+  --ulimit nofile=1024:1024 alpine sleep 300
+zctr stats --json limited
+zctr top limited
+zctr pause limited
+zctr unpause limited
+zctr rm -f limited
+```
+
+The supervisor creates a private cgroup v2 subtree in the delegated user
+session. It sets and reads back requested limits before starting crun.
+`--memory-swap` specifies memory plus swap and requires `--memory`.
+Equal values disable swap. Use `-1` for unlimited swap.
+`--cpu-shares` selects relative weight and `--cpuset-cpus` requests a
+CPU list such as `0-1,4`. The CPUs must be effective in the delegated
+subtree. The test machine has no delegated cpuset controller.
+Without delegation, plain runs remain available. Limits, freeze, stats
+and top report missing prerequisites. `inspect` includes exit reason,
+OOM state and requested limits. `stats` is a point-in-time sample.
 
 ## Identities and isolation
 
@@ -310,8 +370,9 @@ See the [compatibility matrix](../ROADMAP.md) for remaining work.
 ## Tests
 
 ```sh
-zig build test
-zig build test-alpine
+mise run test
+mise run test-alpine
+mise run test-workloads
 ```
 
 The offline suite uses Bash, static BusyBox, util-linux unshare and Python 3.9+
@@ -326,3 +387,10 @@ followers, slow and interrupted readers, removal and name reuse. The live
 test pulls Alpine into a temporary cache and checks rootless mappings,
 private writes, blob hashes, shared inodes, log rotation and image
 collection while a detached container is running.
+
+
+The opt-in workload suite pulls six public images into disposable XDG
+directories. It requires an ordinary user session with working subordinate
+ID helpers, pasta, CPU, memory and pids controllers. It uses synthetic
+database credentials and ephemeral IPv4 loopback ports. It checks Redis,
+nginx, PostgreSQL persistence and a memory-limited OOM in its own cgroup.

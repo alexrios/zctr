@@ -69,6 +69,7 @@ pub const Defaults = struct {
     WorkingDir: ?Bytes = null,
     User: ?Bytes = null,
     StopSignal: ?Bytes = null,
+    Volumes: ?std.json.Value = null,
 };
 
 const Config = struct {
@@ -114,9 +115,7 @@ pub const Store = struct {
     // running container holds its own lease. GC and removal take it exclusively.
     pub fn openCache(init: std.process.Init, mode: enum { use, read, edit, release }) !Store {
         const arena = init.arena.allocator();
-        const xdg = init.environ_map.get("XDG_CACHE_HOME") orelse "";
-        const cache = if (std.fs.path.isAbsolute(xdg)) xdg else try std.fs.path.join(arena, &.{ init.environ_map.get("HOME") orelse return error.MissingHome, ".cache" });
-        const path = try std.fs.path.join(arena, &.{ cache, "zctr" });
+        const path = try cachePath(init);
         const dir = if (mode == .use) try Dir.cwd().createDirPathOpen(init.io, path, .{
             .permissions = .fromMode(0o700),
             .open_options = .{ .follow_symlinks = false },
@@ -286,4 +285,12 @@ pub const Store = struct {
 
 fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
+}
+
+pub fn cachePath(init: std.process.Init) !Bytes {
+    const arena = init.arena.allocator();
+    const xdg = init.environ_map.get("XDG_CACHE_HOME") orelse "";
+    const cache = if (std.fs.path.isAbsolute(xdg)) xdg else try std.fs.path.join(arena, &.{ init.environ_map.get("HOME") orelse return error.MissingHome, ".cache" });
+    if (!std.fs.path.isAbsolute(cache)) return error.MissingHome;
+    return std.fs.path.join(arena, &.{ cache, "zctr" });
 }

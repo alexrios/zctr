@@ -2,7 +2,9 @@
 const std = @import("std");
 const image = @import("image.zig");
 const Runtime = @import("containers.zig");
+const cg = @import("cgroups.zig");
 const Network = @import("network.zig");
+const volumes = @import("volumes.zig");
 const Log = @import("logs.zig");
 const files = @import("files.zig");
 const linux = std.os.linux;
@@ -42,11 +44,15 @@ pub const Spec = struct {
     tty: bool = false,
     read_only: bool = false,
     rootfs: ?Bytes = null,
+    root_identity: ?struct { inode: u64, major: u32, minor: u32 } = null,
     digest: ?Bytes = null,
     stop_signal: u8 = 15,
     stop_timeout: u16 = 3,
     network: Bytes = "pasta",
     ports: []const Network.Port = &.{},
+    limits: cg.Limits = .{},
+    ulimits: []const cg.Limit = &.{},
+    mounts: []const volumes.Mount = &.{},
     tmpfs: []const Bytes = &.{},
     caps_add: []const Bytes = &.{},
     caps_drop: []const Bytes = &.{},
@@ -79,6 +85,8 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     var opt: Options = .{};
     var pos: usize = 0;
     var tmpfs: List = .empty;
+    var mounts: std.ArrayList(volumes.Mount) = .empty;
+    var ulimits: std.ArrayList(cg.Limit) = .empty;
     var ports: std.ArrayList(Network.Port) = .empty;
     var network: ?Bytes = null;
     var groups: List = .empty;
@@ -118,6 +126,12 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
             opt.user = v;
         } else if (mode == .exec) {
             return error.Usage;
+        } else if (try opt.spec.limits.parse(args, &pos)) {
+            continue;
+        } else if (try value(args, &pos, "--ulimit")) |v| {
+            const limit = try cg.Limit.parse(arena, v);
+            for (ulimits.items) |prev| if (eq(prev.type, limit.type)) return error.DuplicateUlimit;
+            try ulimits.append(arena, limit);
         } else if (eq(arg, "--rm")) {
             opt.remove = true;
         } else if (eq(arg, "--read-only")) {
@@ -151,6 +165,10 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
             for (ports.items) |p| if (port.host_port == p.host_port and port.protocol == p.protocol and eq(port.host_ip, p.host_ip)) return error.DuplicatePort;
             if (ports.items.len >= 128) return error.TooManyPorts;
             try ports.append(arena, port);
+        } else if (try value(args, &pos, "-v") orelse try value(args, &pos, "--volume")) |v| {
+            try mounts.append(arena, try volumes.Mount.parse(init, v, false));
+        } else if (try value(args, &pos, "--mount")) |v| {
+            try mounts.append(arena, try volumes.Mount.parse(init, v, true));
         } else if (try value(args, &pos, "--tmpfs")) |v| {
             try tmpfs.append(arena, v);
         } else if (try value(args, &pos, "--log-max-size")) |v| {
@@ -178,6 +196,9 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     opt.spec.groups = groups.items;
     opt.spec.caps_add = caps_add.items;
     opt.spec.caps_drop = caps_drop.items;
+    try opt.spec.limits.validate();
+    opt.spec.ulimits = ulimits.items;
+    opt.spec.mounts = mounts.items;
     opt.spec.tmpfs = tmpfs.items;
     opt.spec.network = network orelse if (opt.local and ports.items.len == 0) "none" else "pasta";
     if (ports.items.len != 0 and !eq(opt.spec.network, "pasta")) return error.PortRequiresPasta;
@@ -204,6 +225,7 @@ pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults)
     spec.user = self.user orelse defaults.User orelse "";
     const stop = defaults.StopSignal orelse "";
     spec.stop_signal = self.stop_signal orelse if (stop.len != 0) try signal(stop) else 15;
+    try volumes.resolve(init, spec, defaults);
     spec.env = try self.environment(init, defaults.Env orelse &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"});
 }
 

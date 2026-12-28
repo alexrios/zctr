@@ -42,8 +42,7 @@ fn capabilities(arena: mem.Allocator, spec: Options.Spec, uid: u32) ![]const Byt
 fn temporary(arena: mem.Allocator, value: Bytes) !Mount {
     var parts = mem.splitScalar(u8, value, ':');
     const dest = parts.next().?;
-    try files.absolute(dest);
-    if (eq(dest, "/") or eq(dest, "/dev") or eq(dest, "/proc") or mem.startsWith(u8, dest, "/proc/") or mem.startsWith(u8, dest, "/sys/")) return error.ReservedMountPath;
+    try @import("volumes.zig").checkDestination(dest);
     var flags: List = .empty;
     try flags.appendSlice(arena, &.{ "nosuid", "nodev" });
     var has_size = false;
@@ -72,12 +71,17 @@ const blocked = [_]Bytes{
     "userfaultfd",
 };
 
-pub fn write(init: std.process.Init, spec: Options.Spec) !void {
+pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const path = spec.rootfs orelse overlay.merged;
     const root = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer root.close(io);
+    if (spec.root_identity) |identity| {
+        const st = try @import("tree.zig").stat(root, ".");
+        if (st.ino != identity.inode or st.dev_major != identity.major or st.dev_minor != identity.minor)
+            return error.RootfsChanged;
+    }
     const user = try users.resolve(init, root, spec);
 
     if (spec.rootfs == null and !eq(spec.cwd, "/")) {
@@ -93,14 +97,20 @@ pub fn write(init: std.process.Init, spec: Options.Spec) !void {
     });
     var tmp = false;
     for (spec.tmpfs) |raw| {
+        if (eq(@import("volumes.zig").tmpTarget(raw), "/tmp")) tmp = true;
+    }
+    for (spec.mounts) |m| {
+        if (eq(m.destination, "/tmp")) tmp = true;
+    }
+    if (!tmp) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
+    for (spec.tmpfs) |raw| {
         const m = try temporary(arena, raw);
         for (mounts.items) |other| if (eq(other.destination, m.destination)) return error.DuplicateMount;
-        if (eq(m.destination, "/tmp")) tmp = true;
         const dir = try layer.openPath(io, root, m.destination[1..], spec.rootfs == null);
         dir.close(io);
         try mounts.append(arena, m);
     }
-    if (!tmp) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
+    try @import("volumes.zig").append(init, root, spec, user, &mounts);
 
     if (spec.rootfs == null and !eq(spec.network, "none")) {
         const etc = try layer.openPath(io, root, "etc", true);
@@ -130,6 +140,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec) !void {
         .mounts = mounts.items,
         .linux = .{
             .namespaces = ns.items,
+            .cgroupsPath = cgroup,
             .uidMappings = users.keepMappings(spec.keep_uid, spec.uid_count),
             .gidMappings = users.keepMappings(spec.keep_gid, spec.gid_count),
             .rootfsPropagation = "private",
@@ -161,12 +172,14 @@ pub const Process = struct {
     cwd: Bytes,
     noNewPrivileges: bool = true,
     capabilities: Caps,
+    rlimits: []const @import("cgroups.zig").Limit,
 };
 
 pub fn process(arena: mem.Allocator, spec: Options.Spec, user: users.User) !Process {
     const caps = try capabilities(arena, spec, user.uid);
     return .{
         .terminal = spec.tty,
+        .rlimits = spec.ulimits,
         .consoleSize = if (spec.tty) Terminal.size() else null,
         .user = user,
         .args = spec.argv,

@@ -23,6 +23,8 @@ const usage =
     \\       zctr restart|pause|unpause|wait|inspect CONTAINER
     \\       zctr kill [-s SIGNAL] CONTAINER
     \\       zctr rename CONTAINER NAME
+    \\       zctr volume create [NAME] | volume ls [-q] | volume inspect|rm NAME | volume prune
+    \\       zctr stats|top [--json] CONTAINER
     \\       zctr port CONTAINER [PORT[/PROTOCOL]|--json]
     \\       zctr ps [-a|--all]
     \\       zctr logs [-f|--follow] CONTAINER
@@ -33,6 +35,9 @@ const usage =
     \\  --user USER[:GROUP] --userns auto|single|private|keep-id --group-add GROUP
     \\  --network pasta|none|host -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
     \\  --read-only --tmpfs PATH[:OPTIONS] --cap-add CAP --cap-drop CAP
+    \\  -v [HOST_PATH|VOLUME:]PATH[:ro] --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
+    \\  --memory SIZE --memory-swap SIZE --cpus COUNT --cpu-shares SHARES --cpuset-cpus LIST
+    \\  --pids-limit COUNT --ulimit NAME=SOFT[:HARD]
     \\  --stop-signal SIGNAL --stop-timeout SECONDS
     \\Detached log options: --log-max-size SIZE (default 10MiB) --log-max-files COUNT (1-32, default 3)
     \\
@@ -43,6 +48,8 @@ comptime {
 }
 
 pub fn main(init: std.process.Init) u8 {
+    // libarchive converts POSIX pax link targets and paths to LC_CTYPE.
+    _ = std.c.setlocale(.CTYPE, "C.UTF-8");
     return run(init) catch |err| {
         switch (err) {
             error.Usage => std.debug.print("{s}", .{usage}),
@@ -56,6 +63,9 @@ pub fn main(init: std.process.Init) u8 {
 fn run(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
+    // Each subprocess explicitly selects which handles cross exec.
+    if (linux.errno(linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true })) != .SUCCESS)
+        return error.CloseRangeUnavailable;
     const args = try init.minimal.args.toSlice(arena);
     if (args.len == 2 and (eq(args[1], "--help") or eq(args[1], "-h"))) {
         try std.Io.File.stdout().writeStreamingAll(io, usage);
@@ -67,9 +77,14 @@ fn run(init: std.process.Init) !u8 {
     for (params, args[2..]) |*out, in| out.* = in;
     const cmd = args[1];
     if (eq(cmd, "attach") and params.len == 1) return @import("attach.zig").run(init, params[0]);
+    if (eq(cmd, "stats") or eq(cmd, "top")) return @import("cgroups.zig").show(init, params, eq(cmd, "top"));
+    if (eq(cmd, "volume")) return @import("volumes.zig").run(init, params);
+    if (eq(cmd, "__clean-volume") and params.len == 1) return @import("volumes.zig").clean(init, params[0]);
     if (eq(cmd, "port")) return @import("network.zig").list(init, params);
     if (eq(cmd, "__pasta")) return @import("network.zig").pasta(init, params);
-    if (eq(cmd, "__clean") and params.len == 1 and Runtime.validId(params[0])) {
+    if (eq(cmd, "__clean") and params.len == 2 and Runtime.validId(params[0])) {
+        const stage = params[1];
+        if (!Runtime.validId(std.mem.cutPrefix(u8, stage, ".remove-") orelse return error.InvalidBundle)) return error.InvalidBundle;
         var runtime = try Runtime.open(init);
         defer runtime.close();
         const id = params[0];
@@ -80,7 +95,7 @@ fn run(init: std.process.Init) !u8 {
             else => return err,
         };
         try @import("users.zig").enter(init, spec);
-        try dir.deleteTree(io, "fs");
+        try dir.deleteTree(io, stage);
         return 0;
     }
     if (eq(cmd, "__map") and params.len == 0) return @import("users.zig").mapper(init);

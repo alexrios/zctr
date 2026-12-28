@@ -1,0 +1,313 @@
+//! Create a private subtree below an existing user delegation. The parent
+//! survives crun deleting the workload leaf so final OOM counters remain
+//! readable. Never change controllers on a directory owned by the session.
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const mem = std.mem;
+const linux = std.os.linux;
+const files = @import("files.zig");
+const Options = @import("options.zig");
+const Runtime = @import("containers.zig");
+const eq = Options.eq;
+const Bytes = []const u8;
+const Page = std.heap.pageSize;
+const Tree = @import("tree.zig");
+
+pub const Limit = struct {
+    type: Bytes,
+    soft: u64,
+    hard: u64,
+
+    pub fn parse(arena: mem.Allocator, raw: Bytes) !Limit {
+        const pair = mem.cutScalar(u8, raw, '=') orelse return error.InvalidUlimit;
+        const label = try std.ascii.allocUpperString(arena, pair[0]);
+        const supported = [_]Bytes{ "AS", "CORE", "CPU", "DATA", "FSIZE", "LOCKS", "MEMLOCK", "MSGQUEUE", "NICE", "NOFILE", "NPROC", "RSS", "RTPRIO", "RTTIME", "SIGPENDING", "STACK" };
+        for (supported) |k| {
+            if (eq(label, k)) break;
+        } else return error.InvalidUlimit;
+        const bounds = mem.cutScalar(u8, pair[1], ':');
+        const soft = try limit(if (bounds) |b| b[0] else pair[1]);
+        const hard = if (bounds) |b| try limit(b[1]) else soft;
+        if (soft > hard) return error.InvalidUlimit;
+        return .{ .type = try arena.print("RLIMIT_{s}", .{label}), .soft = soft, .hard = hard };
+    }
+
+    fn limit(raw: Bytes) !u64 {
+        if (eq(raw, "unlimited") or eq(raw, "-1")) return std.math.maxInt(u64);
+        return std.fmt.parseInt(u64, raw, 10) catch return error.InvalidUlimit;
+    }
+};
+
+pub const Limits = struct {
+    memory: ?u64 = null,
+    memory_swap: ?i64 = null,
+    cpu_quota: ?u64 = null,
+    cpu_shares: ?u32 = null,
+    cpuset: ?Bytes = null,
+    pids: ?u32 = null,
+
+    pub fn requested(self: Limits) bool {
+        return self.memory != null or self.memory_swap != null or self.cpu_quota != null or self.cpu_shares != null or self.cpuset != null or self.pids != null;
+    }
+
+    pub fn parse(self: *Limits, args: []const Bytes, pos: *usize) !bool {
+        if (try Options.value(args, pos, "--memory") orelse try Options.value(args, pos, "-m")) |v| {
+            self.memory = try bytes(v);
+        } else if (try Options.value(args, pos, "--memory-swap")) |v| {
+            self.memory_swap = if (eq(v, "-1")) -1 else @intCast(try bytes(v));
+        } else if (try Options.value(args, pos, "--cpus")) |v| {
+            const f = std.fmt.parseFloat(f64, v) catch return error.InvalidCpuLimit;
+            if (!std.math.isFinite(f) or f < 0.01 or f > 1000000) return error.InvalidCpuLimit;
+            self.cpu_quota = @intFromFloat(@round(f * 100000));
+        } else if (try Options.value(args, pos, "--cpu-shares")) |v| {
+            const n = std.fmt.parseInt(u32, v, 10) catch return error.InvalidCpuShares;
+            if (n < 2 or n > 262144) return error.InvalidCpuShares;
+            self.cpu_shares = n;
+        } else if (try Options.value(args, pos, "--cpuset-cpus")) |v| {
+            if (v.len == 0 or v.len > 4096 or mem.findNone(u8, v, "0123456789,-") != null) return error.InvalidCpuSet;
+            self.cpuset = v;
+        } else if (try Options.value(args, pos, "--pids-limit")) |v| {
+            const n = std.fmt.parseInt(u32, v, 10) catch return error.InvalidPidsLimit;
+            if (n == 0) return error.InvalidPidsLimit;
+            self.pids = n;
+        } else return false;
+        return true;
+    }
+
+    fn bytes(raw: Bytes) !u64 {
+        const n = @import("logs.zig").Config.parseSize(raw) catch return error.InvalidMemoryLimit;
+        if (n == 0 or n > std.math.maxInt(i64) - 65536) return error.InvalidMemoryLimit;
+        return std.mem.alignForward(u64, n, Page());
+    }
+
+    pub fn validate(self: Limits) !void {
+        if (self.memory_swap) |total| {
+            const ram = self.memory orelse return error.MemorySwapRequiresMemory;
+            if (total != -1 and total < ram) return error.InvalidSwapLimit;
+        }
+    }
+
+    fn apply(self: Limits, init: std.process.Init, dir: Dir) !void {
+        const arena = init.arena.allocator();
+        if (self.memory) |bytes_max| try set(init.io, dir, "memory.max", try arena.print("{d}", .{bytes_max}));
+        if (self.memory_swap) |total| {
+            const value = if (total == -1) "max" else try arena.print("{d}", .{@as(u64, @intCast(total)) - self.memory.?});
+            try set(init.io, dir, "memory.swap.max", value);
+        }
+        if (self.cpu_quota) |quota| try set(init.io, dir, "cpu.max", try arena.print("{d} 100000", .{quota}));
+        if (self.cpu_shares) |shares| try set(init.io, dir, "cpu.weight", try arena.print("{d}", .{1 + @as(u64, shares - 2) * 9999 / 262142}));
+        if (self.cpuset) |cores| {
+            try set(init.io, dir, "cpuset.cpus", cores);
+            var buf: [8192]u8 = undefined;
+            if (!eq(try read(init.io, dir, "cpuset.cpus.effective", &buf), cores)) return error.CpuSetNotEffective;
+        }
+        if (self.pids) |pids| try set(init.io, dir, "pids.max", try arena.print("{d}", .{pids}));
+    }
+};
+
+fn read(io: Io, dir: Dir, name: Bytes, buf: []u8) !Bytes {
+    const f = try dir.openFile(io, name, .{ .follow_symlinks = false });
+    defer f.close(io);
+    const n = try f.readPositionalAll(io, buf, 0);
+    if (n == buf.len) return error.CgroupValueTooLong;
+    return mem.trim(u8, buf[0..n], " \t\n");
+}
+
+fn write(io: Io, dir: Dir, name: Bytes, data: Bytes) !void {
+    const file = try dir.openFile(io, name, .{ .mode = .write_only, .follow_symlinks = false });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+}
+
+fn set(io: Io, dir: Dir, name: Bytes, data: Bytes) !void {
+    write(io, dir, name, data) catch |err| {
+        std.debug.print("zctr: cannot apply {s} ({s})\n", .{ name, @errorName(err) });
+        return error.CgroupLimitUnavailable;
+    };
+    var buf: [8192]u8 = undefined;
+    if (!eq(try read(io, dir, name, &buf), data)) return error.CgroupLimitNotApplied;
+}
+
+fn counter(data: Bytes, key: Bytes) !u64 {
+    var lines = mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        const fields = mem.cutScalar(u8, line, ' ') orelse continue;
+        if (eq(fields[0], key)) return std.fmt.parseInt(u64, fields[1], 10);
+    }
+    return error.CgroupCounterUnavailable;
+}
+
+const root = "/sys/fs/cgroup";
+
+pub fn delegated(init: std.process.Init) !?Bytes {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var buf: [16384]u8 = undefined;
+    const data = try read(io, .cwd(), "/proc/self/cgroup", &buf);
+    const path = mem.cutPrefix(u8, mem.trim(u8, data, "\n"), "0::") orelse return null;
+    const parent = std.fs.path.dirname(path) orelse return null;
+    if (eq(parent, "/")) return null;
+    files.absolute(parent) catch return null;
+    const full = try arena.print("{s}{s}", .{ root, parent });
+    const st = Tree.stat(.cwd(), full) catch return null;
+    if (st.uid != linux.getuid()) return null;
+    Dir.accessAbsolute(io, try arena.print("{s}/cgroup.subtree_control", .{full}), .{ .write = true }) catch return null;
+    return full;
+}
+
+pub const Group = struct {
+    path: Bytes,
+    dir: Dir,
+    io: Io,
+
+    pub fn setup(init: std.process.Init, id: Bytes, limits: Limits) !?Group {
+        const parent = try delegated(init) orelse {
+            if (limits.requested()) return error.CgroupDelegationUnavailable;
+            return null;
+        };
+        const arena = init.arena.allocator();
+        const io = init.io;
+        const path = try arena.print("{s}/zctr-{s}", .{ parent, id });
+        try cleanup(init, .cwd(), id);
+        Dir.cwd().createDir(io, path, .fromMode(0o700)) catch |err| {
+            if (limits.requested()) return error.CgroupDelegationUnavailable;
+            if (err == error.PathAlreadyExists) return error.CgroupBusy;
+            return null;
+        };
+        errdefer Dir.cwd().deleteDir(io, path) catch {};
+        const dir = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        errdefer dir.close(io);
+        var buf: [8192]u8 = undefined;
+        const available = try read(io, dir, "cgroup.controllers", &buf);
+        var controls = Io.Writer.Allocating.init(arena);
+        inline for (.{ "cpu", "memory", "pids", "cpuset" }) |name| {
+            var it = mem.tokenizeScalar(u8, available, ' ');
+            const exists = while (it.next()) |item| {
+                if (eq(item, name)) break true;
+            } else false;
+            if (exists) {
+                try controls.writer.print("+{s} ", .{name});
+            } else if (eq(name, "cpuset") and limits.cpuset != null) return error.CpuSetControllerNotDelegated else if (eq(name, "cpu") and (limits.cpu_shares != null or limits.cpu_quota != null)) return error.CpuControllerNotDelegated else if (eq(name, "memory") and limits.memory != null) return error.MemoryControllerNotDelegated else if (eq(name, "pids") and limits.pids != null) return error.PidsControllerNotDelegated;
+        }
+        if (controls.written().len > 0) try write(io, dir, "cgroup.subtree_control", mem.trimEnd(u8, controls.written(), " "));
+        try dir.createDir(io, "payload", .fromMode(0o700));
+        errdefer dir.deleteDir(io, "payload") catch {};
+        const child = try dir.openDir(io, "payload", .{ .follow_symlinks = false });
+        defer child.close(io);
+        try limits.apply(init, child);
+        try files.atomic(io, .cwd(), "cgroup", path);
+        return .{ .path = path, .dir = dir, .io = io };
+    }
+
+    pub fn close(self: Group) void {
+        self.dir.deleteDir(self.io, "payload") catch {};
+        self.dir.close(self.io);
+        Dir.cwd().deleteDir(self.io, self.path) catch {};
+    }
+
+    pub fn oom(self: Group) bool {
+        var buf: [1024]u8 = undefined;
+        const data = read(self.io, self.dir, "memory.events", &buf) catch return false;
+        return (counter(data, "oom_kill") catch 0) > 0;
+    }
+};
+
+pub fn recorded(init: std.process.Init, dir: Dir, id: Bytes) !?Bytes {
+    const arena = init.arena.allocator();
+    const data = dir.readFileAlloc(init.io, "cgroup", arena, .limited(Dir.max_path_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    try files.absolute(data);
+    if (!mem.startsWith(u8, data, root ++ "/") or !eq(std.fs.path.basename(data), try arena.print("zctr-{s}", .{id}))) return error.InvalidCgroup;
+    return data;
+}
+
+pub fn cleanup(init: std.process.Init, bundle: Dir, id: Bytes) !void {
+    const path = try recorded(init, bundle, id) orelse return;
+    const io = init.io;
+    if (Dir.cwd().openDir(io, path, .{ .follow_symlinks = false })) |dir| {
+        defer dir.close(io);
+        try files.checkPrivate(dir);
+        dir.deleteDir(io, "payload") catch |err| if (err != error.FileNotFound) return error.CgroupBusy;
+        try Dir.cwd().deleteDir(io, path);
+    } else |err| if (err != error.FileNotFound) return err;
+    try bundle.deleteFile(io, "cgroup");
+}
+
+pub fn groupPath(runtime: *Runtime, id: Bytes) !Bytes {
+    const io = runtime.init.io;
+    const dir = try runtime.dir.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    return try recorded(runtime.init, dir, id) orelse error.CgroupDelegationUnavailable;
+}
+
+pub fn freeze(runtime: *Runtime, id: Bytes, stop: bool) !void {
+    const io = runtime.init.io;
+    const path = try groupPath(runtime, id);
+    const dir = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    try set(io, dir, "cgroup.freeze", if (stop) "1" else "0");
+    errdefer write(io, dir, "cgroup.freeze", "0") catch {};
+    const start = Io.Clock.awake.now(io);
+    while (true) {
+        var buf: [1024]u8 = undefined;
+        const frozen = try counter(try read(io, dir, "cgroup.events", &buf), "frozen");
+        if (frozen == @intFromBool(stop)) break;
+        if (start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > 2000) return error.FreezeTimeout;
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
+pub fn show(init: std.process.Init, args: []const Bytes, top: bool) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    var json = false;
+    var target: ?Bytes = null;
+    for (args) |arg| {
+        if (eq(arg, "--json")) json = true else if (!top and eq(arg, "--no-stream")) continue else if (target == null) target = arg else return error.Usage;
+    }
+    const entry = try runtime.lookup(target orelse return error.Usage);
+    if (!entry.active or entry.pid == null) return error.ContainerNotRunning;
+    const path = try groupPath(&runtime, entry.id);
+    const dir = try Dir.cwd().openDir(io, try arena.print("{s}/payload", .{path}), .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const procfile = try dir.openFile(io, "cgroup.procs", .{});
+    defer procfile.close(io);
+    var reader = procfile.readerStreaming(io, &.{});
+    const pids = try reader.interface.allocRemaining(arena, .limited(4 * 1024 * 1024));
+    var lines = mem.tokenizeScalar(u8, pids, '\n');
+    var found = false;
+    const Process = struct { pid: i32, command: Bytes };
+    var processes: std.ArrayList(Process) = .empty;
+    while (lines.next()) |raw| {
+        const pid = try std.fmt.parseInt(i32, raw, 10);
+        if (pid == entry.pid.?) found = true;
+        if (!top) continue;
+        var comm: [256]u8 = undefined;
+        const command = try arena.dupe(u8, read(io, .cwd(), try arena.print("/proc/{d}/comm", .{pid}), &comm) catch continue);
+        try processes.append(arena, .{ .pid = pid, .command = mem.trim(u8, command, "\n") });
+    }
+    if (!found) return error.CgroupMembershipMismatch;
+    if (top) {
+        if (json) return files.json(init, processes.items);
+        _ = try files.stdout(init, "PID\tCOMMAND\n", .{});
+        for (processes.items) |p| _ = try files.stdout(init, "{d}\t{s}\n", .{ p.pid, p.command });
+        return 0;
+    }
+    var buf: [4096]u8 = undefined;
+    const stats = .{
+        .id = entry.id,
+        .name = entry.info.name,
+        .cgroup = path,
+        .cpu_usec = try counter(try read(io, dir, "cpu.stat", &buf), "usage_usec"),
+        .memory_bytes = try std.fmt.parseInt(u64, try read(io, dir, "memory.current", &buf), 10),
+        .pids = try std.fmt.parseInt(u64, try read(io, dir, "pids.current", &buf), 10),
+        .oom_kills = try counter(try read(io, dir, "memory.events", &buf), "oom_kill"),
+    };
+    if (json) return files.json(init, stats);
+    return files.stdout(init, "CONTAINER\tCPU US\tMEMORY BYTES\tPIDS\tOOM KILLS\n{s}\t{d}\t{d}\t{d}\t{d}\n", .{ stats.name orelse stats.id, stats.cpu_usec, stats.memory_bytes, stats.pids, stats.oom_kills });
+}

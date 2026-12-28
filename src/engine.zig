@@ -10,6 +10,7 @@ const image = @import("image.zig");
 const unpacked = @import("unpacked.zig");
 const overlay = @import("overlay.zig");
 const Options = @import("options.zig");
+const cg = @import("cgroups.zig");
 const network = @import("network.zig");
 const users = @import("users.zig");
 const oci = @import("oci.zig");
@@ -32,8 +33,11 @@ pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
         const path = try Dir.cwd().realPathFileAlloc(io, opt.target, arena);
         if (eq(path, "/")) return error.HostRootForbidden;
         const dir = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-        dir.close(io);
+        defer dir.close(io);
+        const st = try @import("tree.zig").stat(dir, ".");
+        if (st.uid != linux.getuid()) return error.RootfsMustBeOwnedByCaller;
         opt.spec.rootfs = path;
+        opt.spec.root_identity = .{ .inode = st.ino, .major = st.dev_major, .minor = st.dev_minor };
     } else {
         store = try image.Store.open(init, opt.target, opt.policy);
         img = try store.?.resolve();
@@ -131,13 +135,17 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     if (!eq(def.bundle, path)) return error.InvalidBundle;
     const detached = eq(args[1], "detached");
     if (eq(args[0], "__runtime")) {
+        const group = try cg.recorded(init, .cwd(), id);
+        const cgroup = if (group) |path_group| try arena.print("{s}/payload", .{path_group["/sys/fs/cgroup".len..]}) else null;
+        if (cgroup == null and def.spec.limits.requested()) return error.CgroupDelegationUnavailable;
         const storage = if (def.info.auto_remove) null else try runtime.storage(id);
         if (args.len < 3) return error.InvalidBundle;
         try users.enter(init, def.spec);
-        if (eq(def.spec.network, "pasta")) try network.enter(try std.fmt.parseInt(linux.fd_t, args[2], 10));
+        if (eq(def.spec.network, "pasta")) try network.enter(io, try std.fmt.parseInt(linux.fd_t, args[2], 10));
         if (def.spec.rootfs == null) try overlay.enter(io, arena, args[3..], storage, def.spec);
-        try oci.write(init, def.spec);
-        const base = try Runtime.crun(arena, path);
+        try oci.write(init, def.spec, cgroup);
+        var base = try Runtime.crun(arena, path);
+        if (cgroup != null) base[4] = "--cgroup-manager=cgroupfs";
         const command = [_]Bytes{ "run", "--bundle", path, "--pid-file", try arena.print("{s}/pid", .{path}), id };
         const log = [_]Bytes{ "--log", try arena.print("{s}/crun.log", .{path}) };
         return std.process.replace(io, .{ .argv = if (detached) &(base ++ log ++ command) else &(base ++ command) });
@@ -153,6 +161,8 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     }
     var command: std.ArrayList(Bytes) = .empty;
     try command.appendSlice(arena, &.{ "/proc/self/exe", "__runtime" });
+    const group = try cg.Group.setup(init, id, def.spec.limits);
+    defer if (group) |g| g.close();
     var gate = try network.Gate.open(eq(def.spec.network, "pasta"));
     defer gate.close();
     try command.appendSlice(arena, &.{ args[1], try arena.print("{d}", .{gate.child}) });
@@ -189,7 +199,8 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
     status.finished_at_ms = files.now(io);
     status.exit_code = result;
     status.state = if (stopped) .stopped else .exited;
-    status.reason = if (!started) "start-failed" else if (stopped) "stopped" else if (result >= 128) "signal" else "exited";
+    status.oom_killed = if (group) |g| g.oom() else false;
+    status.reason = if (status.oom_killed) "oom" else if (!started) "start-failed" else if (stopped) "stopped" else if (result >= 128) "signal" else "exited";
     try runtime.setStatus(id, status);
     if (!started and detached) {
         var buf: [4096]u8 = undefined;
@@ -296,7 +307,9 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     defer process_file.close(init.io);
     try process_file.writePositionalAll(init.io, try std.json.Stringify.valueAlloc(arena, proc, .{ .emit_null_optional_fields = false }), 0);
     var argv: std.ArrayList(Bytes) = .empty;
-    try argv.appendSlice(arena, &try Runtime.crun(arena, path));
+    var base = try Runtime.crun(arena, path);
+    if (try cg.recorded(init, dir, entry.id) != null) base[4] = "--cgroup-manager=cgroupfs";
+    try argv.appendSlice(arena, &base);
     try argv.append(arena, "exec");
     if (opt.detached) try argv.append(arena, "-d");
     try argv.appendSlice(arena, &.{ "--process", try arena.print("/proc/self/fd/{d}", .{fd}), entry.id });
