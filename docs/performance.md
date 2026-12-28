@@ -117,3 +117,14 @@ comparison from a normal user session with rootless tools already installed,
 use `taskset --cpu-list 6,8,10,12 mise run compare-rootless`. The comparison
 starts and stops its own temporary rootless Docker instance if available.
 Neither competing engine is a zctr dependency.
+
+## Follow-up on long-running waiters
+
+With a single 48 KiB environment value in a detached BusyBox sleep, a
+`zctr wait` client on `e0fe15e` read the saved definition every 20 ms.
+Its RSS rose from 4,092 to 16,372 KiB in five seconds. After switching
+to the lifetime lock, RSS stayed at 3,628 KiB across six measurements.
+Both runs used native ReleaseSafe. Samples came from smaps_rollup at
+0.2 seconds and then once per second. The regression in
+[tests/recovery.py](../tests/recovery.py) bounds reads while waiting and
+checks that stopping the workload still reports exit code 137.

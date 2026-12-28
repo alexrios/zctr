@@ -169,7 +169,7 @@ pub const Group = struct {
         const arena = init.arena.allocator();
         const io = init.io;
         const path = try arena.print("{s}/zctr-{s}", .{ parent, id });
-        try cleanup(init, .cwd(), id);
+        try cleanupAt(init, .cwd(), id, path);
         Dir.cwd().createDir(io, path, .fromMode(0o700)) catch |err| {
             if (limits.requested()) return error.CgroupDelegationUnavailable;
             if (err == error.PathAlreadyExists) return error.CgroupBusy;
@@ -225,15 +225,28 @@ pub fn recorded(init: std.process.Init, dir: Dir, id: Bytes) !?Bytes {
 }
 
 pub fn cleanup(init: std.process.Init, bundle: Dir, id: Bytes) !void {
-    const path = try recorded(init, bundle, id) orelse return;
+    try cleanupAt(init, bundle, id, null);
+}
+
+fn cleanupAt(init: std.process.Init, bundle: Dir, id: Bytes, expected: ?Bytes) !void {
+    if (!Runtime.validId(id)) return error.InvalidCgroup;
+    const saved = try recorded(init, bundle, id);
+    // The supervisor and the runtime directory may both be gone. Recover
+    // only this ID's empty, private subtree in the current user delegation.
+    const path = saved orelse expected orelse blk: {
+        const parent = try delegated(init) orelse return;
+        break :blk try init.arena.allocator().print("{s}/zctr-{s}", .{ parent, id });
+    };
     const io = init.io;
     if (Dir.cwd().openDir(io, path, .{ .follow_symlinks = false })) |dir| {
         defer dir.close(io);
         try files.checkPrivate(dir);
+        var buf: [512]u8 = undefined;
+        if (try counter(try read(io, dir, "cgroup.events", &buf), "populated") != 0) return error.CgroupBusy;
         dir.deleteDir(io, "payload") catch |err| if (err != error.FileNotFound) return error.CgroupBusy;
         try Dir.cwd().deleteDir(io, path);
     } else |err| if (err != error.FileNotFound) return err;
-    try bundle.deleteFile(io, "cgroup");
+    if (saved != null) try bundle.deleteFile(io, "cgroup");
 }
 
 pub fn groupPath(runtime: *Runtime, id: Bytes) !Bytes {

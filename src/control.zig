@@ -110,12 +110,34 @@ fn wait(runtime: *Runtime, target: Bytes) !u8 {
     // Pin the exit byte so an already waiting client survives --rm.
     const exit = if (entry.info.auto_remove) try dir.openFile(io, "exit", .{ .follow_symlinks = false }) else null;
     defer if (exit) |file| file.close(io);
+    // Pin the lifetime lock before releasing the directory guard. Waiting
+    // on it spans restart backoff without polling the definition.
+    const owner = if (entry.active) runtime.data.openFile(io, entry.id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    } else null;
+    defer if (owner) |file| file.close(io);
     lock.close(io);
     held = false;
-    while (runtime.active(dir, entry.id) catch |err| switch (err) {
-        error.FileNotFound => false,
-        else => return err,
-    }) try Io.sleep(io, .fromMilliseconds(20), .awake);
+    if (owner) |file| {
+        try file.lock(io, .shared);
+        file.unlock(io);
+    }
+    // Legacy runtimes and a surviving workload after supervisor loss can
+    // outlive the lock. Recheck their state with bounded scratch storage.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var current = runtime.*;
+    current.arena = scratch.allocator();
+    current.init.arena = &scratch;
+    while (entry.active) {
+        _ = scratch.reset(.retain_capacity);
+        if (!(current.active(dir, entry.id) catch |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        })) break;
+        try Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
     if (exit) |file| {
         var result: [1]u8 = undefined;
         if (try file.readPositionalAll(io, &result, 0) != 1) return error.ExitCodeUnavailable;
