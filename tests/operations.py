@@ -66,7 +66,8 @@ def exercise(root):
     for args in (("--restart=bad",), ("--restart=always", "--rm"),
                  ("--health-timeout", "1s"), ("--health-retries=0",),
                  ("--health-cmd", "true", "--no-healthcheck"),
-                 ("--cpuset-cpus=3-1",), ("--cpuset-mems=,",)):
+                 ("--cpuset-cpus=3-1",), ("--cpuset-mems=,",),
+                 ("--cpuset-cpus=+0",), ("--cpuset-mems=1_2",)):
         z("run", *common, *args, "ops", bb, "true", status=125)
     core = str(min(os.sched_getaffinity(0)))
     cg_rel = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[-1]
@@ -104,15 +105,62 @@ def exercise(root):
 
     for action in (("stop", "-t", "0"), ("kill",)):
         for attempt in range(6):
-            rcid = start("--health-cmd", "true", "--health-interval=10ms",
-                         "--health-retries=2", "ops", bb, "sleep", "120")
+            probe_cmd = "/bin/busybox sleep 0.04" if attempt >= 4 else "true"
+            rcid = start("--health-cmd", probe_cmd, "--health-interval=10ms",
+                         "--health-retries=1", "ops", bb, "sleep", "120")
             wait(rcid, lambda data: data["health"]["status"] == "healthy")
-            time.sleep(0.006 + (attempt % 5) * 0.002)
+            time.sleep(0.018 if attempt >= 4 else 0.006 + (attempt % 5) * 0.002)
             z(*action, rcid)
             z("wait", rcid)
             health_after = inspect(rcid)["health"]
             assert health_after["status"] == "healthy" and health_after["failing_streak"] == 0, (action, attempt, health_after)
             remove(rcid)
+
+    zig_bin = shutil.which("zig")
+    if zig_bin:
+        mt_src = root / "mt_init.c"
+        mt_src.write_text(
+            "#define _GNU_SOURCE\n#include <pthread.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
+            "static void *worker(void *a){(void)a;for(;;)pause();return 0;}\n"
+            "int main(void){pthread_t t;pthread_create(&t,0,worker,0);pthread_detach(t);"
+            "usleep(120000);syscall(SYS_exit,0);}\n"
+        )
+        mt_bin = root / "mt_init"
+        arch = "aarch64" if os.uname().machine in ("aarch64", "arm64") else "x86_64"
+        subprocess.run([zig_bin, "cc", "-target", f"{arch}-linux-musl", "-O2", "-static",
+                        str(mt_src), "-o", str(mt_bin)], check=True, capture_output=True)
+        mt_tar = root / "mt.tar"
+        with tarfile.open(mt_tar, "w") as tar:
+            for rel_name, host_p in (("bin/busybox", Path(shutil.which("busybox"))), ("bin/mt_init", mt_bin)):
+                blob = host_p.read_bytes()
+                ti = tarfile.TarInfo(rel_name)
+                ti.size, ti.mode = len(blob), 0o755
+                tar.addfile(ti, io.BytesIO(blob))
+            sh_link = tarfile.TarInfo("bin/sh")
+            sh_link.type, sh_link.linkname = tarfile.SYMTYPE, "busybox"
+            tar.addfile(sh_link)
+        z("import", mt_tar, "mt-ops")
+        for end_action in (("kill",), ("stop", "-t", "0")):
+            mcid = start("--health-cmd", "/bin/busybox true", "--health-interval=15ms",
+                         "--health-retries=1", "mt-ops", "/bin/mt_init")
+            wait(mcid, lambda data: data["health"]["status"] == "healthy")
+            mpid = inspect(mcid)["pid"]
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                stat_txt = Path(f"/proc/{mpid}/stat").read_text()
+                if stat_txt[stat_txt.rfind(") ") + 2] == "Z":
+                    break
+                time.sleep(0.015)
+            else:
+                raise AssertionError("leader thread never entered Z state")
+            time.sleep(0.06)
+            assert inspect(mcid)["health"]["status"] == "healthy"
+            assert inspect(mcid)["health"]["failing_streak"] == 0
+            z("exec", mcid, bb, "true", status=125)
+            z(*end_action, mcid)
+            z("wait", mcid)
+            assert inspect(mcid)["health"]["failing_streak"] == 0
+            remove(mcid)
 
     scid = start("--health-cmd", "test -e /ok", "--health-interval=60s", "--health-retries=2", "ops", bb, "sleep", "120")
     z("exec", scid, bb, "touch", "/ok")

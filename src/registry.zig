@@ -186,8 +186,10 @@ pub const Client = struct {
             if (pages >= 128) return error.TooManyTagPages;
             const url = if (mem.startsWith(u8, rel, "http://") or mem.startsWith(u8, rel, "https://"))
                 rel
+            else if (mem.startsWith(u8, rel, "/"))
+                try self.arena.print("{s}{s}", .{ origin, rel })
             else
-                try self.arena.print("{s}{s}", .{ origin, rel });
+                return error.RegistryOriginMismatch;
             const uri = try std.Uri.parse(url);
             if (!try self.cfg.matches(self.arena, uri)) return error.RegistryOriginMismatch;
             var challenged = false;
@@ -409,4 +411,8 @@ test "authentication asks only for pull access and requires HTTPS" {
     try t.expectEqualStrings("https://auth.example.org/token?service=reg&scope=repository:library/alpine:pull,push,delete", del);
     try t.expectError(error.HttpsRequired, requireHttps(try std.Uri.parse("http://example.org/layer")));
     try t.expectError(error.HttpsRequired, requireHttps(try std.Uri.parse("https://user@example.org/layer")));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqualStrings("/v2/app/tags/list?n=2&last=v1", nextLink(arena.allocator(), "</v2/app/tags/list?n=2&last=v1>; rel=\"next\"").?);
+    try t.expect(nextLink(arena.allocator(), "</v2/app/tags/list>; rel=\"prev\"") == null);
 }

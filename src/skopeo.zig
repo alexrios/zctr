@@ -48,8 +48,7 @@ pub const Endpoint = struct {
             if (mem.cutPrefix(u8, raw, pair[0])) |rest| {
                 if (rest.len == 0) return error.InvalidImageReference;
                 if (pair[1] != .dir) {
-                    const base_start = if (mem.lastIndexOfScalar(u8, rest, '/')) |idx| idx + 1 else 0;
-                    if (mem.findScalarPos(u8, rest, base_start, ':')) |colon| {
+                    if (mem.findScalar(u8, rest, ':')) |colon| {
                         if (colon > 0 and colon + 1 < rest.len) {
                             return .{ .kind = pair[1], .path = rest[0..colon], .tag = rest[colon + 1 ..] };
                         }
@@ -563,18 +562,13 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
             return digest;
         },
         .oci_archive, .docker_archive => {
-            if (dst.kind == .docker_archive) {
-                const doc = try store.document(try store.metadata(.manifests, digest, null));
-                if (doc.manifests != null) return error.DockerArchiveRequiresSingleImage;
-            }
             const ref_str = if (dst.tag) |t|
                 (if (mem.findAny(u8, t, ":/") != null) t else try arena.print("local/export:{s}", .{t}))
             else
                 "local/export:latest";
             const temp_ref = try registry.Reference.parse(arena, ref_str);
-            try store.tag(temp_ref, digest);
-            const fmt_flag: Bytes = if (dst.kind == .oci_archive) "oci" else "docker";
-            _ = try transport.run(init, "save", &.{ "--format", fmt_flag, "-o", dst.path, try temp_ref.canonical(arena) });
+            const display = try temp_ref.canonical(arena);
+            try transport.saveDigest(init, store, digest, display, dst.path, dst.kind == .docker_archive);
             return digest;
         },
         .dir => {
@@ -852,8 +846,9 @@ fn copyCacheBlobToDir(io: Io, store: *image.Store, out: Dir, digest: Bytes) !voi
 
 const SyncType = enum { docker, oci, dir };
 
+const sync_dir_limit: u32 = 4096;
+
 pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
-    const arena = init.arena.allocator();
     var opt: CopyOptions = .{};
     var src_type: ?SyncType = null;
     var dst_type: ?SyncType = null;
@@ -867,6 +862,8 @@ pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
             opt.all = true;
         } else if (eq(a, "--preserve-digests")) {
             opt.preserve_digests = true;
+        } else if (eq(a, "--remove-signatures")) {
+            opt.remove_signatures = true;
         } else if (eq(a, "--scoped")) {
             scoped = true;
         } else if (try Options.value(args, &i, "--src") orelse try Options.value(args, &i, "-s")) |v| {
@@ -889,73 +886,179 @@ pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
     const dt = dst_type orelse return error.Usage;
     const source = src_arg orelse return error.Usage;
     const dest = dst_arg orelse return error.Usage;
-
-    var count: usize = 0;
-    switch (st) {
-        .docker => {
-            const clean_src = mem.cutPrefix(u8, source, "docker://") orelse source;
-            const ref = try registry.Reference.parse(arena, clean_src);
-            const repo_base = std.fs.path.basename(ref.repository);
-            const prefix = if (scoped) try arena.print("{s}/{s}", .{ ref.host, ref.repository }) else repo_base;
-            const after_host = if (mem.cutScalar(u8, clean_src, '/')) |p| p[1] else clean_src;
-            const explicit_tag = mem.findScalar(u8, after_host, ':') != null;
-            const tags: []const Bytes = if (explicit_tag) &.{ref.selector} else blk: {
-                const cfg = try @import("auth.zig").config(init, ref.host);
-                var client = registry.Client.init(init, ref, cfg);
-                defer client.http.deinit();
-                break :blk try client.listTags();
-            };
-            for (tags) |tag| {
-                if (!explicit_tag and mem.startsWith(u8, tag, "sha256-") and mem.endsWith(u8, tag, ".sig")) continue;
-                const s_ep = Endpoint{ .kind = .docker, .path = try arena.print("{s}/{s}:{s}", .{ ref.host, ref.repository, tag }) };
-                const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, prefix, tag);
-                _ = try executeCopy(init, s_ep, d_ep, opt);
-                count += 1;
-            }
-        },
-        .dir, .oci => {
-            const parent = try Dir.cwd().openDir(init.io, source, .{ .iterate = true, .follow_symlinks = false });
-            defer parent.close(init.io);
-            const single_marker: Bytes = if (st == .dir) "manifest.json" else "oci-layout";
-            if (parent.access(init.io, single_marker, .{})) |_| {
-                const name = std.fs.path.basename(mem.trimEnd(u8, source, "/"));
-                const parts = mem.cutScalarLast(u8, name, ':');
-                const repo_part = if (parts) |p| p[0] else name;
-                const tag_part = if (parts) |p| p[1] else "latest";
-                const s_ep = Endpoint{ .kind = if (st == .dir) .dir else .oci, .path = source };
-                const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
-                _ = try executeCopy(init, s_ep, d_ep, opt);
-                count += 1;
-            } else |err| {
-                if (err != error.FileNotFound) return err;
-                var it = parent.iterate();
-                while (try it.next(init.io)) |item| {
-                    if (item.kind != .directory) continue;
-                    const parts = mem.cutScalarLast(u8, item.name, ':');
-                    const repo_part = if (parts) |p| p[0] else item.name;
-                    const tag_part = if (parts) |p| p[1] else "latest";
-                    const item_path = try std.fs.path.join(arena, &.{ source, item.name });
-                    const s_ep = Endpoint{ .kind = if (st == .dir) .dir else .oci, .path = item_path };
-                    const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
-                    _ = try executeCopy(init, s_ep, d_ep, opt);
-                    count += 1;
-                }
-            }
-        },
-    }
+    const count = switch (st) {
+        .docker => try syncDocker(init, source, dt, dest, scoped, opt),
+        .dir, .oci => try syncLocal(init, st, source, dt, dest, scoped, opt),
+    };
     return files.stdout(init, "Synced {d} images\n", .{count});
 }
 
-fn syncDestEndpoint(arena: mem.Allocator, io: Io, dt: SyncType, dest: Bytes, repo_prefix: Bytes, tag: Bytes) !Endpoint {
+fn syncDocker(
+    init: std.process.Init,
+    source: Bytes,
+    dt: SyncType,
+    dest: Bytes,
+    scoped: bool,
+    opt: CopyOptions,
+) !usize {
+    std.debug.assert(source.len > 0);
+    std.debug.assert(dest.len > 0);
+    const arena = init.arena.allocator();
+    const clean_src = mem.cutPrefix(u8, source, "docker://") orelse source;
+    const ref = try registry.Reference.parse(arena, clean_src);
+    const repo_base = std.fs.path.basename(ref.repository);
+    const prefix = if (scoped) try arena.print("{s}/{s}", .{ ref.host, ref.repository }) else repo_base;
+    if (mem.startsWith(u8, ref.selector, "sha256:")) {
+        const s_ep = Endpoint{ .kind = .docker, .path = try arena.print("{s}/{s}@{s}", .{ ref.host, ref.repository, ref.selector }) };
+        const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, prefix, ref.selector);
+        _ = try executeCopy(init, s_ep, d_ep, opt);
+        return 1;
+    }
+    const after_host = if (mem.cutScalar(u8, clean_src, '/')) |p| p[1] else clean_src;
+    const explicit_tag = mem.findScalar(u8, after_host, ':') != null;
+    const tags: []const Bytes = if (explicit_tag) &.{ref.selector} else blk: {
+        const cfg = try @import("auth.zig").config(init, ref.host);
+        var client = registry.Client.init(init, ref, cfg);
+        defer client.http.deinit();
+        break :blk try client.listTags();
+    };
+    var count: usize = 0;
+    for (tags) |tag| {
+        if (!explicit_tag and mem.startsWith(u8, tag, "sha256-") and mem.endsWith(u8, tag, ".sig")) continue;
+        const s_ep = Endpoint{ .kind = .docker, .path = try arena.print("{s}/{s}:{s}", .{ ref.host, ref.repository, tag }) };
+        const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, prefix, tag);
+        _ = try executeCopy(init, s_ep, d_ep, opt);
+        count += 1;
+    }
+    return count;
+}
+
+fn syncOciSingle(
+    init: std.process.Init,
+    parent: Dir,
+    source: Bytes,
+    dt: SyncType,
+    dest: Bytes,
+    opt: CopyOptions,
+) !usize {
+    std.debug.assert(source.len > 0);
+    std.debug.assert(dest.len > 0);
+    const arena = init.arena.allocator();
+    const name = std.fs.path.basename(mem.trimEnd(u8, source, "/"));
+    const parts = mem.cutScalarLast(u8, name, ':');
+    if (parts == null) {
+        const idx_raw = try files.readRegular(init, parent, "index.json", image.max_json);
+        const parsed = std.json.parseFromSliceLeaky(LayoutIndex, arena, idx_raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidLayout;
+        var count: usize = 0;
+        for (parsed.manifests) |m| {
+            const ref_name = if (m.annotations) |a| a.@"org.opencontainers.image.ref.name" orelse continue else continue;
+            if (ref_name.len == 0) continue;
+            const ref_parts = mem.cutScalarLast(u8, ref_name, ':');
+            const repo_part = if (ref_parts) |rp| rp[0] else name;
+            const tag_part = if (ref_parts) |rp| rp[1] else ref_name;
+            const s_ep = Endpoint{ .kind = .oci, .path = source, .tag = ref_name };
+            const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
+            _ = try executeCopy(init, s_ep, d_ep, opt);
+            count += 1;
+        }
+        if (count > 0) return count;
+    }
+    const repo_part = if (parts) |p| p[0] else name;
+    const tag_part = if (parts) |p| p[1] else "latest";
+    const s_ep = Endpoint{ .kind = .oci, .path = source };
+    const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
+    _ = try executeCopy(init, s_ep, d_ep, opt);
+    return 1;
+}
+
+fn syncLocal(
+    init: std.process.Init,
+    st: SyncType,
+    source: Bytes,
+    dt: SyncType,
+    dest: Bytes,
+    scoped: bool,
+    opt: CopyOptions,
+) !usize {
+    std.debug.assert(st == .dir or st == .oci);
+    std.debug.assert(sync_dir_limit == 4096);
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const parent = try Dir.cwd().openDir(io, source, .{ .iterate = true, .follow_symlinks = false });
+    defer parent.close(io);
+    const single_marker: Bytes = if (st == .dir) "manifest.json" else "oci-layout";
+    if (parent.access(io, single_marker, .{})) |_| {
+        if (st == .oci) return syncOciSingle(init, parent, source, dt, dest, opt);
+        const name = std.fs.path.basename(mem.trimEnd(u8, source, "/"));
+        const parts = mem.cutScalarLast(u8, name, ':');
+        const repo_part = if (parts) |p| p[0] else name;
+        const tag_part = if (parts) |p| p[1] else "latest";
+        const s_ep = Endpoint{ .kind = .dir, .path = source };
+        const d_ep = try syncDestEndpoint(arena, io, dt, dest, repo_part, tag_part);
+        _ = try executeCopy(init, s_ep, d_ep, opt);
+        return 1;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    var queue: std.ArrayList(Bytes) = .empty;
+    var root_it = parent.iterate();
+    while (try root_it.next(io)) |item| {
+        if (item.kind != .directory) continue;
+        if (queue.items.len >= sync_dir_limit) return error.TooManyImages;
+        try queue.append(arena, try arena.dupe(u8, item.name));
+    }
+    var count: usize = 0;
+    var idx: usize = 0;
+    while (idx < queue.items.len) : (idx += 1) {
+        const rel = queue.items[idx];
+        const sub = try parent.openDir(io, rel, .{ .iterate = true, .follow_symlinks = false });
+        defer sub.close(io);
+        if (sub.access(io, single_marker, .{})) |_| {
+            const base = std.fs.path.basename(rel);
+            const dir_prefix = std.fs.path.dirname(rel);
+            const digest_split = mem.cutScalar(u8, base, '@');
+            const colon_split = if (digest_split == null) mem.cutScalarLast(u8, base, ':') else null;
+            const base_repo = if (digest_split) |p| p[0] else if (colon_split) |p| p[0] else base;
+            const selector = if (digest_split) |p| p[1] else if (colon_split) |p| p[1] else "latest";
+            const repo_part = if (scoped and dir_prefix != null)
+                try arena.print("{s}/{s}", .{ dir_prefix.?, base_repo })
+            else
+                base_repo;
+            const item_path = try std.fs.path.join(arena, &.{ source, rel });
+            if (st == .oci and colon_split == null and digest_split == null) {
+                count += try syncOciSingle(init, sub, item_path, dt, dest, opt);
+                continue;
+            }
+            const s_ep = Endpoint{ .kind = if (st == .dir) .dir else .oci, .path = item_path };
+            const d_ep = try syncDestEndpoint(arena, io, dt, dest, repo_part, selector);
+            _ = try executeCopy(init, s_ep, d_ep, opt);
+            count += 1;
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+            var sub_it = sub.iterate();
+            while (try sub_it.next(io)) |child| {
+                if (child.kind != .directory) continue;
+                if (queue.items.len >= sync_dir_limit) return error.TooManyImages;
+                try queue.append(arena, try std.fs.path.join(arena, &.{ rel, child.name }));
+            }
+        }
+    }
+    return count;
+}
+
+fn syncDestEndpoint(arena: mem.Allocator, io: Io, dt: SyncType, dest: Bytes, repo_prefix: Bytes, selector: Bytes) !Endpoint {
+    std.debug.assert(repo_prefix.len > 0);
+    std.debug.assert(selector.len > 0);
+    const is_digest = mem.startsWith(u8, selector, "sha256:");
+    const sep: u8 = if (is_digest) '@' else ':';
     switch (dt) {
         .docker => {
             const clean = mem.trimEnd(u8, mem.cutPrefix(u8, dest, "docker://") orelse dest, "/");
-            return .{ .kind = .docker, .path = try arena.print("{s}/{s}:{s}", .{ clean, repo_prefix, tag }) };
+            return .{ .kind = .docker, .path = try arena.print("{s}/{s}{c}{s}", .{ clean, repo_prefix, sep, selector }) };
         },
         .dir, .oci => {
-            const target_path = try arena.print("{s}/{s}:{s}", .{ mem.trimEnd(u8, dest, "/"), repo_prefix, tag });
+            const target_path = try arena.print("{s}/{s}{c}{s}", .{ mem.trimEnd(u8, dest, "/"), repo_prefix, sep, selector });
             if (std.fs.path.dirname(target_path)) |d| try Dir.cwd().createDirPath(io, d);
-            return .{ .kind = if (dt == .dir) .dir else .oci, .path = target_path, .tag = if (dt == .oci) tag else null };
+            return .{ .kind = if (dt == .dir) .dir else .oci, .path = target_path, .tag = if (dt == .oci and !is_digest) selector else null };
         },
     }
 }

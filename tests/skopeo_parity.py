@@ -228,7 +228,6 @@ CMD ["/bin/busybox", "cat", "/note"]
 
     (ctx / "note").write_text("v2-payload\n")
     z("build", "--platform=linux/amd64", "--network=none", "-t", "local/app2:amd64", ctx)
-    idx_v2 = z("push", "--json", f"{reg_a}/org/app:v2") if False else None
     z("tag", "local/app2:amd64", f"{reg_a}/org/app:v2")
     idx_v2 = json.loads(z("push", "--json", f"{reg_a}/org/app:v2"))["digest"]
     z("tag", "local/app2:amd64", f"{reg_a}/org/app:latest")
@@ -301,13 +300,19 @@ def exercise_copy_sync_formats(root, reg_a, reg_b, idx_v1):
     remote_dlist = json.loads(z("image", "inspect", "--raw", f"docker://{reg_b}/mirror/app:docker", env=clean_env))
     assert remote_dlist["mediaType"] == "application/vnd.docker.distribution.manifest.list.v2+json"
 
-    # Single-platform Docker archive round-trip into local storage and execution.
+    # Single-platform Docker archive round-trip into local storage and execution (without tag pollution).
     docker_tar = root / "single-docker.tar"
     z("copy", f"docker://{reg_b}/mirror/app:v1", f"docker-archive:{docker_tar}:app:v1", env=clean_env)
     z("copy", f"docker-archive:{docker_tar}", "containers-storage:restored/app:v1", env=clean_env)
     assert z("run", "--rm", "--network=none", "--userns=single", "--pull=never", "restored/app:v1", env=clean_env) == "v1-payload"
+    refs_before = [r["reference"] for r in json.loads(z("images", "--json", env=clean_env))]
+    z("copy", "containers-storage:restored/app:v1", f"oci-archive:{root / 'from-storage-oci.tar'}", env=clean_env)
+    z("copy", "containers-storage:restored/app:v1", f"docker-archive:{root / 'from-storage-docker.tar'}:restored/app:v2", env=clean_env)
+    refs_after = [r["reference"] for r in json.loads(z("images", "--json", env=clean_env))]
+    assert refs_after == refs_before, (refs_before, refs_after)
+    assert z("run", "--rm", "--network=none", "--userns=single", "--pull=never", "restored/app:v2", env=clean_env) == "v2-payload"
 
-    # Multi-platform repository sync: docker -> dir -> docker and docker -> oci -> docker.
+    # Multi-platform repository sync: docker -> dir -> docker, multi-tag oci -> docker, nested scoped dir, and digest sync.
     sync_dir = root / "sync-dir"
     z("sync", "--all", "--src", "docker", "--dest", "dir", f"{reg_a}/org/app", sync_dir, env=clean_env)
     z("sync", "--all", "--src", "dir", "--dest", "docker", sync_dir, f"{reg_b}/synced", env=clean_env)
@@ -316,6 +321,15 @@ def exercise_copy_sync_formats(root, reg_a, reg_b, idx_v1):
     assert json.loads(z("image", "inspect", "--raw", f"docker://{reg_b}/synced/app:v1", env=clean_env)) == (
         json.loads(z("image", "inspect", "--raw", f"docker://{reg_a}/org/app:v1", env=clean_env))
     )
+    z("sync", "--all", "--src", "oci", "--dest", "docker", oci_layout, f"{reg_b}/multitag-sync", env=clean_env)
+    assert json.loads(z("list-tags", f"docker://{reg_b}/multitag-sync/copy-oci", env=clean_env))["Tags"] == ["v1", "v2"]
+    scoped_dir = root / "scoped-dir"
+    z("sync", "--scoped", "--src", "docker", "--dest", "dir", f"{reg_a}/org/app:v2", scoped_dir, env=clean_env)
+    z("sync", "--src", "dir", "--dest", "docker", scoped_dir, f"{reg_b}/nested-sync", env=clean_env)
+    assert json.loads(z("list-tags", f"docker://{reg_b}/nested-sync/app", env=clean_env))["Tags"] == ["v2"]
+    z("sync", "--all", "--remove-signatures", "--src", "docker", "--dest", "docker",
+      f"{reg_a}/org/app@{idx_v1}", f"{reg_b}/digest-sync", env=clean_env)
+    assert json.loads(z("image", "inspect", "--raw", f"docker://{reg_b}/digest-sync/app@{idx_v1}", env=clean_env))["manifests"]
 
 
 def exercise_signing_and_trust_policy(root, srv_a, srv_b, idx_v1):
@@ -428,6 +442,22 @@ def exercise_signing_and_trust_policy(root, srv_a, srv_b, idx_v1):
     before_gets = srv_a.layer_gets
     assert "PolicyRejectedImage" in z("pull", "--policy", policy_file, f"{reg_a}/org/app:v1", status=125)
     assert srv_a.layer_gets == before_gets
+
+    # Default $XDG_CONFIG_HOME/zctr/policy.json must also guard run, create, from and build pulls!
+    pol_cfg = root / "pol-config"
+    (pol_cfg / "zctr").mkdir(mode=0o700, parents=True)
+    shutil.copyfile(root / "config/zctr/registries.json", pol_cfg / "zctr/registries.json")
+    shutil.copyfile(policy_file, pol_cfg / "zctr/policy.json")
+    pol_env = dict(os.environ, XDG_CONFIG_HOME=str(pol_cfg), XDG_CACHE_HOME=str(root / "pol-run-cache"))
+    before_gets = srv_a.layer_gets
+    assert "PolicyRejectedImage" in z("run", "--rm", "--network=none", "--userns=single", f"{reg_a}/org/app:v1", env=pol_env, status=125)
+    assert "PolicyRejectedImage" in z("from", f"{reg_a}/org/app:v1", env=pol_env, status=125)
+    pol_ctx = root / "pol-build-ctx"
+    pol_ctx.mkdir()
+    (pol_ctx / "Containerfile").write_text(f"FROM {reg_a}/org/app:v1\n")
+    assert "PolicyRejectedImage" in z("build", "-t", "local/blocked:v1", pol_ctx, env=pol_env, status=125)
+    assert srv_a.layer_gets == before_gets
+    assert z("run", "--rm", "--network=none", "--userns=single", f"{reg_b}/trusted/app:v1", env=pol_env) == "v1-payload"
 
 
 def exercise_selective_remote_deletion(reg_b, idx_v1):

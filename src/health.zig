@@ -61,8 +61,6 @@ fn pidfd(pid: linux.pid_t) !linux.fd_t {
     }
 }
 
-const task_scan_max: u32 = 65_536;
-
 fn stopping(io: Io, dir: Dir) !bool {
     std.debug.assert(dir.handle != -1);
     std.debug.assert(dir.handle >= 0 or dir.handle == std.posix.AT.FDCWD);
@@ -76,36 +74,24 @@ fn stopping(io: Io, dir: Dir) !bool {
 
 // Linux clears a dying init's namespaces in switch_task_namespaces() before
 // put_nsproxy() tears down mounts and before exit_notify() sets EXIT_ZOMBIE.
-// Check for any live thread namespace so shutdown never records a failed probe.
-fn hasLiveNamespace(io: Io, pid: linux.pid_t) !bool {
+// crun exec also requires /proc/<pid>/ns/mnt on the init leader itself.
+fn hasLiveNamespace(io: Io, pid: linux.pid_t) bool {
     std.debug.assert(pid > 0);
-    std.debug.assert(task_scan_max == 65_536);
     var path_buf: [64]u8 = undefined;
-    const leader_ns = try mem.print(&path_buf, "/proc/{d}/ns/mnt", .{pid});
-    if (Dir.accessAbsolute(io, leader_ns, .{ .follow_symlinks = true })) |_| return true else |_| {}
-    const tasks_path = try mem.print(&path_buf, "/proc/{d}/task", .{pid});
-    var tasks = Dir.cwd().openDir(io, tasks_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    defer tasks.close(io);
-    var it = tasks.iterate();
-    var checked: u32 = 0;
-    while (checked < task_scan_max) : (checked += 1) {
-        const entry = (it.next(io) catch return false) orelse break;
-        if (entry.kind != .directory) continue;
-        var sub_buf: [48]u8 = undefined;
-        const tid_ns = mem.print(&sub_buf, "{s}/ns/mnt", .{entry.name}) catch continue;
-        if (tasks.access(io, tid_ns, .{ .follow_symlinks = true })) |_| return true else |_| {}
+    const leader_ns = mem.print(&path_buf, "/proc/{d}/ns/mnt", .{pid}) catch unreachable;
+    std.debug.assert(leader_ns.len > "/proc//ns/mnt".len);
+    if (Dir.accessAbsolute(io, leader_ns, .{ .follow_symlinks = true })) |_| {
+        return true;
+    } else |_| {
+        return false;
     }
-    return false;
 }
 
 fn workloadExiting(io: Io, pid: linux.pid_t, workload: linux.fd_t) !bool {
     std.debug.assert(pid > 1);
     std.debug.assert(workload >= 0);
     if (try Runtime.exited(workload, 0)) return true;
-    return !try hasLiveNamespace(io, pid);
+    return !hasLiveNamespace(io, pid);
 }
 
 pub fn monitor(init: std.process.Init, parent_arg: Bytes) !u8 {
@@ -312,6 +298,6 @@ test "shutdown markers and live mount namespace checks" {
     try std.testing.expect(!try stopping(io, tmp.dir));
     try files.atomic(io, tmp.dir, "stop.request", "");
     try std.testing.expect(try stopping(io, tmp.dir));
-    try std.testing.expect(try hasLiveNamespace(io, linux.getpid()));
-    try std.testing.expect(!try hasLiveNamespace(io, std.math.maxInt(linux.pid_t)));
+    try std.testing.expect(hasLiveNamespace(io, linux.getpid()));
+    try std.testing.expect(!hasLiveNamespace(io, std.math.maxInt(linux.pid_t)));
 }

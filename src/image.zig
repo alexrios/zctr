@@ -153,12 +153,14 @@ pub const Image = struct {
 pub const Policy = enum { always, missing, never };
 
 pub const Store = struct {
+    init: std.process.Init,
     io: std.Io,
     arena: std.mem.Allocator,
     dir: Dir,
     guard: std.Io.File,
     client: ?registry.Client = null,
     policy: Policy = .never,
+    policy_path: ?Bytes = null,
     target: ?Platform = .{},
     publish_reference: bool = true,
     quiet: bool = false,
@@ -210,6 +212,7 @@ pub const Store = struct {
             !st.mask.UID or !st.mask.GID or !st.mask.MODE or st.uid != linux.getuid() or
             st.mode & 0o002 != 0 or (st.mode & 0o020 != 0 and st.gid != linux.getgid())) return error.UnsafeRuntimeDirectory;
         return .{
+            .init = init,
             .dir = dir,
             .quiet = @import("cli.zig").silent(init),
             .arena = arena,
@@ -227,6 +230,53 @@ pub const Store = struct {
         self.dir.close(self.io);
     }
 
+    fn isLocallyComplete(self: *Store, digest: Bytes) bool {
+        std.debug.assert(digest.len > 0);
+        if (self.policy == .always) return false;
+        var local_only = self.*;
+        local_only.policy = .never;
+        std.debug.assert(local_only.policy == .never);
+        const img = local_only.inspect(digest) catch return false;
+        for (img.layers) |l| {
+            const path = local_only.blobPath(l.digest) catch return false;
+            const ok = local_only.cachedLayer(path, l) catch false;
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    fn pullVerifiedManifest(self: *Store, ref: registry.Reference, pinned: bool) !Bytes {
+        std.debug.assert(self.policy != .never);
+        std.debug.assert(self.client != null);
+        const trust = @import("trust.zig");
+        const need_sig = try trust.precheckPolicy(self.init, self.policy_path, "docker", ref, &.{});
+        if (!self.quiet and !pinned) {
+            std.debug.print("Pulling {s}/{s}:{s}\n", .{ ref.host, ref.repository, ref.selector });
+        }
+        const top = try self.client.?.get(.manifests, ref.selector, null, max_json);
+        const top_digest: Bytes = try self.arena.dupe(u8, &top.content.digest);
+        if (pinned and !eq(ref.selector, top_digest)) return error.DigestMismatch;
+        if (need_sig) {
+            const doc = try self.document(top.data);
+            const selected_sub: ?Bytes = if (doc.manifests) |entries|
+                (try Document.select(entries, self.target orelse .{})).digest
+            else
+                null;
+            try trust.verifyPolicy(
+                self.init,
+                self.policy_path,
+                "docker",
+                ref,
+                &self.client.?,
+                top_digest,
+                selected_sub,
+                &.{},
+            );
+        }
+        try self.save(try self.blobPath(top_digest), top.data);
+        return top_digest;
+    }
+
     pub fn resolve(self: *Store) !Image {
         const ref = self.client.?.ref;
         const pinned = std.mem.startsWith(u8, ref.selector, "sha256:");
@@ -242,13 +292,18 @@ pub const Store = struct {
             if (pinned and known != null and !eq(known.?, ref.selector)) return error.InvalidReference;
         }
 
-        const digest = known orelse if (pinned) ref.selector else blk: {
-            if (self.policy == .never) return error.ImageNotCached;
-            if (!self.quiet) std.debug.print("Pulling {s}/{s}:{s}\n", .{ ref.host, ref.repository, ref.selector });
-            const result = try self.client.?.get(.manifests, ref.selector, null, max_json);
-            const d: Bytes = try self.arena.dupe(u8, &result.content.digest);
-            try self.save(try self.blobPath(d), result.data);
-            break :blk d;
+        const cached_digest: ?Bytes = if (self.policy == .never)
+            (known orelse if (pinned) ref.selector else return error.ImageNotCached)
+        else if (known) |d|
+            (if (self.isLocallyComplete(d)) d else null)
+        else if (pinned and self.isLocallyComplete(ref.selector))
+            ref.selector
+        else
+            null;
+
+        const digest = if (cached_digest) |d| d else blk: {
+            known = null;
+            break :blk try self.pullVerifiedManifest(ref, pinned);
         };
         const img = try self.inspect(digest);
         for (img.layers) |layer| try self.ensureLayer(layer);

@@ -124,7 +124,7 @@ const set_capacity: u32 = 4096;
 // verification matches kernel output while rejecting malformed ranges early.
 pub fn parseList(arena: mem.Allocator, raw: Bytes) !Bytes {
     std.debug.assert(set_capacity == 4096);
-    if (raw.len == 0 or raw.len > 4096) return error.InvalidCpuSet;
+    if (raw.len == 0 or raw.len > 4096 or mem.findNone(u8, raw, "0123456789,-") != null) return error.InvalidCpuSet;
     var bits: std.StaticBitSet(set_capacity) = .empty;
     var parts = mem.splitScalar(u8, raw, ',');
     var segments: u32 = 0;
@@ -383,7 +383,7 @@ test "cpuset list normalization, bounds and effective readback" {
     try std.testing.expectEqualStrings("0", try parseList(arena, "0-0"));
     try std.testing.expectEqualStrings("0-2,4", try parseList(arena, "4,0,1-2"));
     try std.testing.expectEqualStrings("0-1,4095", try parseList(arena, "4095,1,0"));
-    for ([_]Bytes{ "", ",", "0,", ",0", "0,,1", "3-1", "0-1-2", "4096", "cpu0" }) |bad| {
+    for ([_]Bytes{ "", ",", "0,", ",0", "0,,1", "3-1", "0-1-2", "4096", "cpu0", "+0", "-0", "1_2" }) |bad| {
         try std.testing.expectError(error.InvalidCpuSet, parseList(arena, bad));
     }
     var tmp = std.testing.tmpDir(.{});

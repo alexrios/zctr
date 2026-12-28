@@ -170,51 +170,11 @@ pub fn uploadBlob(store: *image.Store, base: Bytes, desc: image.Descriptor) !boo
 
 fn runVerifiedPull(init: std.process.Init, raw_input: Bytes, platform: ?image.Platform, policy_path: ?Bytes, json: bool) !u8 {
     const arena = init.arena.allocator();
-    const trust = @import("trust.zig");
     const clean = mem.cutPrefix(u8, raw_input, "docker://") orelse raw_input;
-    const orig_ref = try registry.Reference.parse(arena, clean);
-    const need_sig = try trust.precheckPolicy(init, policy_path, "docker", orig_ref, &.{});
-
     var store = try image.Store.open(init, clean, .always);
     defer store.close();
     store.target = platform orelse image.Platform{};
-
-    if (need_sig) {
-        if (!store.quiet) std.debug.print("Pulling {s}/{s}:{s}\n", .{ orig_ref.host, orig_ref.repository, orig_ref.selector });
-        const top = try store.client.?.get(.manifests, orig_ref.selector, null, image.max_json);
-        const top_digest = try arena.dupe(u8, &top.content.digest);
-        if (mem.startsWith(u8, orig_ref.selector, "sha256:") and !eq(orig_ref.selector, top_digest)) return error.DigestMismatch;
-        const doc = try store.document(top.data);
-        const selected_sub: ?Bytes = if (doc.manifests) |entries|
-            (try image.Document.select(entries, store.target.?)).digest
-        else
-            null;
-        try trust.verifyPolicy(init, policy_path, "docker", orig_ref, &store.client.?, top_digest, selected_sub, &.{});
-        try store.save(try store.blobPath(top_digest), top.data);
-        store.client.?.ref.selector = top_digest;
-        store.policy = .missing;
-        store.publish_reference = false;
-        var img = try store.resolve();
-        if (!mem.startsWith(u8, orig_ref.selector, "sha256:")) {
-            if (platform != null and !img.platform.matches(.{})) {
-                try store.tag(orig_ref, img.manifest_digest);
-                img.digest = img.manifest_digest;
-            } else {
-                try store.tag(orig_ref, top_digest);
-            }
-        } else if (platform != null and !img.platform.matches(.{})) {
-            var pinned_sub = orig_ref;
-            pinned_sub.selector = img.manifest_digest;
-            try store.tag(pinned_sub, img.manifest_digest);
-            img.digest = img.manifest_digest;
-        } else {
-            try store.tag(orig_ref, top_digest);
-        }
-        const pin = try arena.print("{s}/{s}@{s}", .{ orig_ref.host, orig_ref.repository, img.digest });
-        if (json) return files.json(init, .{ .reference = pin, .digest = img.digest, .platform = img.platform });
-        return files.stdout(init, "{s}\n", .{pin});
-    }
-
+    store.policy_path = policy_path;
     const img = try store.resolve();
     const ref = store.client.?.ref;
     const pin = try arena.print("{s}/{s}@{s}", .{ ref.host, ref.repository, img.digest });

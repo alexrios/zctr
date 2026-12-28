@@ -139,11 +139,13 @@ indexes sign each member manifest as well as the top-level index so both
 `Skopeo` and `zctr` verify multi-architecture copies.
 
 When `--policy FILE` is passed to `pull`, `copy` or `sync` (or when
-`$XDG_CONFIG_HOME/zctr/policy.json` exists), `zctr` evaluates
-`containers-policy.json` rules (`insecureAcceptAnything`, `reject`, and
-`sigstoreSigned` with `signedIdentity` types `matchRepoDigestOrExact`,
-`matchExact`, `matchRepository`, `exactReference` and `exactRepository`)
-before downloading image layers.
+`$XDG_CONFIG_HOME/zctr/policy.json` exists during any registry pull,
+including `run`, `create`, `from`, `build`, `compose up`, `pull`, `copy`
+and `sync`), `zctr` evaluates `containers-policy.json` rules
+(`insecureAcceptAnything`, `reject`, and `sigstoreSigned` with
+`signedIdentity` types `matchRepoDigestOrExact`, `matchExact`,
+`matchRepository`, `exactReference` and `exactRepository`) before
+downloading image layers.
 
 ### Current limits
 

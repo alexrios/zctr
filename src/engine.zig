@@ -532,6 +532,9 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     const path = try std.fs.path.join(arena, &.{ runtime.path, entry.id });
     const current = try Runtime.state(init.io, arena, path) orelse return error.ContainerNotRunning;
     if (current.pid != entry.pid.?) return error.ContainerIdentityMismatch;
+    Dir.accessAbsolute(init.io, try arena.print("/proc/{d}/ns/mnt", .{current.pid}), .{ .follow_symlinks = true }) catch {
+        return error.ContainerNotRunning;
+    };
     const def = try runtime.definition(entry.id);
     var spec = def.spec;
     spec.argv = opt.command;

@@ -317,6 +317,47 @@ fn write(init: std.process.Init, name: Bytes, path: Bytes, format: Format, targe
     return 0;
 }
 
+pub fn saveDigest(
+    init: std.process.Init,
+    store: *Store,
+    digest: Bytes,
+    display: Bytes,
+    path: Bytes,
+    docker: bool,
+) !void {
+    std.debug.assert(digest.len > 7);
+    std.debug.assert(display.len > 0);
+    std.debug.assert(path.len > 0);
+    const io = init.io;
+    const top_raw = try store.metadata(.manifests, digest, null);
+    const top_doc = try store.document(top_raw);
+    if (docker and top_doc.manifests != null) return error.DockerArchiveRequiresSingleImage;
+    var reader = store.*;
+    reader.target = null;
+    const single = if (top_doc.manifests == null) try reader.inspect(digest) else null;
+    const parent = if (eq(path, "-")) null else try files.outputParent(init, path, false);
+    defer if (parent) |dir| dir.close(io);
+    const dest_name = std.fs.path.basename(path);
+    var dest = if (parent == null) null else try parent.?.createFileAtomic(io, dest_name, .{
+        .permissions = .fromMode(0o600),
+        .replace = true,
+    });
+    defer if (dest) |*file| file.deinit(io);
+    const output = if (dest) |file| file.file else Io.File.stdout();
+    if (try output.isTty(io)) return error.RefuseBinaryTerminal;
+    var buf: [65536]u8 = undefined;
+    var writer = output.writerStreaming(io, &buf);
+    var tar = std.tar.Writer{ .underlying_writer = &writer.interface };
+    if (top_doc.manifests) |entries| {
+        try (Output{ .io = io, .tar = &tar }).emitIndex(store, digest, top_raw, entries, display);
+    } else {
+        try (Output{ .io = io, .tar = &tar }).emit(store, single.?, display, docker);
+    }
+    try tar.finishPedantically();
+    try writer.interface.flush();
+    if (dest) |*file| try file.replace(io);
+}
+
 const Input = struct {
     store: *Store,
     dir: ?Dir = null,

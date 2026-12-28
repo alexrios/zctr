@@ -266,8 +266,52 @@ pub fn state(io: Io, arena: mem.Allocator, path: Bytes) !?State {
     }
     const current = try std.json.parseFromSliceLeaky(State, arena, result.stdout, .{ .ignore_unknown_fields = true });
     if (!mem.eql(u8, current.id, id) or !mem.eql(u8, current.bundle, path)) return error.ContainerIdentityMismatch;
-    if (mem.eql(u8, current.status, "stopped")) return null;
+    if (mem.eql(u8, current.status, "stopped")) return liveThreadGroup(io, arena, status, id, path);
     return current;
+}
+
+fn parseProcStartTime(stat_bytes: Bytes) ?u64 {
+    std.debug.assert(stat_bytes.len <= 8192);
+    const tail = (mem.cutScalarLast(u8, stat_bytes, ')') orelse return null)[1];
+    var fields = mem.tokenizeAny(u8, tail, " \t\n");
+    for (0..19) |_| _ = fields.next() orelse return null;
+    const raw = fields.next() orelse return null;
+    std.debug.assert(raw.len > 0);
+    return std.fmt.parseInt(u64, raw, 10) catch null;
+}
+
+// crun reports "stopped" when PID 1's leader thread calls pthread_exit() even
+// while worker threads keep the thread group alive. Verify via pidfd + start
+// time so stop, kill and lease checks still track the live thread group.
+fn liveThreadGroup(io: Io, arena: mem.Allocator, status_path: Bytes, id: Bytes, bundle_path: Bytes) !?State {
+    std.debug.assert(validId(id));
+    std.debug.assert(std.fs.path.isAbsolute(bundle_path));
+    const SavedStatus = struct {
+        pid: linux.pid_t = 0,
+        @"process-start-time": ?u64 = null,
+        bundle: ?Bytes = null,
+    };
+    const raw = Dir.cwd().readFileAlloc(io, status_path, arena, .limited(64 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const saved = std.json.parseFromSliceLeaky(SavedStatus, arena, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    if (saved.pid <= 1) return null;
+    if (saved.bundle) |b| if (!mem.eql(u8, b, bundle_path)) return error.ContainerIdentityMismatch;
+    const rc = linux.pidfd_open(saved.pid, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    if (try exited(fd, 0)) return null;
+    if (saved.@"process-start-time") |expected| {
+        var proc_path: [64]u8 = undefined;
+        var stat_buf: [4096]u8 = undefined;
+        const stat_path = try mem.print(&proc_path, "/proc/{d}/stat", .{saved.pid});
+        const stat_raw = Dir.cwd().readFile(io, stat_path, &stat_buf) catch return null;
+        if (try exited(fd, 0)) return null;
+        if ((parseProcStartTime(stat_raw) orelse return null) != expected) return null;
+    }
+    return .{ .id = id, .pid = saved.pid, .bundle = bundle_path, .status = "running" };
 }
 
 pub fn hasWorkload(io: Io, arena: mem.Allocator, path: Bytes) !bool {
