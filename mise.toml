@@ -1,0 +1,14 @@
+[tools]
+zig = "0.17.1"
+
+[tasks.build]
+run = "zig build -Doptimize=ReleaseSafe"
+
+[tasks.test]
+run = "zig build test --summary all"
+
+[tasks.test-alpine]
+run = "zig build test-alpine -Doptimize=ReleaseSafe --summary all"
+
+[tasks.check]
+run = "zig fmt --check build.zig src"

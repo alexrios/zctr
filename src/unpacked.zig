@@ -1,0 +1,208 @@
+//! Per-user cache of unpacked OCI layer changesets, keyed by DiffID.
+const std = @import("std");
+const image = @import("image.zig");
+const layer = @import("layer.zig");
+const Content = @import("content.zig");
+const Io = std.Io;
+const Dir = Io.Dir;
+const Bytes = []const u8;
+
+const Info = struct {
+    diff_id: Bytes,
+    size: usize,
+    whiteouts: layer.Whiteouts,
+    stamp: u64,
+};
+
+const Entry = struct { root: Dir, info: Info };
+
+pub const Layers = struct {
+    dirs: []const Dir,
+    file_whiteouts: bool,
+    lease: Io.File,
+
+    pub fn close(self: Layers, io: Io) void {
+        for (self.dirs) |dir| dir.close(io);
+        self.lease.close(io);
+    }
+};
+
+pub const Lease = struct { digest: Bytes, bundle: Bytes };
+
+pub fn readLease(io: Io, file: Io.File, id: Bytes, buf: []u8) !Lease {
+    const n = try file.readPositionalAll(io, buf, 0);
+    const parts = std.mem.cutScalar(u8, buf[0..n], '\n') orelse return error.InvalidLease;
+    if (n == buf.len or !std.fs.path.isAbsolute(parts[1]) or
+        !std.mem.eql(u8, std.fs.path.basename(parts[1]), id)) return error.InvalidLease;
+    try Content.validate(parts[0]);
+    return .{ .digest = parts[0], .bundle = parts[1] };
+}
+
+// Never hold up lifecycle operations behind a collection. GC removes
+// stale leases if the cache is busy or the caller selects a different one.
+pub fn release(init: std.process.Init, bundle: Bytes) !void {
+    const io = init.io;
+    var store = try image.Store.openCache(init, .release);
+    defer store.close();
+    const leases = try store.dir.openDir(io, "leases", .{ .follow_symlinks = false });
+    defer leases.close(io);
+    const id = std.fs.path.basename(bundle);
+    const file = try leases.openFile(io, id, .{ .follow_symlinks = false });
+    defer file.close(io);
+    if (!try file.tryLock(io, .exclusive)) return;
+    var buf: [Dir.max_path_bytes + 72]u8 = undefined;
+    const lease = try readLease(io, file, id, &buf);
+    if (std.mem.eql(u8, lease.bundle, bundle)) try leases.deleteFile(io, id);
+}
+
+/// Returns open lower directories in OverlayFS order (newest first).
+pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes) !Layers {
+    const io = store.io;
+    const cache = try store.dir.createDirPathOpen(io, "layers/v1", .{
+        .permissions = .fromMode(0o700),
+        .open_options = .{ .follow_symlinks = false },
+    });
+    defer cache.close(io);
+    const roots = try store.arena.alloc(Dir, img.layers.len);
+    var count: usize = 0;
+    errdefer for (roots[0..count]) |dir| dir.close(io);
+
+    var remaining: usize = 1024 * 1024 * 1024;
+    var hidden = false;
+    var file_whiteouts = false;
+    var i = img.layers.len;
+    while (i > 0) {
+        i -= 1;
+        const id = img.diff_ids[i];
+        const entry = try ensure(store, cache, img.layers[i], id, remaining);
+        remaining -= entry.info.size;
+        // OverlayFS rejects duplicate lower directories. Only the highest
+        // occurrence can affect the visible tree.
+        for (img.diff_ids[i + 1 ..]) |higher| {
+            if (std.mem.eql(u8, id, higher)) break;
+        } else if (!hidden) {
+            roots[count] = entry.root;
+            count += 1;
+            hidden = entry.info.whiteouts.opaque_root;
+            file_whiteouts = file_whiteouts or entry.info.whiteouts.files;
+            continue;
+        }
+        entry.root.close(io);
+    }
+    // One lease per container allows GC to check the surviving workload
+    // even if the runtime holding the lock is killed.
+    const leases = try store.dir.openDir(io, "leases", .{ .follow_symlinks = false });
+    defer leases.close(io);
+    const id = std.fs.path.basename(bundle);
+    var tmp = try leases.createFileAtomic(io, id, .{ .permissions = .fromMode(0o600) });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, try store.arena.print("{s}\n{s}", .{ img.digest, bundle }));
+    try tmp.link(io);
+    return .{
+        .dirs = roots[0..count],
+        .file_whiteouts = file_whiteouts,
+        .lease = try leases.openFile(io, id, .{ .lock = .shared, .follow_symlinks = false }),
+    };
+}
+
+fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, limit: usize) !Entry {
+    const io = store.io;
+    const arena = store.arena;
+    const key = id[7..]; // Image resolution validates SHA-256 syntax.
+    const proof = try arena.print("verified-{s}-{t}", .{ desc.digest[7..], try desc.compression() });
+    // Published trees never change. Readers can validate them concurrently.
+    // A writer must recheck after waiting for another process to publish.
+    var lock: ?Io.File = null;
+    defer if (lock) |file| file.close(io);
+    cache.access(io, try arena.print("{s}/{s}", .{ key, proof }), .{}) catch |err| {
+        if (err != error.FileNotFound) return err;
+        const name = try arena.print(".{s}.lock", .{key});
+        lock = try cache.createFile(io, name, .{ .truncate = false, .lock = .exclusive });
+    };
+
+    if (cache.openDir(io, key, .{ .follow_symlinks = false })) |dir| {
+        defer dir.close(io);
+        const cached = try openCached(store, dir, id, limit);
+        errdefer cached.root.close(io);
+
+        // Another compression of the same tar can share the tree, but only
+        // after verifying that this blob really expands to the claimed DiffID.
+        if (lock != null) dir.access(io, proof, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            const content = try layer.decode(store, desc, null, limit);
+            try content.check(id, cached.info.size);
+            try dir.writeFile(io, .{ .sub_path = proof, .data = "" });
+        };
+        return cached;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    // The lock is also held during recovery of an interrupted extraction.
+    if (lock == null) return error.InvalidLayerCache;
+    const stage = try arena.print(".{s}.partial", .{key});
+    try cache.deleteTree(io, stage);
+    try cache.createDir(io, stage, .fromMode(0o700));
+    errdefer cache.deleteTree(io, stage) catch {};
+    const dir = try cache.openDir(io, stage, .{});
+    defer dir.close(io);
+    try dir.createDir(io, "rootfs", .fromMode(0o755));
+    const root = try dir.openDir(io, "rootfs", .{ .iterate = true });
+    errdefer root.close(io);
+    const tar = try dir.createFile(io, "layer.tar", .{ .read = true, .exclusive = true });
+    defer tar.close(io);
+    try dir.deleteFile(io, "layer.tar");
+    const content = try layer.decode(store, desc, tar, limit);
+    try content.check(id, null);
+    const whiteouts = try layer.extract(io, root, tar);
+    const info = Info{
+        .diff_id = id,
+        .size = content.size,
+        .whiteouts = whiteouts,
+        .stamp = try stamp(io, root, arena, content.size, whiteouts),
+    };
+    try dir.writeFile(io, .{ .sub_path = "info.json", .data = try std.json.Stringify.valueAlloc(arena, info, .{}) });
+    try dir.writeFile(io, .{ .sub_path = proof, .data = "" });
+    try cache.renamePreserve(stage, cache, key, io);
+    return .{ .root = root, .info = info };
+}
+
+fn openCached(store: *image.Store, dir: Dir, id: Bytes, limit: usize) !Entry {
+    const io = store.io;
+    const data = dir.readFileAlloc(io, "info.json", store.arena, .limited(1024)) catch |err| switch (err) {
+        error.FileNotFound, error.StreamTooLong => return error.InvalidLayerCache,
+        else => return err,
+    };
+    const info = std.json.parseFromSliceLeaky(Info, store.arena, data, .{}) catch return error.InvalidLayerCache;
+    if (!std.mem.eql(u8, info.diff_id, id)) return error.InvalidLayerCache;
+    if (info.size > limit) return error.ContentTooLarge;
+    const root = dir.openDir(io, "rootfs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.InvalidLayerCache,
+        else => return err,
+    };
+    errdefer root.close(io);
+    if (try stamp(io, root, store.arena, info.size, info.whiteouts) != info.stamp) return error.InvalidLayerCache;
+    return .{ .root = root, .info = info };
+}
+
+// Detect local edits without re-reading every file. Exclude access times and
+// combine entries independently of the order returned by the filesystem.
+fn stamp(io: Io, root: Dir, allocator: std.mem.Allocator, size: usize, whiteouts: layer.Whiteouts) !u64 {
+    var result = std.hash.Wyhash.hash(size, &.{ @intFromBool(whiteouts.opaque_root), @intFromBool(whiteouts.files) });
+    result ^= entryStamp("", try root.stat(io));
+    var walker = try root.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+        result ^= entryStamp(entry.path, stat);
+    }
+    return result;
+}
+
+fn entryStamp(path: Bytes, stat: Io.File.Stat) u64 {
+    var h = std.hash.Wyhash.init(stat.inode);
+    h.update(path);
+    h.update(std.mem.asBytes(&stat.size));
+    h.update(std.mem.asBytes(&stat.permissions));
+    const ctime: i128 = stat.ctime.nanoseconds;
+    h.update(std.mem.asBytes(&ctime));
+    return h.final();
+}

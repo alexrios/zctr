@@ -1,0 +1,35 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const exe = b.addExecutable(.{
+        .name = "zctr",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(exe);
+
+    const unit = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/registry.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const tests = b.step("test", "Run offline unit and rootless integration tests");
+    tests.dependOn(&b.addRunArtifact(unit).step);
+    const smoke = b.addSystemCommand(&.{ "bash", "test.sh" });
+    smoke.addArtifactArg(exe);
+    tests.dependOn(&smoke.step);
+    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py" }) |path| {
+        const integration = b.addSystemCommand(&.{ "python3", path });
+        integration.addArtifactArg(exe);
+        tests.dependOn(&integration.step);
+    }
+
+    const alpine = b.addSystemCommand(&.{ "bash", "tests/alpine.sh" });
+    alpine.addArtifactArg(exe);
+    b.step("test-alpine", "Pull and run Alpine from Docker Hub").dependOn(&alpine.step);
+}
