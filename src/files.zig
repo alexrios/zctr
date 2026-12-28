@@ -102,3 +102,25 @@ pub fn chown(dir: Dir, name: Bytes, uid: u32, gid: u32) !void {
         else => return error.OwnershipChangeFailed,
     }
 }
+
+/// Pin the parent before writing a user-selected path. A symlink in an
+/// ancestor must not turn a copy or archive into an engine metadata update.
+pub fn outputParent(init: std.process.Init, path: Bytes, tree: bool) !Dir {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const name = std.fs.path.basename(path);
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidHostPath;
+    const dir = try Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .iterate = true });
+    errdefer dir.close(io);
+    const parent = try dir.realPathFileAlloc(io, ".", arena);
+    const dest = try std.fs.path.join(arena, &.{ parent, name });
+    for ([_]Bytes{ try @import("image.zig").cachePath(init), try base(init, .config), try base(init, .data), try base(init, .runtime) }) |root| {
+        const protected = Dir.cwd().realPathFileAlloc(io, root, arena) catch |err| switch (err) {
+            error.FileNotFound => root,
+            else => return err,
+        };
+        if (std.mem.eql(u8, dest, protected) or std.mem.startsWith(u8, dest, try arena.print("{s}/", .{protected})) or
+            (tree and std.mem.startsWith(u8, protected, try arena.print("{s}/", .{dest})))) return error.EngineStorageWriteForbidden;
+    }
+    return dir;
+}

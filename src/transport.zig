@@ -195,18 +195,21 @@ fn write(init: std.process.Init, name: Bytes, path: Bytes, format: Format, targe
     store.target = target;
     const img = try store.resolve();
     const display = try store.client.?.ref.canonical(store.arena);
+    const parent = if (eq(path, "-")) null else try files.outputParent(init, path, false);
+    defer if (parent) |dir| dir.close(io);
+    const dest_name = std.fs.path.basename(path);
     if (format == .@"oci-dir") {
         if (eq(path, "-")) return error.OutputDirectoryRequired;
-        const stage = try store.arena.print("{s}.partial-{s}", .{ mem.trimEnd(u8, path, "/"), try files.nonce(init) });
-        try Dir.cwd().createDir(io, stage, .fromMode(0o700));
-        errdefer Dir.cwd().deleteTree(io, stage) catch {};
-        const dir = try Dir.cwd().openDir(io, stage, .{ .follow_symlinks = false });
+        const stage = try store.arena.print("{s}.partial-{s}", .{ dest_name, try files.nonce(init) });
+        try parent.?.createDir(io, stage, .fromMode(0o700));
+        errdefer parent.?.deleteTree(io, stage) catch {};
+        const dir = try parent.?.openDir(io, stage, .{ .follow_symlinks = false });
         defer dir.close(io);
         try (Output{ .io = io, .dir = dir }).emit(&store, img, display, false);
-        try Dir.cwd().renamePreserve(stage, .cwd(), path, io);
+        try parent.?.renamePreserve(stage, parent.?, dest_name, io);
         return 0;
     }
-    var dest = if (eq(path, "-")) null else try Dir.cwd().createFileAtomic(io, path, .{ .permissions = .fromMode(0o600), .replace = true });
+    var dest = if (parent == null) null else try parent.?.createFileAtomic(io, dest_name, .{ .permissions = .fromMode(0o600), .replace = true });
     defer if (dest) |*file| file.deinit(io);
     const output = if (dest) |file| file.file else Io.File.stdout();
     if (try output.isTty(io)) return error.RefuseBinaryTerminal;

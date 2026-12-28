@@ -364,6 +364,22 @@ pub fn lookup(self: *Runtime, target: Bytes) !Entry {
     return self.lookupLocked(target);
 }
 
+// A root opened by cp, commit or mount must outlive its users. Startup
+// and removal check this lock under the same directory guard.
+pub fn filesystem(self: *Runtime, id: Bytes) !Io.File {
+    if (!validId(id)) return error.InvalidBundle;
+    const path = try self.arena.print("{s}/filesystem.lock", .{id});
+    return self.data.createFile(self.init.io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .permissions = .fromMode(0o600),
+    }) catch |err| switch (err) {
+        error.WouldBlock => error.FilesystemBusy,
+        else => err,
+    };
+}
+
 pub fn claim(self: *Runtime, target: Bytes) !Bundle {
     const io = self.init.io;
     const lock = try self.guard();
@@ -376,6 +392,8 @@ pub fn claim(self: *Runtime, target: Bytes) !Bundle {
     };
     const dir = try self.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
     errdefer dir.close(io);
+    const fs = try self.filesystem(entry.id);
+    defer fs.close(io);
     const live = try self.lockContainer(entry.id);
     errdefer live.close(io);
     const path = try std.fs.path.join(self.arena, &.{ self.path, entry.id });
@@ -452,6 +470,11 @@ fn erase(self: *Runtime, id: Bytes, info: Info) !void {
     const io = self.init.io;
     const dir = try self.dir.openDir(io, id, .{ .follow_symlinks = false });
     defer dir.close(io);
+    const held = self.filesystem(id) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (held) |file| file.close(io);
     try @import("cgroups.zig").cleanup(self.init, dir, id);
     const fs_path = try self.arena.print("{s}/fs", .{id});
     if (self.data.access(io, fs_path, .{})) |_| {

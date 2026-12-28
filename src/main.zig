@@ -22,6 +22,12 @@ const usage =
     \\       zctr save [-o PATH] [--format oci|oci-dir|docker] IMAGE
     \\       zctr load [-i PATH] [--name IMAGE]
     \\       zctr import TAR IMAGE
+    \\       zctr export [-o TAR] CONTAINER
+    \\       zctr cp [-a] HOST_PATH CONTAINER:PATH  (or reverse)
+    \\       zctr diff [--json] CONTAINER
+    \\       zctr commit CONTAINER [IMAGE]
+    \\       zctr mount [--timeout SECONDS] CONTAINER
+    \\       zctr unmount CONTAINER
     \\       zctr images
     \\       zctr rmi IMAGE
     \\       zctr gc [--dry-run]
@@ -87,6 +93,8 @@ fn run(init: std.process.Init) !u8 {
     const params = try arena.alloc(Bytes, args.len - 2);
     for (params, args[2..]) |*out, in| out.* = in;
     const cmd = args[1];
+    if (eq(cmd, "__fs")) return @import("filesystem.zig").internal(init, params);
+    if (eq(cmd, "cp") or eq(cmd, "mount") or eq(cmd, "unmount") or eq(cmd, "diff") or eq(cmd, "commit") or eq(cmd, "export")) return @import("filesystem.zig").run(init, cmd, params);
     if (eq(cmd, "save") or eq(cmd, "load") or eq(cmd, "import")) return @import("transport.zig").run(init, cmd, params);
     if (eq(cmd, "login") or eq(cmd, "logout")) return @import("auth.zig").run(init, params, eq(cmd, "login"));
     if (eq(cmd, "attach") and params.len == 1) return @import("attach.zig").run(init, params[0]);

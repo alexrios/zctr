@@ -1,0 +1,56 @@
+# Working with a container filesystem
+
+Use an image-backed container. Directories supplied through `--rootfs` stay
+under host control and do not support these commands.
+
+```sh
+zctr create --name demo alpine sh -c 'echo changed >/etc/example'
+zctr cp ./input.txt demo:/tmp/input.txt
+zctr start -a demo
+zctr diff demo
+zctr cp demo:/etc/example ./output.txt
+zctr commit demo local/demo:changed
+zctr export -o demo.tar demo
+zctr import demo.tar local/demo:flat
+zctr rm demo
+```
+
+- `cp [-a]` takes one host path and one `CONTAINER:PATH`. Paths inside the
+  container start at its root. Existing directories receive the basename.
+  Parent directories must exist. A regular file is replaced atomically.
+  Directory copies can be partial on error. Permissions omit special bits.
+  Use `-a` to request mapped ownership. Unsupported IDs may fail.
+- A live copy requires access to the verified process root. Stop the
+  container first if the kernel denies access. Copies do not follow
+  links, accept absolute or parent-relative link targets, or descend into
+  live mounts. Use `exec` to read a mounted volume. A stopped view contains
+  the image and private changes only.
+- `diff [--json]` lists additions (A), copy-ups (C) and deletions (D).
+  Metadata changes and ownership initialization can also cause copy-ups.
+  JSON mode writes one record per change.
+- `commit CONTAINER [IMAGE]` writes the private changes as a new OCI layer.
+  The default tag is `local/snapshot:<short-id>`. The image inherits the
+  original image configuration. Runtime environment overrides and mounted
+  volumes are excluded. Files written by applications can contain secrets.
+  Inspect changes before distributing a snapshot.
+- `export [-o FILE]` flattens the merged tree into a tar stream without
+  the image configuration. `save` preserves the image and its layers.
+  Snapshots preserve supported user attributes and hard links, strip
+  setuid and setgid, and normalize modification times. Unsupported types
+  and reserved OCI whiteout names fail the operation.
+
+Stop the container before diff, commit, export or mount. These operations
+take an exclusive filesystem lock. A mount blocks start and removal until
+released. The returned path goes through a short-lived process in a
+private mount namespace. Treat links inside it as untrusted host paths.
+Avoid following links or running programs from an untrusted tree.
+
+```sh
+root=$(zctr mount --timeout 60 demo)
+ls -la "$root"
+zctr unmount demo
+```
+
+The timeout defaults to 900 seconds and accepts 1 to 86400 seconds.
+Changes through a writable mount persist. A read-only container has a
+read-only view. No mount is installed in the host mount namespace.

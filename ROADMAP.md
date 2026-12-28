@@ -17,7 +17,7 @@ and needs more testing. Blocked identifies a missing prerequisite.
 | 9. Distribution | Verified | Round-trip OCI and Docker archives, select platforms, tag, inspect, transfer and deduplicate against a disposable authenticated registry. | Real loopback registry, synthetic login, repeated push with zero new blobs and cold pull passed. Verified helper protocol, six bearer grants, 196608 resumed bytes and foreign arm64 selection. Skopeo 1.13.3 read the OCI directory and both tar formats. Single-image archives only. |
 | 10. Operations | Pending | Check health and backoff, explicit stop semantics, history, system reporting, cleanup and opt-in user units. | Health, restart and operational commands |
 | 11. Logs | Verified | Verify stream metadata, filters, retention, concurrent followers, lost records and compatibility under rotation. | tests/lifecycle.py verified line tails, time bounds, stderr selection, JSON, binary encoding, disabled capture, rotation, legacy replay, multiple readers and skipped-byte reports. |
-| 12. Filesystems | Pending | Copy both ways, inspect changes and mounts, commit an image and compare immutable source trees. | Filesystem utilities |
+| 12. Filesystems | Verified | Copy both ways, inspect changes and mounts, commit an image and compare immutable source trees. | tests/filesystem.py covers live and stopped cp, mount expiry and exclusion, read-only views, immutable base data, opaque directories, deletions, hard links, xattrs, deterministic commit and flat export. Also verified Alpine with single and subordinate mappings. |
 | 13. Named networks | Pending | Test membership, aliases, service discovery, separation, connect, disconnect and collection. | Named networks |
 | 14. Builds | Pending | Build a multi-stage context, run the image, reproduce the metadata and check cache hits, invalidation and pruning. | Builder |
 | 15. Compose | Pending | Start an app with PostgreSQL and Redis, check discovery, health ordering, persistence, project ownership and teardown. | Compose subset |
@@ -29,6 +29,20 @@ The implementation starts with persistence and process ownership because
 restart, attach, network cleanup and filesystem utilities share those contracts.
 Builds follow verified image import and snapshotting. Compose follows single
 service orchestration and network tests.
+
+## Backlog after the initial release
+
+Start this work only after completing milestones 1–18, including release.
+Aim for functional parity with [Buildah](https://github.com/containers/buildah)
+and [Skopeo](https://github.com/containers/skopeo). For each tool, pin a
+reference version and map its workflows to zctr commands and acceptance
+tests. Reuse the coverage from distribution, filesystems and builds
+(milestones 9, 12 and 14). Track remaining gaps until verified.
+
+| Milestone | Status | Acceptance test |
+| --- | --- | --- |
+| 19. Buildah image builds | Pending | Build from scratch and from a base image, both with a Containerfile and through scripted working-container operations. Mount, copy files, run commands, configure metadata, commit and publish OCI and Docker images. Compare files, ownership, configuration and runtime behavior with Buildah. Verify multi-platform manifests and cleanup after failure. |
+| 20. Skopeo image operations | Pending | Inspect remote manifests and list tags without downloading layers. Copy and sync multi-platform images between disposable registries, OCI layouts and archives. Compare results with Skopeo, verify digest preservation and format conversion, test signing and trust-policy rejection, and confirm remote deletion affects only the selected image. |
 
 ## Baseline
 

@@ -12,11 +12,14 @@ io: Io,
 preserve: bool,
 bytes: u64 = 16 * 1024 * 1024 * 1024,
 entries: usize = 500000,
+source_mount: ?u64 = null,
+dest_mount: ?u64 = null,
+safe_links: bool = false,
 
 pub fn stat(dir: Dir, name: Bytes) !linux.Statx {
     const z = try std.posix.toPosixPath(name);
     var st: linux.Statx = undefined;
-    const rc = linux.statx(dir.handle, &z, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .TYPE = true, .UID = true, .GID = true, .INO = true, .SIZE = true, .MNT_ID = true }, &st);
+    const rc = linux.statx(dir.handle, &z, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .TYPE = true, .UID = true, .GID = true, .INO = true, .SIZE = true, .MNT_ID = true, .NLINK = true }, &st);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
         .NOENT => return error.FileNotFound,
@@ -47,6 +50,14 @@ pub fn copy(self: *Tree, source: Dir, src: Bytes, dest: Dir, name: Bytes, depth:
     }
     const io = self.io;
     const st = try stat(source, src);
+    if (self.source_mount) |mnt| if (!st.mask.MNT_ID or st.mnt_id != mnt) return error.MountedPath;
+    if (self.dest_mount) |mnt| {
+        const out = try stat(dest, ".");
+        if (!out.mask.MNT_ID or out.mnt_id != mnt) return error.MountedPath;
+        if (stat(dest, name)) |prev| {
+            if (!prev.mask.MNT_ID or prev.mnt_id != mnt) return error.MountedPath;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
     const permissions: Io.File.Permissions = .fromMode(st.mode & 0o777);
     switch (st.mode & 0o170000) {
         0o100000 => {
@@ -75,7 +86,9 @@ pub fn copy(self: *Tree, source: Dir, src: Bytes, dest: Dir, name: Bytes, depth:
             dest.createDir(io, name, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
             const to = try dest.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
             defer to.close(io);
-            if (same(st, try stat(to, "."))) return error.RecursiveCopy;
+            const dst = try stat(to, ".");
+            if (same(st, dst)) return error.RecursiveCopy;
+            if (self.dest_mount) |mnt| if (!dst.mask.MNT_ID or dst.mnt_id != mnt) return error.MountedPath;
             try self.directory(from, to, depth + 1);
             if (self.preserve) try to.setOwner(io, st.uid, st.gid);
             try to.setPermissions(io, permissions);
@@ -83,6 +96,11 @@ pub fn copy(self: *Tree, source: Dir, src: Bytes, dest: Dir, name: Bytes, depth:
         0o120000 => {
             var buf: [Dir.max_path_bytes]u8 = undefined;
             const n = try source.readLink(io, src, &buf);
+            if (self.safe_links) {
+                if (std.fs.path.isAbsolute(buf[0..n])) return error.UnsafeLinkTarget;
+                var parts = std.mem.splitScalar(u8, buf[0..n], '/');
+                while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.UnsafeLinkTarget;
+            }
             try dest.symLink(io, buf[0..n], name, .{});
             if (self.preserve) try files.chown(dest, name, st.uid, st.gid);
         },
