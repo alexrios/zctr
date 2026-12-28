@@ -16,3 +16,7 @@ run = "zig fmt --check build.zig src"
 [tasks.test-workloads]
 depends = ["build"]
 run = "python3 tests/workloads.py zig-out/bin/zctr"
+
+[tasks.test-registry]
+depends = ["build"]
+run = "python3 tests/registry.py zig-out/bin/zctr"

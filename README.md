@@ -4,7 +4,7 @@
 in Zig. Use trusted images and disposable data. The CLI and storage formats
 can still change.
 
-zctr pulls public OCI images, checks digests and runs containers through
+zctr pulls and pushes OCI images, checks digests and runs containers through
 crun with shared read-only layers, persistent OverlayFS writes, volumes,
 interactive terminals, pasta networking, cgroup limits and bounded logs.
 
@@ -21,7 +21,7 @@ the installed newuidmap and newgidmap helpers.
 ## Still to cover
 
 - Named networks and further isolation and recovery testing
-- Private registries, image transfer, builds and Compose
+- Native builds and Compose
 - Health checks, restart policies and filesystem tools
 - Cross-architecture testing, benchmarks and release packaging
 
@@ -37,4 +37,4 @@ zctr rejects UID 0. It checks runtime identity before sending signals and
 never falls back to privileged execution. Digests check content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[Usage](docs/usage.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[Usage](docs/usage.md) · [Images](docs/images.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)

@@ -34,14 +34,25 @@ pub fn check(self: Content, digest: []const u8, size: ?usize) !void {
 
 /// Hashes the stream and optionally saves it, with bounded memory and disk use.
 pub fn copy(io: std.Io, reader: *std.Io.Reader, dest: ?std.Io.File, limit: usize) !Content {
+    return resumeCopy(io, reader, dest, limit, 0);
+}
+
+pub fn resumeCopy(io: std.Io, reader: *std.Io.Reader, dest: ?std.Io.File, limit: usize, prefix: usize) !Content {
     var buf: [64 * 1024]u8 = undefined;
     var sha = Sha256.init(.{});
     var size: usize = 0;
+    if (prefix > limit) return error.ContentTooLarge;
+    while (size < prefix) {
+        const slice = buf[0..@min(prefix - size, buf.len)];
+        if (try dest.?.readPositionalAll(io, slice, size) != slice.len) return error.SizeMismatch;
+        sha.update(slice);
+        size += slice.len;
+    }
     while (true) {
         const n = try reader.readSliceShort(&buf);
         if (n > limit - size) return error.ContentTooLarge;
         sha.update(buf[0..n]);
-        if (dest) |file| try file.writeStreamingAll(io, buf[0..n]);
+        if (dest) |file| try file.writePositionalAll(io, buf[0..n], size);
         size += n;
         if (n < buf.len) break;
     }

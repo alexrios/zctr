@@ -1,4 +1,5 @@
 const std = @import("std");
+const auth_store = @import("auth.zig");
 const Content = @import("content.zig");
 const mem = std.mem;
 const ascii = std.ascii;
@@ -64,17 +65,102 @@ pub const Client = struct {
     http: std.http.Client,
     ref: Reference,
     authorization: ?Bytes = null,
+    credentials: ?Bytes = null,
+    cfg: auth_store.Config,
+    process: std.process.Init,
+
+    pub fn init(process: std.process.Init, ref: Reference, cfg: auth_store.Config) Client {
+        return .{ .process = process, .arena = process.arena.allocator(), .ref = ref, .cfg = cfg, .http = .{ .allocator = process.gpa, .io = process.io, .read_buffer_size = 32768 } };
+    }
+
+    fn authenticate(self: *Client, challenge: Bytes, scope: enum { login, pull, push }) !Bytes {
+        if (self.credentials == null) self.credentials = try auth_store.basic(self.process, self.cfg);
+        if (ascii.startsWithIgnoreCase(challenge, "Basic ")) return self.credentials orelse error.RegistryLoginRequired;
+        const repo = if (scope == .login) "" else self.ref.repository;
+        const url = try tokenScope(self.arena, challenge, repo, scope == .push);
+        const uri = try std.Uri.parse(url);
+        const local = try self.cfg.matches(self.arena, uri);
+        if (!local) try requireHttps(uri);
+        if (!local and self.credentials != null) {
+            const host = self.cfg.token_host orelse if (mem.eql(u8, self.cfg.host, "registry-1.docker.io")) "auth.docker.io" else return error.UntrustedTokenService;
+            const service = auth_store.Config{ .host = host };
+            if (!try service.matches(self.arena, uri)) return error.UntrustedTokenService;
+        }
+        return self.bearer(uri);
+    }
+
+    pub fn ping(self: *Client) !void {
+        const uri = try std.Uri.parse(try self.arena.print("{s}/v2/", .{try self.cfg.url(self.arena)}));
+        const result = try self.request(.GET, uri, null, "", true);
+        if (result.status != .ok) return error.RegistryLoginFailed;
+    }
+
+    pub const Body = union(enum) {
+        data: Bytes,
+        blob: struct { file: std.Io.File, size: u64 },
+    };
+    pub const Reply = struct { status: std.http.Status, location: ?Bytes, digest: ?Bytes };
+
+    pub fn request(self: *Client, method: std.http.Method, uri: std.Uri, body: ?Body, mime: Bytes, login: bool) !Reply {
+        if (!try self.cfg.matches(self.arena, uri)) return error.RegistryOriginMismatch;
+        var challenged = false;
+        while (true) {
+            var req = try self.http.request(method, uri, .{
+                .redirect_behavior = .unhandled,
+                .headers = .{
+                    .authorization = if (self.authorization) |v| .{ .override = v } else .omit,
+                    .accept_encoding = .omit,
+                    .content_type = if (mime.len == 0) .omit else .{ .override = mime },
+                },
+            });
+            defer req.deinit();
+            if (body) |b| {
+                const len = switch (b) {
+                    .data => |v| v.len,
+                    .blob => |v| v.size,
+                };
+                req.transfer_encoding = .{ .content_length = len };
+                var buf: [65536]u8 = undefined;
+                var writer = try req.sendBodyUnflushed(&buf);
+                switch (b) {
+                    .data => |v| try writer.writer.writeAll(v),
+                    .blob => |v| {
+                        var reader = v.file.reader(self.http.io, &.{});
+                        if (try writer.writer.sendFileAll(&reader, .limited(v.size)) != v.size) return error.SizeMismatch;
+                    },
+                }
+                try writer.end();
+                try req.connection.?.flush();
+            } else try req.sendBodiless();
+            const response = try req.receiveHead(&.{});
+            const head = response.head;
+            if (head.status == .unauthorized) {
+                if (challenged) return error.RegistryUnauthorized;
+                const challenge = header(head, "www-authenticate") orelse return error.MissingAuthChallenge;
+                self.authorization = try self.authenticate(challenge, if (login) .login else .push);
+                challenged = true;
+                continue;
+            }
+            return .{
+                .status = head.status,
+                .location = if (head.location) |v| try self.arena.dupe(u8, v) else null,
+                .digest = if (header(head, "docker-content-digest")) |v| try self.arena.dupe(u8, v) else null,
+            };
+        }
+    }
 
     pub const Kind = enum { manifests, blobs };
     pub const Result = struct { data: Bytes, content: Content };
 
     pub fn get(self: *Client, kind: Kind, key: Bytes, file: ?std.Io.File, limit: usize) !Result {
-        const url = try self.arena.print("https://{s}/v2/{s}/{t}/{s}", .{ self.ref.host, self.ref.repository, kind, key });
+        const url = try self.arena.print("{s}/v2/{s}/{t}/{s}", .{ try self.cfg.url(self.arena), self.ref.repository, kind, key });
         var uri = try std.Uri.parse(url);
         var challenged = false;
         var redirects: usize = 0;
+        const existing: usize = if (file) |dest| @intCast(try dest.length(self.http.io)) else 0;
+        const range = try self.arena.print("bytes={d}-", .{existing});
         while (true) {
-            try requireHttps(uri);
+            if (!try self.cfg.matches(self.arena, uri)) try requireHttps(uri);
             const auth = if (redirects == 0) self.authorization else null;
             var req = try self.http.request(.GET, uri, .{
                 .redirect_behavior = .unhandled,
@@ -82,18 +168,28 @@ pub const Client = struct {
                     .authorization = if (auth) |v| .{ .override = v } else .omit,
                     .accept_encoding = .omit,
                 },
-                .extra_headers = if (kind == .manifests) &.{.{ .name = "Accept", .value = accept }} else &.{},
+                .extra_headers = if (kind == .manifests) &.{.{ .name = "Accept", .value = accept }} else if (existing != 0) &.{.{ .name = "Range", .value = range }} else &.{},
             });
             defer req.deinit();
             try req.sendBodiless();
             var response = try req.receiveHead(&.{});
             const head = response.head;
             switch (head.status) {
-                .ok => {},
+                .ok => if (existing != 0) try file.?.setLength(self.http.io, 0),
+                .partial_content => {
+                    if (existing == 0 or existing >= limit) return error.InvalidRegistryRange;
+                    const value = header(head, "content-range") orelse return error.InvalidRegistryRange;
+                    const required = try self.arena.print("bytes {d}-{d}/{d}", .{ existing, limit - 1, limit });
+                    if (!mem.eql(u8, value, required)) return error.InvalidRegistryRange;
+                },
+                .range_not_satisfiable => {
+                    if (file) |dest| try dest.setLength(self.http.io, 0);
+                    return error.InvalidRegistryRange;
+                },
                 .unauthorized => {
                     if (challenged or redirects != 0) return error.RegistryUnauthorized;
                     const challenge = header(head, "www-authenticate") orelse return error.MissingAuthChallenge;
-                    self.authorization = try self.bearer(challenge);
+                    self.authorization = try self.authenticate(challenge, .pull);
                     challenged = true;
                     continue;
                 },
@@ -118,7 +214,7 @@ pub const Client = struct {
             var transfer: [8192]u8 = undefined;
             const body = response.reader(&transfer);
             var data: Bytes = "";
-            const content = if (file) |dest| try Content.copy(self.http.io, body, dest, limit) else blk: {
+            const content = if (file) |dest| try Content.resumeCopy(self.http.io, body, dest, limit, if (head.status == .partial_content) existing else 0) else blk: {
                 data = try body.allocRemaining(self.arena, .limited(limit));
                 break :blk Content{ .size = data.len, .digest = Content.hash(data) };
             };
@@ -127,11 +223,11 @@ pub const Client = struct {
         }
     }
 
-    fn bearer(self: *Client, challenge: Bytes) !Bytes {
-        const url = try tokenUrl(self.arena, challenge, self.ref.repository);
-        const uri = try std.Uri.parse(url);
-        try requireHttps(uri);
-        var req = try self.http.request(.GET, uri, .{ .redirect_behavior = .not_allowed, .headers = .{ .accept_encoding = .omit } });
+    fn bearer(self: *Client, uri: std.Uri) !Bytes {
+        var req = try self.http.request(.GET, uri, .{ .redirect_behavior = .not_allowed, .headers = .{
+            .authorization = if (self.credentials) |v| .{ .override = v } else .omit,
+            .accept_encoding = .omit,
+        } });
         defer req.deinit();
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
@@ -158,7 +254,7 @@ fn requireHttps(uri: std.Uri) !void {
         return error.HttpsRequired;
 }
 
-fn tokenUrl(arena: Allocator, challenge: Bytes, repository: Bytes) !Bytes {
+fn tokenScope(arena: Allocator, challenge: Bytes, repository: Bytes, push: bool) !Bytes {
     if (!ascii.startsWithIgnoreCase(challenge, "Bearer ")) return error.UnsupportedRegistryAuth;
     var realm: ?Bytes = null;
     var service: Bytes = "";
@@ -172,8 +268,9 @@ fn tokenUrl(arena: Allocator, challenge: Bytes, repository: Bytes) !Bytes {
     const endpoint = realm orelse return error.MissingTokenRealm;
     const sep: u8 = if (mem.findScalar(u8, endpoint, '?') == null) '?' else '&';
     const component = std.Uri.Component{ .raw = service };
-    return arena.print("{s}{c}service={f}&scope=repository:{s}:pull", .{
-        endpoint, sep, std.fmt.alt(component, .formatEscaped), repository,
+    if (repository.len == 0) return arena.print("{s}{c}service={f}", .{ endpoint, sep, std.fmt.alt(component, .formatEscaped) });
+    return arena.print("{s}{c}service={f}&scope=repository:{s}:{s}", .{
+        endpoint, sep, std.fmt.alt(component, .formatEscaped), repository, if (push) @as(Bytes, "pull,push") else "pull",
     });
 }
 
@@ -209,7 +306,7 @@ test "invalid references fail before contacting a registry" {
 
 test "authentication asks only for pull access and requires HTTPS" {
     const t = std.testing;
-    const url = try tokenUrl(t.allocator, "Bearer realm=\"https://auth.example.org/token\", service=\"a&b\",scope=\"repository:other:push,pull\"", "library/alpine");
+    const url = try tokenScope(t.allocator, "Bearer realm=\"https://auth.example.org/token\", service=\"a&b\",scope=\"repository:other:push,pull\"", "library/alpine", false);
     defer t.allocator.free(url);
     try t.expectEqualStrings("https://auth.example.org/token?service=a%26b&scope=repository:library/alpine:pull", url);
     try t.expectError(error.HttpsRequired, requireHttps(try std.Uri.parse("http://example.org/layer")));

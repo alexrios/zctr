@@ -1,0 +1,343 @@
+//! Save and load a single selected OCI image or Docker archive. Archive
+//! paths are keys only. The loader never creates paths named by tar records.
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const Bytes = []const u8;
+const mem = std.mem;
+const image = @import("image.zig");
+const Store = image.Store;
+const Descriptor = image.Descriptor;
+const Reference = @import("registry.zig").Reference;
+const Content = @import("content.zig");
+const Options = @import("options.zig");
+const eq = Options.eq;
+const files = @import("files.zig");
+const layer = @import("layer.zig");
+const Archive = @import("archive.zig");
+
+const config_mime = "application/vnd.oci.image.config.v1+json";
+const layer_mime = "application/vnd.oci.image.layer.v1.tar";
+const manifest_mime = "application/vnd.oci.image.manifest.v1+json";
+const layout = "{\"imageLayoutVersion\":\"1.0.0\"}\n";
+const max_tar = 1100 * 1024 * 1024;
+const Format = enum { oci, docker, @"oci-dir" };
+const Docker = struct { Config: Bytes, RepoTags: ?[]const Bytes = null, Layers: []const Bytes };
+
+pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
+    const save = eq(cmd, "save");
+    const importing = eq(cmd, "import");
+    var path: ?Bytes = null;
+    var name: ?Bytes = null;
+    var platform: ?image.Platform = null;
+    var format: Format = .oci;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (try Options.value(args, &i, "--platform")) |v| {
+            platform = try image.Platform.parse(v);
+        } else if (try Options.value(args, &i, "--output") orelse try Options.value(args, &i, "-o")) |v| {
+            if (!save or path != null) return error.Usage;
+            path = v;
+        } else if (try Options.value(args, &i, "--input") orelse try Options.value(args, &i, "-i")) |v| {
+            if (save or path != null) return error.Usage;
+            path = v;
+        } else if (try Options.value(args, &i, "--format")) |v| {
+            if (!save) return error.Usage;
+            format = std.meta.stringToEnum(Format, v) orelse return error.InvalidImageFormat;
+        } else if (try Options.value(args, &i, "--name")) |v| {
+            if (save or name != null) return error.Usage;
+            name = v;
+        } else if (mem.startsWith(u8, a, "-") and !eq(a, "-")) return error.Usage else if (!save and path == null) {
+            path = a;
+        } else if (name == null) {
+            name = a;
+        } else return error.Usage;
+    }
+    if (save) return write(init, name orelse return error.Usage, path orelse "-", format, platform);
+    if (importing and name == null) return error.Usage;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var store = try Store.open(init, "local", .never);
+    defer store.close();
+    store.target = platform;
+    var source = Input{ .store = &store };
+    defer if (source.dir) |d| d.close(io);
+    const filename = path orelse "-";
+    const dir = !eq(filename, "-") and (try Dir.cwd().statFile(io, filename, .{ .follow_symlinks = false })).kind == .directory;
+    var img: image.Image = undefined;
+    if (dir) {
+        if (importing) return error.ExpectedTarFile;
+        source.dir = try Dir.cwd().openDir(io, filename, .{ .follow_symlinks = false });
+    } else {
+        const file = try inputFile(&store, filename);
+        defer file.close(io);
+        if (importing) {
+            const desc = try store.putFile(try media(file, io), file, image.max_compressed);
+            const diff = try layer.decode(&store, desc, null, 1024 * 1024 * 1024);
+            const target = platform orelse image.Platform{};
+            img = try store.assemble(.{
+                .os = "linux",
+                .architecture = target.architecture,
+                .variant = target.variant,
+                .config = .{ .Cmd = &.{"/bin/sh"}, .Env = &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"} },
+                .history = &.{.{ .created_by = "zctr import" }},
+                .rootfs = .{ .type = "layers", .diff_ids = &.{&diff.digest} },
+            }, &.{desc});
+        } else try source.readArchive(file);
+    }
+    if (!importing) img = try source.load(&name);
+    const ref = try Reference.parse(arena, name orelse return error.ImageNameRequired);
+    try @import("unpacked.zig").verify(&store, img);
+    try store.tag(ref, img.digest);
+    return files.stdout(init, "{s}\t{s}\n", .{ try ref.canonical(arena), img.digest });
+}
+
+fn inputFile(store: *Store, filename: Bytes) !Io.File {
+    if (!eq(filename, "-")) {
+        const file = try Dir.cwd().openFile(store.io, filename, .{ .follow_symlinks = false });
+        errdefer file.close(store.io);
+        const st = try file.stat(store.io);
+        if (st.kind != .file or st.size > max_tar) return error.ExpectedTarFile;
+        return file;
+    }
+    const file = try store.temporary();
+    errdefer file.close(store.io);
+    var buf: [65536]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(store.io, &buf);
+    _ = try Content.copy(store.io, &reader.interface, file, max_tar);
+    return file;
+}
+
+fn media(file: Io.File, io: Io) !Bytes {
+    var buf: [4]u8 = undefined;
+    if (try file.readPositionalAll(io, &buf, 0) < 4) return error.InvalidArchive;
+    if (mem.eql(u8, buf[0..2], "\x1f\x8b")) return layer_mime ++ "+gzip";
+    if (mem.eql(u8, &buf, "\x28\xb5\x2f\xfd")) return layer_mime ++ "+zstd";
+    return layer_mime;
+}
+
+const Output = struct {
+    io: Io,
+    dir: ?Dir = null,
+    tar: ?*std.tar.Writer = null,
+
+    fn bytes(out: Output, path: Bytes, data: Bytes) !void {
+        if (out.dir) |dir| return files.atomic(out.io, dir, path, data);
+        try out.tar.?.writeFileBytes(path, data, .{ .mode = 0o600 });
+    }
+
+    fn file(out: Output, path: Bytes, src: Io.File) !void {
+        var reader = src.reader(out.io, &.{});
+        if (out.dir) |dir| {
+            const target = try dir.createFile(out.io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            defer target.close(out.io);
+            var buf: [16384]u8 = undefined;
+            var writer = target.writer(out.io, &buf);
+            const size = try reader.getSize();
+            if (try writer.interface.sendFileAll(&reader, .limited(size)) != size) return error.SizeMismatch;
+            try writer.interface.flush();
+        } else try out.tar.?.writeFile(path, &reader, 0);
+    }
+
+    fn emit(out: Output, store: *Store, img: image.Image, name: Bytes, docker: bool) !void {
+        const arena = store.arena;
+        const manifest = try store.metadata(.manifests, img.manifest_digest, null);
+        const doc = try store.document(manifest);
+        const config_path = try store.blobPath(img.config_digest);
+        const config_file = try store.dir.openFile(out.io, config_path, .{ .follow_symlinks = false });
+        defer config_file.close(out.io);
+        var seen = std.StringHashMap(void).init(arena);
+        if (docker) {
+            const cfg = try arena.print("{s}.json", .{img.config_digest[7..]});
+            try out.file(cfg, config_file);
+            const names = try arena.alloc(Bytes, img.layers.len);
+            var remaining: usize = 1024 * 1024 * 1024;
+            for (img.layers, img.diff_ids, names) |desc, diff, *path| {
+                path.* = try arena.print("{s}/layer.tar", .{diff[7..]});
+                if ((try seen.getOrPut(diff)).found_existing) continue;
+                const tar = try store.temporary();
+                defer tar.close(out.io);
+                const data = try layer.decode(store, desc, tar, remaining);
+                try data.check(diff, null);
+                remaining -= data.size;
+                try out.file(path.*, tar);
+            }
+            const contents = [_]Docker{.{ .Config = cfg, .Layers = names, .RepoTags = &.{name} }};
+            return out.bytes("manifest.json", try std.json.Stringify.valueAlloc(arena, contents, .{}));
+        }
+        if (out.dir) |d| try d.createDirPath(out.io, "blobs/sha256");
+        try out.bytes("oci-layout", layout);
+        const index = .{ .schemaVersion = @as(u8, 2), .mediaType = "application/vnd.oci.image.index.v1+json", .manifests = .{.{
+            .mediaType = doc.mediaType orelse manifest_mime,
+            .digest = img.manifest_digest,
+            .size = manifest.len,
+            .platform = img.platform,
+            .annotations = .{ .@"org.opencontainers.image.ref.name" = name },
+        }} };
+        try out.bytes("index.json", try std.json.Stringify.valueAlloc(arena, index, .{ .emit_null_optional_fields = false }));
+        try out.bytes(try store.blobPath(img.manifest_digest), manifest);
+        try out.file(config_path, config_file);
+        for (img.layers) |desc| {
+            if ((try seen.getOrPut(desc.digest)).found_existing) continue;
+            const path = try store.blobPath(desc.digest);
+            const file_obj = try store.dir.openFile(out.io, path, .{ .follow_symlinks = false });
+            defer file_obj.close(out.io);
+            try out.file(path, file_obj);
+        }
+    }
+};
+
+fn write(init: std.process.Init, name: Bytes, path: Bytes, format: Format, target: ?image.Platform) !u8 {
+    const io = init.io;
+    var store = try @import("distribution.zig").local(init, name);
+    defer store.close();
+    store.target = target;
+    const img = try store.resolve();
+    const display = try store.client.?.ref.canonical(store.arena);
+    if (format == .@"oci-dir") {
+        if (eq(path, "-")) return error.OutputDirectoryRequired;
+        const stage = try store.arena.print("{s}.partial-{s}", .{ mem.trimEnd(u8, path, "/"), try files.nonce(init) });
+        try Dir.cwd().createDir(io, stage, .fromMode(0o700));
+        errdefer Dir.cwd().deleteTree(io, stage) catch {};
+        const dir = try Dir.cwd().openDir(io, stage, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        try (Output{ .io = io, .dir = dir }).emit(&store, img, display, false);
+        try Dir.cwd().renamePreserve(stage, .cwd(), path, io);
+        return 0;
+    }
+    var dest = if (eq(path, "-")) null else try Dir.cwd().createFileAtomic(io, path, .{ .permissions = .fromMode(0o600), .replace = true });
+    defer if (dest) |*file| file.deinit(io);
+    const output = if (dest) |file| file.file else Io.File.stdout();
+    if (try output.isTty(io)) return error.RefuseBinaryTerminal;
+    var buf: [65536]u8 = undefined;
+    var writer = output.writerStreaming(io, &buf);
+    var tar = std.tar.Writer{ .underlying_writer = &writer.interface };
+    try (Output{ .io = io, .tar = &tar }).emit(&store, img, display, format == .docker);
+    try tar.finishPedantically();
+    try writer.interface.flush();
+    if (dest) |*file| try file.replace(io);
+    return 0;
+}
+
+const Input = struct {
+    store: *Store,
+    dir: ?Dir = null,
+    objects: std.StringHashMapUnmanaged(Descriptor) = .empty,
+    remaining: usize = max_tar,
+
+    fn safe(path: Bytes) !Bytes {
+        var name = path;
+        while (mem.cutPrefix(u8, name, "./")) |n| name = n;
+        if (name.len == 0 or name.len > 4095) return error.UnsafeArchivePath;
+        var components = mem.splitScalar(u8, name, '/');
+        while (components.next()) |part| {
+            if (part.len == 0 or eq(part, ".") or eq(part, "..") or mem.findScalar(u8, part, 0) != null) return error.UnsafeArchivePath;
+        }
+        return name;
+    }
+
+    fn readArchive(self: *Input, file: Io.File) !void {
+        const io = self.store.io;
+        const arena = self.store.arena;
+        var reader = try Archive.open(file, true, max_tar);
+        defer reader.close();
+        while (try reader.next()) |entry| {
+            if (reader.count > 4096) return error.TooManyEntries;
+            if (entry.kind == .directory) {
+                const dir = mem.trimEnd(u8, entry.name, "/");
+                if (!eq(dir, ".")) _ = try safe(dir);
+                continue;
+            }
+            if (entry.kind != .file) return error.UnsupportedArchiveEntry;
+            const name = try safe(entry.name);
+            if (self.objects.contains(name)) return error.DuplicateArchiveEntry;
+            if (entry.size > image.max_compressed) return error.ContentTooLarge;
+            const tmp = try self.store.temporary();
+            defer tmp.close(io);
+            try reader.copy(io, tmp, entry.size);
+            const desc = try self.store.putFile("", tmp, entry.size);
+            try self.objects.put(arena, try arena.dupe(u8, name), desc);
+        }
+    }
+
+    fn get(self: *Input, path: Bytes, limit: usize) !Descriptor {
+        const key = try safe(path);
+        const io = self.store.io;
+        if (self.dir) |dir| {
+            const parent = try layer.openPath(io, dir, std.fs.path.dirname(key) orelse "", false);
+            defer parent.close(io);
+            const fd = try std.posix.openat(parent.handle, std.fs.path.basename(key), .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+            const file = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+            defer file.close(io);
+            const st = try file.stat(io);
+            if (st.kind != .file or st.size > self.remaining or st.size > limit) return error.InvalidLayoutFile;
+            const desc = try self.store.putFile("", file, @min(self.remaining, limit));
+            self.remaining -= desc.size;
+            return desc;
+        }
+        const desc = self.objects.get(key) orelse return error.MissingArchiveEntry;
+        if (desc.size > limit) return error.ContentTooLarge;
+        return desc;
+    }
+
+    fn bytes(self: *Input, path: Bytes) !Bytes {
+        const obj = try self.get(path, image.max_json);
+        return self.store.metadata(.blobs, obj.digest, obj.size);
+    }
+
+    fn fetch(self: *Input, expected: Descriptor, limit: usize) !void {
+        const desc = try self.get(try self.store.blobPath(expected.digest), limit);
+        if (!eq(desc.digest, expected.digest)) return error.DigestMismatch;
+        if (desc.size != expected.size) return error.SizeMismatch;
+    }
+
+    fn load(self: *Input, name: *?Bytes) !image.Image {
+        if (self.dir == null and !self.objects.contains("oci-layout")) return self.docker(name);
+        const arena = self.store.arena;
+        const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
+        const version = try std.json.parseFromSliceLeaky(struct { imageLayoutVersion: Bytes }, arena, try self.bytes("oci-layout"), opts);
+        if (!eq(version.imageLayoutVersion, "1.0.0")) return error.InvalidLayout;
+        const index = try self.bytes("index.json");
+        const doc = try self.store.document(index);
+        const manifests = doc.manifests orelse return error.InvalidLayout;
+        const selected = if (manifests.len == 1) manifests[0] else try image.Document.select(manifests, self.store.target orelse .{});
+        if (name.* == null) {
+            const Names = struct { manifests: []const struct { digest: Bytes, annotations: ?struct { @"org.opencontainers.image.ref.name": ?Bytes = null } = null } };
+            const labels = try std.json.parseFromSliceLeaky(Names, arena, index, opts);
+            for (labels.manifests) |label| if (eq(label.digest, selected.digest)) {
+                if (label.annotations) |anno| name.* = anno.@"org.opencontainers.image.ref.name";
+                break;
+            };
+        }
+        try self.fetch(selected, image.max_json);
+        const manifest = try self.store.document(try self.store.metadata(.manifests, selected.digest, selected.size));
+        try self.fetch(manifest.config orelse return error.MissingConfig, image.max_json);
+        const img = try self.store.inspect(selected.digest);
+        for (img.layers) |desc| try self.fetch(desc, image.max_compressed);
+        return img;
+    }
+
+    fn docker(self: *Input, name: *?Bytes) !image.Image {
+        const arena = self.store.arena;
+        const records = try std.json.parseFromSliceLeaky([]const Docker, arena, try self.bytes("manifest.json"), .{ .ignore_unknown_fields = true });
+        if (records.len != 1) return error.ExpectedSingleImage;
+        const record = records[0];
+        if (name.* == null) if (record.RepoTags) |tags| {
+            if (tags.len != 0) name.* = tags[0];
+        };
+        if (record.Layers.len > 128) return error.TooManyLayers;
+        var config = try self.get(record.Config, image.max_json);
+        config.mediaType = config_mime;
+        const descriptors = try arena.alloc(Descriptor, record.Layers.len);
+        for (record.Layers, descriptors) |path, *desc| {
+            desc.* = try self.get(path, image.max_compressed);
+            const file = try self.store.dir.openFile(self.store.io, try self.store.blobPath(desc.digest), .{ .follow_symlinks = false });
+            defer file.close(self.store.io);
+            desc.mediaType = try media(file, self.store.io);
+        }
+        const manifest = image.Document{ .schemaVersion = 2, .mediaType = manifest_mime, .config = config, .layers = descriptors };
+        const obj = try self.store.put(manifest_mime, try std.json.Stringify.valueAlloc(arena, manifest, .{ .emit_null_optional_fields = false }));
+        return self.store.inspect(obj.digest);
+    }
+};

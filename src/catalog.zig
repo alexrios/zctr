@@ -121,6 +121,7 @@ fn inspect(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !ima
     _ = scratch.reset(.retain_capacity);
     var reader = store.*;
     reader.arena = scratch.allocator();
+    reader.target = null;
     return reader.inspect(digest);
 }
 
@@ -322,7 +323,8 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind != .file) continue;
-            if (temporary(entry.name)) {
+            const part = mem.cutSuffix(u8, entry.name, ".part");
+            if (temporary(entry.name) or (part != null and Content.validKey(part.?))) {
                 try plan.add(store, dir, entry.name, .transfer);
             } else if (Content.validKey(entry.name) and !blobs.contains(entry.name)) try plan.add(store, dir, entry.name, .blob);
         }

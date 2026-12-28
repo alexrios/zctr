@@ -111,6 +111,21 @@ pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes, definition:
     };
 }
 
+/// Check the uncompressed changesets before naming imported content.
+pub fn verify(store: *image.Store, img: image.Image) !void {
+    const cache = try store.dir.createDirPathOpen(store.io, "layers/v1", .{
+        .permissions = .fromMode(0o700),
+        .open_options = .{ .follow_symlinks = false },
+    });
+    defer cache.close(store.io);
+    var remaining: usize = 1024 * 1024 * 1024;
+    for (img.layers, img.diff_ids) |desc, id| {
+        const entry = try ensure(store, cache, desc, id, remaining);
+        remaining -= entry.info.size;
+        entry.root.close(store.io);
+    }
+}
+
 fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, limit: usize) !Entry {
     const io = store.io;
     const arena = store.arena;

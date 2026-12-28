@@ -5,7 +5,6 @@ const linux = std.os.linux;
 // Release supervisors use the normal stack for signal handling.
 pub const std_options: std.Options = if (@import("builtin").mode == .debug) .{} else .{ .signal_stack_size = null };
 
-const image = @import("image.zig");
 const catalog = @import("catalog.zig");
 const Runtime = @import("containers.zig");
 const engine = @import("engine.zig");
@@ -14,7 +13,15 @@ const eq = Options.eq;
 const Bytes = []const u8;
 
 const usage =
-    \\usage: zctr pull IMAGE
+    \\usage: zctr pull [--platform linux/ARCH] IMAGE
+    \\       zctr login -u USER --password-stdin [REGISTRY]
+    \\       zctr logout [REGISTRY]
+    \\       zctr tag IMAGE NEW_NAME
+    \\       zctr push|history [--json] IMAGE
+    \\       zctr image inspect IMAGE
+    \\       zctr save [-o PATH] [--format oci|oci-dir|docker] IMAGE
+    \\       zctr load [-i PATH] [--name IMAGE]
+    \\       zctr import TAR IMAGE
     \\       zctr images
     \\       zctr rmi IMAGE
     \\       zctr gc [--dry-run]
@@ -80,6 +87,8 @@ fn run(init: std.process.Init) !u8 {
     const params = try arena.alloc(Bytes, args.len - 2);
     for (params, args[2..]) |*out, in| out.* = in;
     const cmd = args[1];
+    if (eq(cmd, "save") or eq(cmd, "load") or eq(cmd, "import")) return @import("transport.zig").run(init, cmd, params);
+    if (eq(cmd, "login") or eq(cmd, "logout")) return @import("auth.zig").run(init, params, eq(cmd, "login"));
     if (eq(cmd, "attach") and params.len == 1) return @import("attach.zig").run(init, params[0]);
     if (eq(cmd, "stats") or eq(cmd, "top")) return @import("cgroups.zig").show(init, params, eq(cmd, "top"));
     if (eq(cmd, "volume")) return @import("volumes.zig").run(init, params);
@@ -155,16 +164,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 3 or (args.len == 3 and !eq(args[2], "--dry-run"))) return error.Usage;
         return catalog.run(init, .{ .gc = args.len == 3 });
     }
-    if (args.len < 3) return error.Usage;
-    if (eq(args[1], "pull")) {
-        if (args.len != 3) return error.Usage;
-        var store = try image.Store.open(init, args[2], .always);
-        defer store.close();
-        const img = try store.resolve();
-        const ref = store.client.?.ref;
-        const pinned = try arena.print("{s}/{s}@{s}\n", .{ ref.host, ref.repository, img.digest });
-        try std.Io.File.stdout().writeStreamingAll(io, pinned);
-        return 0;
-    }
+    if (eq(cmd, "image") and params.len > 0 and eq(params[0], "inspect")) return @import("distribution.zig").run(init, "inspect", params[1..]);
+    if (eq(cmd, "pull") or eq(cmd, "push") or eq(cmd, "tag") or eq(cmd, "history")) return @import("distribution.zig").run(init, cmd, params);
     return error.Usage;
 }
