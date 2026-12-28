@@ -139,34 +139,38 @@ fn restore(self: *Runtime) !void {
     var it = self.data.iterate();
     while (try it.next(io)) |item| {
         if (item.kind != .directory or !validId(item.name)) continue;
-        const id = item.name;
-        const key = try self.arena.print("{s}/info.json", .{id});
-        self.dir.access(io, key, .{}) catch |err| {
-            if (err != error.FileNotFound) return err;
-            var def = self.definition(id) catch |e| switch (e) {
-                error.FileNotFound => continue,
-                else => return e,
-            };
-            if (try self.locked(id)) return error.ActiveInAnotherSession;
-            const path = try std.fs.path.join(self.arena, &.{ self.path, id });
-            if (!mem.eql(u8, path, def.bundle)) {
-                if (Dir.cwd().openDir(io, def.bundle, .{ .follow_symlinks = false }) catch |e| switch (e) {
-                    error.FileNotFound => @as(?Dir, null),
-                    else => return e,
-                }) |other| {
-                    defer other.close(io);
-                    const live = try other.openFile(io, "info.json", .{ .follow_symlinks = false });
-                    defer live.close(io);
-                    if (!try live.tryLock(io, .shared) or try hasWorkload(io, self.arena, def.bundle)) return error.ActiveInAnotherSession;
-                }
-                def.bundle = path;
-                try files.write(self.init, self.data, try self.arena.print("{s}/definition.json", .{id}), def);
-            }
-            const dir = try files.private(io, self.dir, id);
-            defer dir.close(io);
-            try files.write(self.init, dir, "info.json", def.info);
-        };
+        try self.restoreOne(item.name);
     }
+}
+
+fn restoreOne(self: *Runtime, id: Bytes) !void {
+    const io = self.init.io;
+    const key = try self.arena.print("{s}/info.json", .{id});
+    self.dir.access(io, key, .{}) catch |err| {
+        if (err != error.FileNotFound) return err;
+        var def = self.definition(id) catch |e| switch (e) {
+            error.FileNotFound => return,
+            else => return e,
+        };
+        if (try self.locked(id)) return error.ActiveInAnotherSession;
+        const path = try std.fs.path.join(self.arena, &.{ self.path, id });
+        if (!mem.eql(u8, path, def.bundle)) {
+            if (Dir.cwd().openDir(io, def.bundle, .{ .follow_symlinks = false }) catch |e| switch (e) {
+                error.FileNotFound => @as(?Dir, null),
+                else => return e,
+            }) |other| {
+                defer other.close(io);
+                const live = try other.openFile(io, "info.json", .{ .follow_symlinks = false });
+                defer live.close(io);
+                if (!try live.tryLock(io, .shared) or try hasWorkload(io, self.arena, def.bundle)) return error.ActiveInAnotherSession;
+            }
+            def.bundle = path;
+            try files.write(self.init, self.data, try self.arena.print("{s}/definition.json", .{id}), def);
+        }
+        const dir = try files.private(io, self.dir, id);
+        defer dir.close(io);
+        try files.write(self.init, dir, "info.json", def.info);
+    };
 }
 
 pub fn validName(name: Bytes) bool {
@@ -305,6 +309,45 @@ pub fn active(self: *Runtime, dir: Dir, id: Bytes) !bool {
 // The directory guard serializes name reservations and removal. No guard is
 // held while waiting for a workload or writing to the caller's terminal.
 pub fn scan(self: *Runtime) ![]Entry {
+    return self.candidates(null);
+}
+
+fn readEntry(self: *Runtime, id: Bytes, target: ?Bytes) !?Entry {
+    const io = self.init.io;
+    const dir = self.dir.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    var info = Info.read(self.init, dir) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (info.created_at_ms != 0) self.data.access(io, id, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            // An earlier session removed the definition.
+            if (!try self.active(dir, id)) try self.dir.deleteTree(io, id);
+            return null;
+        },
+        else => return err,
+    };
+    const new_name = self.data.readFileAlloc(io, try self.arena.print("{s}/name", .{id}), self.arena, .limited(63)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (new_name) |name| {
+        if (!validName(name)) return error.InvalidContainerName;
+        info.name = name;
+    }
+    // Name and prefix searches only need a liveness check for candidates.
+    if (target) |key| {
+        if (!mem.eql(u8, key, info.name orelse "") and !(key.len >= 4 and mem.startsWith(u8, id, key))) return null;
+    }
+    const live = try self.active(dir, id);
+    return .{ .id = try self.arena.dupe(u8, id), .info = info, .active = live, .pid = if (live) try readPid(io, dir) else null };
+}
+
+fn candidates(self: *Runtime, target: ?Bytes) ![]Entry {
     const io = self.init.io;
     try self.restore();
     var entries: std.ArrayList(Entry) = .empty;
@@ -312,32 +355,9 @@ pub fn scan(self: *Runtime) ![]Entry {
     var it = self.dir.iterate();
     while (try it.next(io)) |item| {
         if (item.kind != .directory or !validId(item.name)) continue;
-        const dir = try self.dir.openDir(io, item.name, .{ .follow_symlinks = false });
-        defer dir.close(io);
-        var info = Info.read(self.init, dir) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        const id = try self.arena.dupe(u8, item.name);
-        if (info.created_at_ms != 0) self.data.access(io, id, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                // An earlier session removed the definition.
-                if (!try self.active(dir, id)) try self.dir.deleteTree(io, id);
-                continue;
-            },
-            else => return err,
-        };
-        const live = try self.active(dir, id);
-        const new_name = self.data.readFileAlloc(io, try self.arena.print("{s}/name", .{id}), self.arena, .limited(63)) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        if (new_name) |name| {
-            if (!validName(name)) return error.InvalidContainerName;
-            info.name = name;
-        }
-        const target = if (info.auto_remove and !live) &expired else &entries;
-        try target.append(self.arena, .{ .id = id, .info = info, .active = live, .pid = if (live) try readPid(io, dir) else null });
+        const entry = try self.readEntry(item.name, target) orelse continue;
+        const list_out = if (entry.info.auto_remove and !entry.active) &expired else &entries;
+        try list_out.append(self.arena, entry);
     }
     for (expired.items) |entry| try self.erase(entry.id, entry.info);
     return entries.items;
@@ -345,9 +365,18 @@ pub fn scan(self: *Runtime) ![]Entry {
 
 pub fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
     if (!validName(target)) return error.InvalidContainerName;
+    // A complete ID names a directory directly. Restore and validate it
+    // under the same guard as a scan. Old names can also look like IDs.
+    if (validId(target)) {
+        try self.restoreOne(target);
+        if (try self.readEntry(target, null)) |entry| {
+            if (!entry.info.auto_remove or entry.active) return entry;
+            try self.erase(entry.id, entry.info);
+        }
+    }
     var match: ?Entry = null;
     var ambiguous = false;
-    for (try self.scan()) |entry| {
+    for (try self.candidates(target)) |entry| {
         if (mem.eql(u8, target, entry.id) or mem.eql(u8, target, entry.info.name orelse "")) return entry;
         if (target.len >= 4 and mem.startsWith(u8, entry.id, target)) {
             if (match != null) ambiguous = true;

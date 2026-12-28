@@ -172,14 +172,30 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
     try dir.createDir(io, "rootfs", .fromMode(0o755));
     const root = try dir.openDir(io, "rootfs", .{ .iterate = true });
     errdefer root.close(io);
-    const tar = try dir.createFile(io, "layer.tar", .{ .read = true, .exclusive = true });
+    // Plain OCI layers are already seekable tar files. Hash and extract
+    // through the same read-only descriptor, then check for concurrent edits.
+    const plain = try desc.compression() == .none;
+    const tar = if (plain)
+        try store.dir.openFile(io, try store.blobPath(desc.digest), .{ .follow_symlinks = false })
+    else
+        try dir.createFile(io, "layer.tar", .{ .read = true, .exclusive = true });
     defer tar.close(io);
-    try dir.deleteFile(io, "layer.tar");
-    const content = try layer.decode(store, desc, tar, limit);
+    if (!plain) try dir.deleteFile(io, "layer.tar");
+    const before = if (plain) try tar.stat(io) else null;
+    const content = if (before) |stat| blk: {
+        if (stat.kind != .file) return error.InvalidBlob;
+        var reader = tar.reader(io, &.{});
+        const data = try Content.copy(io, &reader.interface, null, limit);
+        try data.check(desc.digest, desc.size);
+        break :blk data;
+    } else try layer.decode(store, desc, tar, limit);
     try content.check(id, null);
     const owners = try dir.createFile(io, "owners", .{ .exclusive = true });
     defer owners.close(io);
     const whiteouts = try layer.extract(io, root, tar, owners);
+    if (before) |stat| {
+        if ((try tar.stat(io)).ctime.nanoseconds != stat.ctime.nanoseconds) return error.SourceChanged;
+    }
     const info = Info{
         .diff_id = id,
         .size = content.size,

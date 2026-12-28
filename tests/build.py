@@ -100,9 +100,19 @@ def exercise(root):
     z("gc")
     second, warm = build(ctx)
     assert first == second and warm.count("CACHED") == 18, warm
+    # Reuse never exempts a new build from verifying the underlying bytes.
+    blob = root / "cache/zctr/blobs/sha256" / meta["layers"][0]["digest"][7:]
+    original = blob.read_bytes()
+    blob.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    try:
+        assert "DigestMismatch" in build(ctx, status=125)[1]
+    finally:
+        blob.write_bytes(original)
     (ctx / "assets/ignored").write_text("different, still excluded")
     assert build(ctx) == (second, warm)
+    original_inode = blob.stat().st_ino
     assert build(ctx, "--no-cache") == (first, cold)
+    assert blob.stat().st_ino == original_inode
     target, log = build(ctx, "--target=tools", tag="tools:only")
     assert target != first and "Stage 1" not in log
     # The normal runtime mounts tmpfs on /tmp. View the image before start.

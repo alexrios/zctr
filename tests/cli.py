@@ -120,6 +120,13 @@ CMD ["sleep","60"]
     assert json.loads(err.stderr)["error"] == "UnsafeConfig"
     a = out("create", "--name", "alpha", "-v", "persist:/data", "local/cli")
     b = out("container", "create", "--name", "beta", "local/cli")
+    shutil.rmtree(root / "run/zctr/containers" / a)
+    assert get("inspect", a)["name"] == "alpha"
+    hex_name = "a" * 32
+    out("rename", b, hex_name)
+    assert get("inspect", hex_name)["id"] == b
+    out("rename", hex_name, "beta")
+    run("inspect", hex_name, code=125)
     assert out("ps", "-aq", "--sort=-name").splitlines() == [b, a]
     assert out("--quiet", "container", "ls", "-a", "--filter", "id=" + a[:8]) == a
     assert out("ps", "--filter=status=created", "-q", "--filter=name=bet") == b

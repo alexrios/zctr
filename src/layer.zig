@@ -10,7 +10,7 @@ const Bytes = []const u8;
 
 pub fn decode(store: *image.Store, desc: image.Descriptor, tar: ?Io.File, limit: usize) !Content {
     const io = store.io;
-    const blob = try store.dir.openFile(io, try store.blobPath(desc.digest), .{});
+    const blob = try store.dir.openFile(io, try store.blobPath(desc.digest), .{ .follow_symlinks = false });
     defer blob.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var in = blob.reader(io, &buf);

@@ -114,6 +114,8 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     const filter = try Context.Filter.load(init, context, inside orelse "Containerfile");
     var store = try image.Store.open(init, "local/build", .never);
     defer store.close();
+    var verified: image.Store.Verified = .empty;
+    store.verified = &verified;
     const dir = try cache.open(&store);
     defer dir.close(io);
     var builder = Builder{ .init = init, .store = &store, .dir = dir, .context = context, .filter = filter, .opt = opt, .arena = arena };
@@ -173,6 +175,7 @@ fn from(self: *Builder, value: Bytes) !void {
         var upstream = try image.Store.open(self.init, args[0], self.opt.policy);
         defer upstream.close();
         upstream.quiet = self.opt.quiet;
+        upstream.verified = self.store.verified;
         break :blk try upstream.resolve();
     };
     try self.stages.append(self.arena, .{ .name = name, .img = base, .args = inherited });

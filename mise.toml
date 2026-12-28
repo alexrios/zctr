@@ -24,3 +24,11 @@ run = "python3 tests/registry.py zig-out/bin/zctr"
 [tasks.test-compose]
 depends = ["build"]
 run = "python3 tests/compose_workloads.py zig-out/bin/zctr"
+
+[tasks.benchmark]
+depends = ["build"]
+run = "python3 tests/benchmark.py zig-out/bin/zctr"
+
+[tasks.compare-rootless]
+depends = ["build"]
+run = "python3 tests/compare_rootless.py zig-out/bin/zctr"

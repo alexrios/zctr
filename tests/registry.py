@@ -1,4 +1,5 @@
 """Local distribution v2 acceptance via a disposable registry and synthetic credentials."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import sys
 import tempfile
 import time
 
-binary = str(Path(sys.argv[1]).resolve())
 password = "zctr-disposable-registry-only"
 user = "fixture"
 registry = shutil.which("docker-registry") or shutil.which("registry")
@@ -64,8 +64,8 @@ def verify(root, host):
     print("Private push, repeat blob reuse, cold pull, rootless execution and logout passed", flush=True)
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    base = Path(tmp)
+@contextmanager
+def local_registry(base):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -99,7 +99,7 @@ auth:
                 except OSError:
                     assert server.poll() is None and time.monotonic() < deadline, "Registry did not start"
                     time.sleep(.05)
-            verify(base, host)
+            yield host
         finally:
             server.terminate()
             try:
@@ -107,3 +107,10 @@ auth:
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+
+if __name__ == "__main__":
+    binary = str(Path(sys.argv[1]).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        with local_registry(base) as host:
+            verify(base, host)

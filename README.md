@@ -23,7 +23,7 @@ the installed newuidmap and newgidmap helpers. Compose requires libyaml-0.so.2.
 
 - Further isolation and recovery testing
 - More Compose directives and build instructions
-- Cross-architecture testing, benchmarks and release packaging
+- Cross-architecture testing and release packaging
 
 ## How it works
 
@@ -37,4 +37,4 @@ zctr rejects UID 0. It checks runtime identity before sending signals and
 never falls back to privileged execution. Digests check content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[CLI and configuration](docs/cli.md) · [Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[CLI and configuration](docs/cli.md) · [Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)

@@ -145,6 +145,21 @@ pub const Store = struct {
     target: ?Platform = .{},
     publish_reference: bool = true,
     quiet: bool = false,
+    verified: ?*Verified = null,
+
+    // A single build can reference the same base through many cached steps.
+    // Never carry a verification result across commands or a file change.
+    pub const Verified = std.StringHashMapUnmanaged(Stamp);
+    const Stamp = struct {
+        inode: std.Io.File.INode,
+        size: u64,
+        ctime: i128,
+        mtime: i128,
+
+        fn of(st: std.Io.File.Stat) Stamp {
+            return .{ .inode = st.inode, .size = st.size, .ctime = st.ctime.nanoseconds, .mtime = st.mtime.nanoseconds };
+        }
+    };
 
     pub fn open(init: std.process.Init, name: Bytes, policy: Policy) !Store {
         const ref = try registry.Reference.parse(init.arena.allocator(), name);
@@ -273,9 +288,19 @@ pub const Store = struct {
         var reader = file.reader(self.io, &.{});
         const value = try Content.copy(self.io, &reader.interface, tmp.file, limit);
         const d = try self.arena.dupe(u8, &value.digest);
+        const desc = Descriptor{ .mediaType = mime, .digest = d, .size = value.size };
         tmp.dest_sub_path = d[7..];
-        try tmp.replace(self.io);
-        return .{ .mediaType = mime, .digest = d, .size = value.size };
+        // Concurrent builds can produce the same layer. Preserve the inode
+        // readers are checking unless the existing bytes are corrupt.
+        tmp.link(self.io) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+            const valid = self.cachedLayer(try self.blobPath(d), desc) catch |e| switch (e) {
+                error.DigestMismatch, error.SizeMismatch => false,
+                else => return e,
+            };
+            if (!valid) try tmp.replace(self.io);
+        };
+        return desc;
     }
 
     pub fn assemble(self: *Store, cfg: Config, layers: []const Descriptor) !Image {
@@ -383,9 +408,19 @@ pub const Store = struct {
         const st = try file.stat(self.io);
         if (st.kind != .file) return error.InvalidBlob;
         if (st.size != layer.size) return if (self.policy == .always) false else error.SizeMismatch;
+        const stamp = Stamp.of(st);
+        if (self.verified) |verified| {
+            if (verified.get(layer.digest)) |known| {
+                if (std.meta.eql(known, stamp)) return true;
+            }
+        }
         var reader = file.reader(self.io, &.{});
         const content = try Content.copy(self.io, &reader.interface, null, layer.size);
         content.check(layer.digest, layer.size) catch |err| return if (self.policy == .always) false else err;
+        if (self.verified) |verified| {
+            if (!std.meta.eql(stamp, Stamp.of(try file.stat(self.io)))) return error.SourceChanged;
+            try verified.put(self.arena, layer.digest, stamp);
+        }
         return true;
     }
 
