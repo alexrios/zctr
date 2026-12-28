@@ -21,9 +21,9 @@ the installed newuidmap and newgidmap helpers. Compose requires libyaml-0.so.2.
 
 ## Still to cover
 
-- Independent isolation review and recovery after a real host reboot
-- CPU affinity on a host with delegated cpuset and more ARM64 workloads
-- More Compose directives, build instructions and multi-platform image operations
+- Independent external security review and recovery after a physical host reboot
+- Live CPU affinity (`cpuset`) enforcement on a host that delegates `cpuset`, plus broader ARM64 service workloads
+- Additional Compose directives, BuildKit/Dockerfile extensions and GPG or keyless OIDC image signing
 
 ## How it works
 
@@ -33,9 +33,9 @@ Garbage collection takes an exclusive lock and preserves leased layers.
 
 crun starts each workload in private namespaces. OverlayFS keeps writes
 separate from read-only layers. Persistent containers keep their definitions
-and writes if the runtime directory is lost. A per-container supervisor rotates
-detached logs. Slow readers keep their original files open across rotation
-and name reuse.
+and writes if the runtime directory is lost. A lightweight subreaper
+(`zctr-watch`) adopts detached workloads and rotates logs. Slow readers keep
+their original files open across rotation and name reuse.
 
 zctr rejects UID 0, checks process identity before sending signals and
 publishes ports on loopback by default. It reports unavailable mappings

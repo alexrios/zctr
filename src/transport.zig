@@ -94,6 +94,25 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     return files.stdout(init, "{s}\t{s}\n", .{ try ref.canonical(arena), top_digest });
 }
 
+pub fn loadIntoStore(init: std.process.Init, filename: Bytes, platform: ?image.Platform) !Bytes {
+    const io = init.io;
+    var store = try Store.open(init, "local", .never);
+    defer store.close();
+    store.target = platform;
+    var source = Input{ .store = &store };
+    defer if (source.dir) |d| d.close(io);
+    const is_dir = (try Dir.cwd().statFile(io, filename, .{ .follow_symlinks = false })).kind == .directory;
+    if (is_dir) {
+        source.dir = try Dir.cwd().openDir(io, filename, .{ .follow_symlinks = false });
+    } else {
+        const file = try inputFile(&store, filename);
+        defer file.close(io);
+        try source.readArchive(file);
+    }
+    var ignored: ?Bytes = "local/ingested:tmp";
+    return source.load(&ignored);
+}
+
 fn inputFile(store: *Store, filename: Bytes) !Io.File {
     if (!eq(filename, "-")) {
         const file = try Dir.cwd().openFile(store.io, filename, .{ .follow_symlinks = false });

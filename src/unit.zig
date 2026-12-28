@@ -10,4 +10,5 @@ test {
     _ = @import("context.zig");
     _ = @import("buildconfig.zig");
     _ = @import("cgroups.zig");
+    _ = @import("trust.zig");
 }

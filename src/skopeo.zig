@@ -1,0 +1,804 @@
+//! Skopeo-equivalent daemonless image operations: remote manifest/config
+//! inspection and tag listing without layer downloads, multi-platform `copy`
+//! and `sync` across registries, OCI layouts, `dir:` and archives, format
+//! conversion, digest preservation, sigstore signing/verification and
+//! selective remote deletion.
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const mem = std.mem;
+const Bytes = []const u8;
+const image = @import("image.zig");
+const registry = @import("registry.zig");
+const files = @import("files.zig");
+const Content = @import("content.zig");
+const Options = @import("options.zig");
+const eq = Options.eq;
+const manifest_mod = @import("manifest.zig");
+const trust = @import("trust.zig");
+const transport = @import("transport.zig");
+
+const dir_version = "Directory Transport Version: 1.1\n";
+const oci_index_mime = "application/vnd.oci.image.index.v1+json";
+const docker_list_mime = "application/vnd.docker.distribution.manifest.list.v2+json";
+const oci_manifest_mime = "application/vnd.oci.image.manifest.v1+json";
+
+pub const Kind = enum { docker, oci, oci_archive, docker_archive, dir, storage };
+
+pub const Endpoint = struct {
+    kind: Kind,
+    path: Bytes,
+    tag: ?Bytes = null,
+
+    pub fn parse(raw: Bytes) !Endpoint {
+        if (mem.cutPrefix(u8, raw, "docker://")) |rest| {
+            if (rest.len == 0) return error.InvalidImageReference;
+            return .{ .kind = .docker, .path = rest };
+        }
+        if (mem.cutPrefix(u8, raw, "containers-storage:")) |rest| {
+            if (rest.len == 0) return error.InvalidImageReference;
+            return .{ .kind = .storage, .path = rest };
+        }
+        inline for (.{
+            .{ "oci-archive:", Kind.oci_archive },
+            .{ "docker-archive:", Kind.docker_archive },
+            .{ "oci:", Kind.oci },
+            .{ "dir:", Kind.dir },
+        }) |pair| {
+            if (mem.cutPrefix(u8, raw, pair[0])) |rest| {
+                if (rest.len == 0) return error.InvalidImageReference;
+                if (pair[1] != .dir) {
+                    const base_start = if (mem.lastIndexOfScalar(u8, rest, '/')) |idx| idx + 1 else 0;
+                    if (mem.findScalarPos(u8, rest, base_start, ':')) |colon| {
+                        if (colon > 0 and colon + 1 < rest.len) {
+                            return .{ .kind = pair[1], .path = rest[0..colon], .tag = rest[colon + 1 ..] };
+                        }
+                    }
+                }
+                return .{ .kind = pair[1], .path = rest };
+            }
+        }
+        return .{ .kind = .storage, .path = raw };
+    }
+
+    pub fn policyTransport(self: Endpoint) Bytes {
+        return switch (self.kind) {
+            .docker => "docker",
+            .oci => "oci",
+            .oci_archive => "oci-archive",
+            .docker_archive => "docker-archive",
+            .dir => "dir",
+            .storage => "containers-storage",
+        };
+    }
+};
+
+pub fn dispatch(init: std.process.Init, sub: Bytes, args: []const Bytes) !u8 {
+    if (eq(sub, "list-tags")) return listTags(init, args);
+    if (eq(sub, "delete")) return deleteRemote(init, args);
+    if (eq(sub, "copy")) return copyCmd(init, args);
+    if (eq(sub, "sync")) return syncCmd(init, args);
+    if (eq(sub, "keygen")) return trust.keygen(init, args);
+    if (eq(sub, "sign")) return signCmd(init, args, true);
+    if (eq(sub, "verify")) return signCmd(init, args, false);
+    return error.Usage;
+}
+
+pub fn listTags(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    var quiet = @import("cli.zig").silent(init);
+    var target: ?Bytes = null;
+    for (args) |a| {
+        if (eq(a, "--json")) continue;
+        if (eq(a, "-q") or eq(a, "--quiet")) {
+            quiet = true;
+            continue;
+        }
+        if (!mem.startsWith(u8, a, "-") and target == null) target = a else return error.Usage;
+    }
+    const raw = mem.cutPrefix(u8, target orelse return error.Usage, "docker://") orelse target.?;
+    const ref = try registry.Reference.parse(arena, raw);
+    const cfg = try @import("auth.zig").config(init, ref.host);
+    var client = registry.Client.init(init, ref, cfg);
+    defer client.http.deinit();
+    const tags = try client.listTags();
+    if (quiet) {
+        var out = Io.Writer.Allocating.init(arena);
+        for (tags) |t| try out.writer.print("{s}\n", .{t});
+        try Io.File.stdout().writeStreamingAll(init.io, out.written());
+        return 0;
+    }
+    const repo_name = try arena.print("{s}/{s}", .{ ref.host, ref.repository });
+    return files.json(init, .{ .Repository = repo_name, .Tags = tags });
+}
+
+pub fn inspectRemote(init: std.process.Init, raw_name: Bytes, platform: ?image.Platform, raw_mode: bool, config_only: bool) !u8 {
+    const arena = init.arena.allocator();
+    const stripped = mem.cutPrefix(u8, raw_name, "docker://") orelse raw_name;
+    const ref = try registry.Reference.parse(arena, stripped);
+    const cfg = try @import("auth.zig").config(init, ref.host);
+    var client = registry.Client.init(init, ref, cfg);
+    defer client.http.deinit();
+    const top = try client.get(.manifests, ref.selector, null, image.max_json);
+    if (raw_mode and platform == null and !config_only) {
+        return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, top.data, "\r\n")});
+    }
+    const top_digest: Bytes = try arena.dupe(u8, &top.content.digest);
+    const top_doc = try parseDoc(arena, top.data);
+    var manifest_digest: Bytes = top_digest;
+    var manifest_bytes = top.data;
+    var doc = top_doc;
+    if (top_doc.manifests) |entries| {
+        const selected = try image.Document.select(entries, platform orelse .{});
+        const sub = try client.get(.manifests, selected.digest, null, image.max_json);
+        try sub.content.check(selected.digest, selected.size);
+        manifest_digest = selected.digest;
+        manifest_bytes = sub.data;
+        doc = try parseDoc(arena, sub.data);
+    }
+    if (raw_mode and !config_only) {
+        return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, manifest_bytes, "\r\n")});
+    }
+    const cfg_desc = doc.config orelse return error.MissingConfig;
+    const cfg_res = try client.get(.blobs, cfg_desc.digest, null, image.max_json);
+    try cfg_res.content.check(cfg_desc.digest, cfg_desc.size);
+    if (config_only) {
+        return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, cfg_res.data, "\r\n")});
+    }
+    const parsed_cfg = try std.json.parseFromSliceLeaky(image.Config, arena, cfg_res.data, .{ .ignore_unknown_fields = true });
+    var defaults = parsed_cfg.config orelse image.Defaults{};
+    const env = defaults.Env orelse &.{};
+    const keys = try arena.alloc(Bytes, env.len);
+    for (env, keys) |v, *k| k.* = if (mem.cutScalar(u8, v, '=')) |kv| kv[0] else v;
+    defaults.Env = null;
+    const layers = doc.layers orelse return error.MissingLayers;
+    return files.json(init, .{
+        .Name = try arena.print("{s}/{s}", .{ ref.host, ref.repository }),
+        .reference = try ref.canonical(arena),
+        .Digest = top_digest,
+        .digest = top_digest,
+        .manifest_digest = manifest_digest,
+        .config_digest = cfg_desc.digest,
+        .Architecture = parsed_cfg.architecture,
+        .Os = parsed_cfg.os,
+        .platform = image.Platform{ .os = parsed_cfg.os, .architecture = parsed_cfg.architecture, .variant = parsed_cfg.variant },
+        .Created = parsed_cfg.created,
+        .Labels = defaults.Labels,
+        .config = defaults,
+        .environment_keys = keys,
+        .layers = layers,
+        .diff_ids = parsed_cfg.rootfs.diff_ids,
+    });
+}
+
+fn parseDoc(arena: mem.Allocator, data: Bytes) !image.Document {
+    const doc = try std.json.parseFromSliceLeaky(image.Document, arena, data, .{ .ignore_unknown_fields = true });
+    if (doc.schemaVersion != 2) return error.UnsupportedSchema;
+    return doc;
+}
+
+pub fn deleteRemote(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    var tag_only = false;
+    var target: ?Bytes = null;
+    for (args) |a| {
+        if (eq(a, "--tag-only")) {
+            tag_only = true;
+            continue;
+        }
+        if (!mem.startsWith(u8, a, "-") and target == null) target = a else return error.Usage;
+    }
+    const raw = mem.cutPrefix(u8, target orelse return error.Usage, "docker://") orelse target.?;
+    const ref = try registry.Reference.parse(arena, raw);
+    const cfg = try @import("auth.zig").config(init, ref.host);
+    var client = registry.Client.init(init, ref, cfg);
+    defer client.http.deinit();
+    if (tag_only or mem.startsWith(u8, ref.selector, "sha256:")) {
+        try client.deleteManifest(ref.selector);
+        return files.stdout(init, "{s}\n", .{ref.selector});
+    }
+    const resolved = (try client.headManifest(ref.selector)) orelse blk: {
+        const fetched = try client.get(.manifests, ref.selector, null, image.max_json);
+        break :blk try arena.dupe(u8, &fetched.content.digest);
+    };
+    try client.deleteManifest(resolved);
+    return files.stdout(init, "{s}\n", .{resolved});
+}
+
+fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
+    const arena = init.arena.allocator();
+    var key_path: ?Bytes = null;
+    var target: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try Options.value(args, &i, "--key") orelse try Options.value(args, &i, "-k")) |v| {
+            key_path = v;
+        } else if (!mem.startsWith(u8, args[i], "-") and target == null) {
+            target = args[i];
+        } else return error.Usage;
+    }
+    const key_file = key_path orelse return error.Usage;
+    const raw_ref = mem.cutPrefix(u8, target orelse return error.Usage, "docker://") orelse target.?;
+    const ref = try registry.Reference.parse(arena, raw_ref);
+    const cfg = try @import("auth.zig").config(init, ref.host);
+    var client = registry.Client.init(init, ref, cfg);
+    defer client.http.deinit();
+    const digest = if (mem.startsWith(u8, ref.selector, "sha256:"))
+        ref.selector
+    else
+        (try client.headManifest(ref.selector)) orelse blk: {
+            const fetched = try client.get(.manifests, ref.selector, null, image.max_json);
+            break :blk try arena.dupe(u8, &fetched.content.digest);
+        };
+    const pem = try files.readRegular(init, .cwd(), key_file, 65536);
+    if (signing) {
+        if (mem.startsWith(u8, ref.selector, "sha256:")) return error.TagRequired;
+        const kp = try trust.parsePrivateKey(arena, pem);
+        const claimed = try arena.print("{s}/{s}:{s}", .{ ref.host, ref.repository, ref.selector });
+        const att_digest = try trust.publishAttachment(&client, kp, claimed, digest);
+        return files.stdout(init, "{s}\n", .{att_digest});
+    }
+    const pub_key = try trust.parsePublicKey(arena, pem);
+    try trust.verifyAttachment(&client, pub_key, digest, .{}, ref);
+    return files.stdout(init, "{s}\n", .{digest});
+}
+
+const CopyOptions = struct {
+    all: bool = false,
+    preserve_digests: bool = false,
+    format: ?image.Schema = null,
+    platform: ?image.Platform = null,
+    sign_key: ?Bytes = null,
+    remove_signatures: bool = false,
+    policy: ?Bytes = null,
+};
+
+fn parseSchemaOption(v: Bytes) !image.Schema {
+    if (eq(v, "oci")) return .oci;
+    if (eq(v, "docker") or eq(v, "v2s2")) return .docker;
+    return error.InvalidImageFormat;
+}
+
+pub fn copyCmd(init: std.process.Init, args: []const Bytes) !u8 {
+    var opt: CopyOptions = .{};
+    var src_raw: ?Bytes = null;
+    var dst_raw: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (eq(a, "-a") or eq(a, "--all")) {
+            opt.all = true;
+        } else if (eq(a, "--preserve-digests")) {
+            opt.preserve_digests = true;
+        } else if (eq(a, "--remove-signatures")) {
+            opt.remove_signatures = true;
+        } else if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |v| {
+            opt.format = try parseSchemaOption(v);
+        } else if (try Options.value(args, &i, "--platform")) |v| {
+            opt.platform = try image.Platform.parse(v);
+        } else if (try Options.value(args, &i, "--sign-key") orelse try Options.value(args, &i, "--sign-by-sigstore-private-key")) |v| {
+            opt.sign_key = v;
+        } else if (try Options.value(args, &i, "--policy")) |v| {
+            opt.policy = v;
+        } else if (!mem.startsWith(u8, a, "-") and src_raw == null) {
+            src_raw = a;
+        } else if (!mem.startsWith(u8, a, "-") and dst_raw == null) {
+            dst_raw = a;
+        } else return error.Usage;
+    }
+    if (opt.all and opt.platform != null) return error.Usage;
+    const src = try Endpoint.parse(src_raw orelse return error.Usage);
+    const dst = try Endpoint.parse(dst_raw orelse return error.Usage);
+    const final_digest = try executeCopy(init, src, dst, opt);
+    return files.stdout(init, "{s}\n", .{final_digest});
+}
+
+fn executeCopy(init: std.process.Init, src: Endpoint, dst: Endpoint, opt: CopyOptions) !Bytes {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const stateless = src.kind != .storage and dst.kind != .storage;
+    var stage_env = try init.environ_map.clone(arena);
+    var stage_root: ?Bytes = null;
+    if (stateless) {
+        const run_base = try files.base(init, .runtime);
+        const run_dir = try files.private(io, .cwd(), run_base);
+        defer run_dir.close(io);
+        const sub = try arena.print("copy-{s}", .{try files.nonce(init)});
+        const created = try files.private(io, run_dir, sub);
+        created.close(io);
+        stage_root = try std.fs.path.join(arena, &.{ run_base, sub });
+        try stage_env.put("XDG_CACHE_HOME", stage_root.?);
+    }
+    defer if (stage_root) |p| Dir.cwd().deleteTree(io, p) catch {};
+
+    var sub_init = init;
+    sub_init.environ_map = &stage_env;
+
+    const imported = try ingestSource(sub_init, src, opt);
+    var store = try @import("distribution.zig").local(sub_init, "local/stage:copy");
+    defer store.close();
+    store.target = null;
+
+    const converted_digest = try applyFormatAndPreserveCheck(&store, imported.digest, opt);
+    return emitDestination(sub_init, &store, src, dst, converted_digest, opt);
+}
+
+const Ingested = struct { digest: Bytes, src_ref: ?registry.Reference = null };
+
+fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingested {
+    const arena = init.arena.allocator();
+    switch (src.kind) {
+        .docker => {
+            const ref = try registry.Reference.parse(arena, src.path);
+            const cfg = try @import("auth.zig").config(init, ref.host);
+            var client = registry.Client.init(init, ref, cfg);
+            defer client.http.deinit();
+            const top = try client.get(.manifests, ref.selector, null, image.max_json);
+            const top_digest = try arena.dupe(u8, &top.content.digest);
+            try trust.checkPolicy(init, opt.policy, "docker", ref, &client, top_digest);
+
+            var store = try image.Store.open(init, src.path, .always);
+            defer store.close();
+            store.publish_reference = false;
+            store.quiet = true;
+            try store.save(try store.blobPath(top_digest), top.data);
+            const doc = try store.document(top.data);
+            if (doc.manifests) |entries| {
+                if (opt.all) {
+                    for (entries) |entry| {
+                        const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+                        try sub.content.check(entry.digest, entry.size);
+                        try store.save(try store.blobPath(entry.digest), sub.data);
+                        store.target = null;
+                        const img = try store.inspect(entry.digest);
+                        for (img.layers) |l| try store.ensureLayer(l);
+                    }
+                    return .{ .digest = top_digest, .src_ref = ref };
+                }
+                store.target = opt.platform orelse image.Platform{};
+                const selected = try image.Document.select(entries, store.target.?);
+                const sub = try client.get(.manifests, selected.digest, null, image.max_json);
+                try sub.content.check(selected.digest, selected.size);
+                try store.save(try store.blobPath(selected.digest), sub.data);
+                const img = try store.inspect(selected.digest);
+                for (img.layers) |l| try store.ensureLayer(l);
+                return .{ .digest = img.manifest_digest, .src_ref = ref };
+            }
+            store.target = opt.platform;
+            const img = try store.inspect(top_digest);
+            for (img.layers) |l| try store.ensureLayer(l);
+            return .{ .digest = img.manifest_digest, .src_ref = ref };
+        },
+        .storage => {
+            try trust.checkPolicy(init, opt.policy, "containers-storage", null, null, "");
+            var store = try @import("distribution.zig").local(init, src.path);
+            defer store.close();
+            if (opt.all and opt.platform == null) {
+                const ref = try registry.Reference.parse(arena, src.path);
+                const digest = if (mem.startsWith(u8, ref.selector, "sha256:")) ref.selector else blk: {
+                    const canonical = try ref.canonical(arena);
+                    const key = Content.hash(canonical);
+                    break :blk try store.dir.readFileAlloc(init.io, try arena.print("refs/{s}", .{key[7..]}), arena, .limited(72));
+                };
+                return .{ .digest = digest };
+            }
+            store.target = opt.platform orelse image.Platform{};
+            const img = try store.resolve();
+            return .{ .digest = img.manifest_digest };
+        },
+        .oci, .oci_archive, .docker_archive => {
+            try trust.checkPolicy(init, opt.policy, src.policyTransport(), null, null, "");
+            const target_plat: ?image.Platform = if (opt.all) null else (opt.platform orelse image.Platform{});
+            const digest = try transport.loadIntoStore(init, src.path, target_plat);
+            return .{ .digest = digest };
+        },
+        .dir => {
+            try trust.checkPolicy(init, opt.policy, "dir", null, null, "");
+            return .{ .digest = try ingestDir(init, src.path, opt) };
+        },
+    }
+}
+
+fn ingestDir(init: std.process.Init, dir_path: Bytes, opt: CopyOptions) !Bytes {
+    const io = init.io;
+    const src_dir = try Dir.cwd().openDir(io, dir_path, .{ .follow_symlinks = false });
+    defer src_dir.close(io);
+    var store = try image.Store.open(init, "local/dir-in", .never);
+    defer store.close();
+    store.target = null;
+    store.publish_reference = false;
+    const raw_man = try files.readRegular(init, src_dir, "manifest.json", image.max_json);
+    const doc = try store.document(raw_man);
+    const top_desc = try store.put(doc.mediaType orelse oci_manifest_mime, raw_man);
+    if (doc.manifests) |entries| {
+        if (opt.all) {
+            for (entries) |entry| try ingestDirSingle(init, src_dir, &store, entry.digest, true);
+            return top_desc.digest;
+        }
+        const selected = try image.Document.select(entries, opt.platform orelse image.Platform{});
+        try ingestDirSingle(init, src_dir, &store, selected.digest, true);
+        return selected.digest;
+    }
+    try ingestDirSingle(init, src_dir, &store, top_desc.digest, false);
+    return top_desc.digest;
+}
+
+fn ingestDirSingle(init: std.process.Init, src_dir: Dir, store: *image.Store, digest: Bytes, sub_manifest: bool) !void {
+    const arena = store.arena;
+    if (sub_manifest) {
+        const sub_name = try arena.print("{s}.manifest.json", .{digest[7..]});
+        const sub_raw = try files.readRegular(init, src_dir, sub_name, image.max_json);
+        const put = try store.put(oci_manifest_mime, sub_raw);
+        if (!eq(put.digest, digest)) return error.DigestMismatch;
+    }
+    const raw = try store.metadata(.manifests, digest, null);
+    const doc = try store.document(raw);
+    const cfg = doc.config orelse return error.MissingConfig;
+    try copyDirBlob(src_dir, store, cfg, image.max_json);
+    const img = try store.inspect(digest);
+    for (img.layers) |l| try copyDirBlob(src_dir, store, l, image.max_compressed);
+    try @import("unpacked.zig").verify(store, img);
+}
+
+fn copyDirBlob(src_dir: Dir, store: *image.Store, expected: image.Descriptor, limit: usize) !void {
+    const fd = try std.posix.openat(src_dir.handle, expected.digest[7..], .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+    const f = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer f.close(store.io);
+    const st = try f.stat(store.io);
+    if (st.kind != .file or st.size != expected.size or st.size > limit) return error.SizeMismatch;
+    const put = try store.putFile(expected.mediaType, f, limit);
+    if (!eq(put.digest, expected.digest)) return error.DigestMismatch;
+}
+
+fn applyFormatAndPreserveCheck(store: *image.Store, digest: Bytes, opt: CopyOptions) !Bytes {
+    const schema = opt.format orelse return digest;
+    const raw = try store.metadata(.manifests, digest, null);
+    const doc = try store.document(raw);
+    if (doc.manifests) |entries| {
+        const index_mime: Bytes = if (schema == .oci) oci_index_mime else docker_list_mime;
+        var out_entries = try store.arena.alloc(image.Descriptor, entries.len);
+        var changed = !eq(doc.mediaType orelse oci_index_mime, index_mime);
+        for (entries, 0..) |entry, idx| {
+            const conv = try manifest_mod.convertManifest(store, entry.digest, schema);
+            if (!eq(conv.img.manifest_digest, entry.digest)) changed = true;
+            out_entries[idx] = .{
+                .mediaType = conv.mime,
+                .digest = conv.img.manifest_digest,
+                .size = conv.raw.len,
+                .platform = entry.platform orelse conv.img.platform,
+            };
+        }
+        if (!changed) return digest;
+        if (opt.preserve_digests) return error.CannotPreserveDigest;
+        const payload = try std.json.Stringify.valueAlloc(store.arena, .{
+            .schemaVersion = @as(u8, 2),
+            .mediaType = index_mime,
+            .manifests = out_entries,
+        }, .{ .emit_null_optional_fields = false });
+        return (try store.put(index_mime, payload)).digest;
+    }
+    const conv = try manifest_mod.convertManifest(store, digest, schema);
+    if (!eq(conv.img.manifest_digest, digest) and opt.preserve_digests) return error.CannotPreserveDigest;
+    return conv.img.manifest_digest;
+}
+
+fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, dst: Endpoint, digest: Bytes, opt: CopyOptions) !Bytes {
+    const arena = store.arena;
+    switch (dst.kind) {
+        .docker => {
+            const dst_ref = try registry.Reference.parse(arena, dst.path);
+            if (mem.startsWith(u8, dst_ref.selector, "sha256:") and !eq(dst_ref.selector, digest)) return error.DigestMismatch;
+            const push_ref = if (mem.startsWith(u8, dst_ref.selector, "sha256:"))
+                registry.Reference{ .host = dst_ref.host, .repository = dst_ref.repository, .selector = digest }
+            else
+                dst_ref;
+            try pushQuiet(init, store, digest, push_ref);
+            if (opt.sign_key) |key_file| {
+                if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
+                const pem = try files.readRegular(init, .cwd(), key_file, 65536);
+                const kp = try trust.parsePrivateKey(arena, pem);
+                const cfg = try @import("auth.zig").config(init, dst_ref.host);
+                var client = registry.Client.init(init, dst_ref, cfg);
+                defer client.http.deinit();
+                const claimed = try arena.print("{s}/{s}:{s}", .{ dst_ref.host, dst_ref.repository, dst_ref.selector });
+                _ = try trust.publishAttachment(&client, kp, claimed, digest);
+            } else if (!opt.remove_signatures and src.kind == .docker) {
+                try copyRegistrySignatures(init, store, src.path, dst_ref, digest);
+            }
+            return digest;
+        },
+        .storage => {
+            const ref = try registry.Reference.parse(arena, dst.path);
+            try store.tag(ref, digest);
+            return digest;
+        },
+        .oci, .oci_archive, .docker_archive => {
+            if (dst.kind == .docker_archive) {
+                const doc = try store.document(try store.metadata(.manifests, digest, null));
+                if (doc.manifests != null) return error.DockerArchiveRequiresSingleImage;
+            }
+            const ref_str = if (dst.tag) |t|
+                (if (mem.findAny(u8, t, ":/") != null) t else try arena.print("local/export:{s}", .{t}))
+            else
+                "local/export:latest";
+            const temp_ref = try registry.Reference.parse(arena, ref_str);
+            try store.tag(temp_ref, digest);
+            const fmt_flag: Bytes = switch (dst.kind) {
+                .oci => "oci-dir",
+                .oci_archive => "oci",
+                .docker_archive => "docker",
+                else => unreachable,
+            };
+            _ = try transport.run(init, "save", &.{ "--format", fmt_flag, "-o", dst.path, try temp_ref.canonical(arena) });
+            return digest;
+        },
+        .dir => {
+            try emitDir(init, store, dst.path, digest);
+            return digest;
+        },
+    }
+}
+
+fn pushQuiet(init: std.process.Init, store: *image.Store, top_digest: Bytes, dest_ref: registry.Reference) !void {
+    const arena = store.arena;
+    const cfg = try @import("auth.zig").config(init, dest_ref.host);
+    store.client = registry.Client.init(init, dest_ref, cfg);
+    const base = try arena.print("{s}/v2/{s}", .{ try cfg.url(arena), dest_ref.repository });
+    const top_raw = try store.metadata(.manifests, top_digest, null);
+    const top_doc = try store.document(top_raw);
+    if (top_doc.manifests) |entries| {
+        for (entries) |entry| {
+            var reader = store.*;
+            reader.target = null;
+            const img = try reader.inspect(entry.digest);
+            const m_raw = try reader.metadata(.manifests, img.manifest_digest, null);
+            const m_doc = try reader.document(m_raw);
+            _ = try @import("distribution.zig").uploadBlob(store, base, m_doc.config.?);
+            for (img.layers) |l| _ = try @import("distribution.zig").uploadBlob(store, base, l);
+            const m_uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, img.manifest_digest }));
+            const m_put = try store.client.?.request(.PUT, m_uri, .{ .data = m_raw }, m_doc.mediaType orelse oci_manifest_mime, false);
+            if (m_put.status != .created) return error.RegistryManifestUploadFailed;
+        }
+        const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, dest_ref.selector }));
+        const reply = try store.client.?.request(.PUT, uri, .{ .data = top_raw }, top_doc.mediaType orelse oci_index_mime, false);
+        if (reply.status != .created) return error.RegistryManifestUploadFailed;
+        if (reply.digest) |d| if (!eq(top_digest, d)) return error.DigestMismatch;
+        return;
+    }
+    var reader = store.*;
+    reader.target = null;
+    const img = try reader.inspect(top_digest);
+    const m_raw = try reader.metadata(.manifests, img.manifest_digest, null);
+    const m_doc = try reader.document(m_raw);
+    _ = try @import("distribution.zig").uploadBlob(store, base, m_doc.config.?);
+    for (img.layers) |l| _ = try @import("distribution.zig").uploadBlob(store, base, l);
+    const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, dest_ref.selector }));
+    const reply = try store.client.?.request(.PUT, uri, .{ .data = m_raw }, m_doc.mediaType orelse oci_manifest_mime, false);
+    if (reply.status != .created) return error.RegistryManifestUploadFailed;
+    if (reply.digest) |d| if (!eq(img.manifest_digest, d)) return error.DigestMismatch;
+}
+
+fn copySingleSignature(arena: mem.Allocator, src_client: *registry.Client, dst_client: *registry.Client, dst_base: Bytes, digest: Bytes) !void {
+    try Content.validate(digest);
+    const sig_tag = try arena.print("sha256-{s}.sig", .{digest[7..]});
+    const att_man = src_client.get(.manifests, sig_tag, null, 256 * 1024) catch |err| switch (err) {
+        error.RegistryObjectNotFound => return,
+        else => return err,
+    };
+    const doc = try std.json.parseFromSliceLeaky(image.Document, arena, att_man.data, .{ .ignore_unknown_fields = true });
+    if (doc.config) |c_desc| {
+        const c_blob = try src_client.get(.blobs, c_desc.digest, null, 65536);
+        _ = try uploadRawBlob(dst_client, dst_base, c_desc.digest, c_blob.data);
+    }
+    if (doc.layers) |layers| for (layers) |l_desc| {
+        const l_blob = try src_client.get(.blobs, l_desc.digest, null, 65536);
+        _ = try uploadRawBlob(dst_client, dst_base, l_desc.digest, l_blob.data);
+    };
+    const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ dst_base, sig_tag }));
+    const put = try dst_client.request(.PUT, uri, .{ .data = att_man.data }, doc.mediaType orelse oci_manifest_mime, false);
+    if (put.status != .created) return error.RegistryManifestUploadFailed;
+}
+
+fn copyRegistrySignatures(init: std.process.Init, store: *image.Store, src_raw: Bytes, dst_ref: registry.Reference, digest: Bytes) !void {
+    const arena = init.arena.allocator();
+    const src_ref = try registry.Reference.parse(arena, src_raw);
+    const src_cfg = try @import("auth.zig").config(init, src_ref.host);
+    var src_client = registry.Client.init(init, src_ref, src_cfg);
+    defer src_client.http.deinit();
+    const dst_cfg = try @import("auth.zig").config(init, dst_ref.host);
+    var dst_client = registry.Client.init(init, dst_ref, dst_cfg);
+    defer dst_client.http.deinit();
+    const dst_base = try arena.print("{s}/v2/{s}", .{ try dst_cfg.url(arena), dst_ref.repository });
+
+    const top_raw = try store.metadata(.manifests, digest, null);
+    const top_doc = try store.document(top_raw);
+    if (top_doc.manifests) |entries| {
+        for (entries) |entry| {
+            try copySingleSignature(arena, &src_client, &dst_client, dst_base, entry.digest);
+        }
+    }
+    try copySingleSignature(arena, &src_client, &dst_client, dst_base, digest);
+}
+
+fn uploadRawBlob(client: *registry.Client, base: Bytes, digest: Bytes, data: Bytes) !void {
+    const arena = client.arena;
+    const head_uri = try std.Uri.parse(try arena.print("{s}/blobs/{s}", .{ base, digest }));
+    if ((try client.request(.HEAD, head_uri, null, "", false)).status == .ok) return;
+    const post_uri = try std.Uri.parse(try arena.print("{s}/blobs/uploads/", .{base}));
+    const post = try client.request(.POST, post_uri, .{ .data = "" }, "application/octet-stream", false);
+    if (post.status != .accepted) return error.RegistryUploadRejected;
+    const loc = post.location orelse return error.MissingUploadLocation;
+    const target = try arena.print("{s}{c}digest={s}", .{ loc, if (mem.findScalar(u8, loc, '?') != null) @as(u8, '&') else '?', digest });
+    var buf = try arena.alloc(u8, target.len + 4096);
+    @memcpy(buf[0..target.len], target);
+    const put_uri = try post_uri.resolveInPlace(target.len, &buf);
+    if ((try client.request(.PUT, put_uri, .{ .data = data }, "application/octet-stream", false)).status != .created) {
+        return error.RegistryBlobUploadFailed;
+    }
+}
+
+fn emitDir(init: std.process.Init, store: *image.Store, path: Bytes, digest: Bytes) !void {
+    const io = init.io;
+    const parent = try files.outputParent(init, path, false);
+    defer parent.close(io);
+    const name = std.fs.path.basename(path);
+    const stage = try store.arena.print("{s}.partial-{s}", .{ name, try files.nonce(init) });
+    try parent.createDir(io, stage, .fromMode(0o700));
+    errdefer parent.deleteTree(io, stage) catch {};
+    const out = try parent.openDir(io, stage, .{ .follow_symlinks = false });
+    defer out.close(io);
+
+    try files.atomic(io, out, "version", dir_version);
+    const top_raw = try store.metadata(.manifests, digest, null);
+    try files.atomic(io, out, "manifest.json", top_raw);
+    const top_doc = try store.document(top_raw);
+    var seen = std.StringHashMap(void).init(store.arena);
+    if (top_doc.manifests) |entries| {
+        for (entries) |entry| {
+            const m_raw = try store.metadata(.manifests, entry.digest, null);
+            try files.atomic(io, out, try store.arena.print("{s}.manifest.json", .{entry.digest[7..]}), m_raw);
+            try emitDirSingleBlobs(io, store, out, entry.digest, &seen);
+        }
+    } else {
+        try emitDirSingleBlobs(io, store, out, digest, &seen);
+    }
+    parent.deleteTree(io, name) catch {};
+    try parent.renamePreserve(stage, parent, name, io);
+}
+
+fn emitDirSingleBlobs(io: Io, store: *image.Store, out: Dir, digest: Bytes, seen: *std.StringHashMap(void)) !void {
+    var reader = store.*;
+    reader.target = null;
+    const img = try reader.inspect(digest);
+    if (!(try seen.getOrPut(img.config_digest)).found_existing) {
+        try copyCacheBlobToDir(io, store, out, img.config_digest);
+    }
+    for (img.layers) |l| {
+        if ((try seen.getOrPut(l.digest)).found_existing) continue;
+        try copyCacheBlobToDir(io, store, out, l.digest);
+    }
+}
+
+fn copyCacheBlobToDir(io: Io, store: *image.Store, out: Dir, digest: Bytes) !void {
+    const src = try store.dir.openFile(io, try store.blobPath(digest), .{ .follow_symlinks = false });
+    defer src.close(io);
+    var dst = try out.createFileAtomic(io, digest[7..], .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer dst.deinit(io);
+    var r = src.reader(io, &.{});
+    var buf: [16384]u8 = undefined;
+    var w = dst.file.writer(io, &buf);
+    const sz = try r.getSize();
+    if (try w.interface.sendFileAll(&r, .limited(sz)) != sz) return error.SizeMismatch;
+    try w.interface.flush();
+    try dst.replace(io);
+}
+
+const SyncType = enum { docker, oci, dir };
+
+pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    var opt: CopyOptions = .{};
+    var src_type: ?SyncType = null;
+    var dst_type: ?SyncType = null;
+    var scoped = false;
+    var src_arg: ?Bytes = null;
+    var dst_arg: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (eq(a, "-a") or eq(a, "--all")) {
+            opt.all = true;
+        } else if (eq(a, "--preserve-digests")) {
+            opt.preserve_digests = true;
+        } else if (eq(a, "--scoped")) {
+            scoped = true;
+        } else if (try Options.value(args, &i, "--src") orelse try Options.value(args, &i, "-s")) |v| {
+            src_type = std.meta.stringToEnum(SyncType, v) orelse return error.InvalidSyncTransport;
+        } else if (try Options.value(args, &i, "--dest") orelse try Options.value(args, &i, "-d")) |v| {
+            dst_type = std.meta.stringToEnum(SyncType, v) orelse return error.InvalidSyncTransport;
+        } else if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |v| {
+            opt.format = try parseSchemaOption(v);
+        } else if (try Options.value(args, &i, "--sign-key") orelse try Options.value(args, &i, "--sign-by-sigstore-private-key")) |v| {
+            opt.sign_key = v;
+        } else if (try Options.value(args, &i, "--policy")) |v| {
+            opt.policy = v;
+        } else if (!mem.startsWith(u8, a, "-") and src_arg == null) {
+            src_arg = a;
+        } else if (!mem.startsWith(u8, a, "-") and dst_arg == null) {
+            dst_arg = a;
+        } else return error.Usage;
+    }
+    const st = src_type orelse return error.Usage;
+    const dt = dst_type orelse return error.Usage;
+    const source = src_arg orelse return error.Usage;
+    const dest = dst_arg orelse return error.Usage;
+
+    var count: usize = 0;
+    switch (st) {
+        .docker => {
+            const clean_src = mem.cutPrefix(u8, source, "docker://") orelse source;
+            const ref = try registry.Reference.parse(arena, clean_src);
+            const repo_base = std.fs.path.basename(ref.repository);
+            const prefix = if (scoped) try arena.print("{s}/{s}", .{ ref.host, ref.repository }) else repo_base;
+            const after_host = if (mem.cutScalar(u8, clean_src, '/')) |p| p[1] else clean_src;
+            const explicit_tag = mem.findScalar(u8, after_host, ':') != null;
+            const tags: []const Bytes = if (explicit_tag) &.{ref.selector} else blk: {
+                const cfg = try @import("auth.zig").config(init, ref.host);
+                var client = registry.Client.init(init, ref, cfg);
+                defer client.http.deinit();
+                break :blk try client.listTags();
+            };
+            for (tags) |tag| {
+                if (!explicit_tag and mem.startsWith(u8, tag, "sha256-") and mem.endsWith(u8, tag, ".sig")) continue;
+                const s_ep = Endpoint{ .kind = .docker, .path = try arena.print("{s}/{s}:{s}", .{ ref.host, ref.repository, tag }) };
+                const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, prefix, tag);
+                _ = try executeCopy(init, s_ep, d_ep, opt);
+                count += 1;
+            }
+        },
+        .dir, .oci => {
+            const parent = try Dir.cwd().openDir(init.io, source, .{ .iterate = true, .follow_symlinks = false });
+            defer parent.close(init.io);
+            const single_marker: Bytes = if (st == .dir) "manifest.json" else "oci-layout";
+            if (parent.access(init.io, single_marker, .{})) |_| {
+                const name = std.fs.path.basename(mem.trimEnd(u8, source, "/"));
+                const parts = mem.cutScalarLast(u8, name, ':');
+                const repo_part = if (parts) |p| p[0] else name;
+                const tag_part = if (parts) |p| p[1] else "latest";
+                const s_ep = Endpoint{ .kind = if (st == .dir) .dir else .oci, .path = source };
+                const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
+                _ = try executeCopy(init, s_ep, d_ep, opt);
+                count += 1;
+            } else |err| {
+                if (err != error.FileNotFound) return err;
+                var it = parent.iterate();
+                while (try it.next(init.io)) |item| {
+                    if (item.kind != .directory) continue;
+                    const parts = mem.cutScalarLast(u8, item.name, ':');
+                    const repo_part = if (parts) |p| p[0] else item.name;
+                    const tag_part = if (parts) |p| p[1] else "latest";
+                    const item_path = try std.fs.path.join(arena, &.{ source, item.name });
+                    const s_ep = Endpoint{ .kind = if (st == .dir) .dir else .oci, .path = item_path };
+                    const d_ep = try syncDestEndpoint(arena, init.io, dt, dest, repo_part, tag_part);
+                    _ = try executeCopy(init, s_ep, d_ep, opt);
+                    count += 1;
+                }
+            }
+        },
+    }
+    return files.stdout(init, "Synced {d} images\n", .{count});
+}
+
+fn syncDestEndpoint(arena: mem.Allocator, io: Io, dt: SyncType, dest: Bytes, repo_prefix: Bytes, tag: Bytes) !Endpoint {
+    switch (dt) {
+        .docker => {
+            const clean = mem.trimEnd(u8, mem.cutPrefix(u8, dest, "docker://") orelse dest, "/");
+            return .{ .kind = .docker, .path = try arena.print("{s}/{s}:{s}", .{ clean, repo_prefix, tag }) };
+        },
+        .dir, .oci => {
+            const target_path = try arena.print("{s}/{s}:{s}", .{ mem.trimEnd(u8, dest, "/"), repo_prefix, tag });
+            if (std.fs.path.dirname(target_path)) |d| try Dir.cwd().createDirPath(io, d);
+            return .{ .kind = if (dt == .dir) .dir else .oci, .path = target_path, .tag = if (dt == .oci) tag else null };
+        },
+    }
+}

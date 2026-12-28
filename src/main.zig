@@ -138,7 +138,11 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
         if (params.len > 1 or (params.len == 1 and !eq(params[0], "--dry-run"))) return error.Usage;
         return catalog.run(init, .{ .gc = params.len == 1 });
     }
-    if (eq(cmd, "image") and params.len > 0 and eq(params[0], "inspect")) return @import("distribution.zig").run(init, "inspect", params[1..]);
+    if (eq(cmd, "image") and params.len > 0) {
+        if (eq(params[0], "inspect")) return @import("distribution.zig").run(init, "inspect", params[1..]);
+        return @import("skopeo.zig").dispatch(init, params[0], params[1..]);
+    }
+    if (eq(cmd, "copy") or eq(cmd, "sync") or eq(cmd, "list-tags")) return @import("skopeo.zig").dispatch(init, cmd, params);
     if (eq(cmd, "pull") or eq(cmd, "push") or eq(cmd, "tag") or eq(cmd, "history")) return @import("distribution.zig").run(init, cmd, params);
     return error.Usage;
 }

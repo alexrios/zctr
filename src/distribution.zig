@@ -25,6 +25,10 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     const history = eq(cmd, "history");
     var platform: ?image.Platform = null;
     var format: ?image.Schema = null;
+    var policy_path: ?Bytes = null;
+    var remote_inspect = false;
+    var raw_inspect = false;
+    var config_inspect = false;
     var json = false;
     var name: ?Bytes = null;
     var dest: ?Bytes = null;
@@ -36,6 +40,14 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         } else if (eq(cmd, "push") and mem.startsWith(u8, arg, "--format")) {
             const v = (try Options.value(args, &i, "--format")) orelse return error.Usage;
             format = std.meta.stringToEnum(image.Schema, v) orelse return error.InvalidImageFormat;
+        } else if (pull and mem.startsWith(u8, arg, "--policy")) {
+            policy_path = (try Options.value(args, &i, "--policy")) orelse return error.Usage;
+        } else if (eq(cmd, "inspect") and eq(arg, "--remote")) {
+            remote_inspect = true;
+        } else if (eq(cmd, "inspect") and eq(arg, "--raw")) {
+            raw_inspect = true;
+        } else if (eq(cmd, "inspect") and eq(arg, "--config")) {
+            config_inspect = true;
         } else if (eq(arg, "--json")) {
             json = true;
         } else if (mem.startsWith(u8, arg, "-")) return error.Usage else if (name == null) {
@@ -45,6 +57,25 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         } else return error.Usage;
     }
     const input = name orelse return error.Usage;
+    if (eq(cmd, "inspect") and (remote_inspect or raw_inspect or config_inspect or mem.startsWith(u8, input, "docker://"))) {
+        if (!remote_inspect and !mem.startsWith(u8, input, "docker://")) {
+            var local_store = try local(init, input);
+            defer local_store.close();
+            local_store.target = platform orelse image.Platform{};
+            if (local_store.resolve()) |img| {
+                if (config_inspect) {
+                    const cfg_raw = try local_store.metadata(.blobs, img.config_digest, null);
+                    return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, cfg_raw, "\r\n")});
+                }
+                const man_raw = try local_store.metadata(.manifests, if (platform == null) img.digest else img.manifest_digest, null);
+                return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, man_raw, "\r\n")});
+            } else |err| if (err != error.ImageNotCached) return err;
+        }
+        return @import("skopeo.zig").inspectRemote(init, input, platform, raw_inspect, config_inspect);
+    }
+    if (pull) {
+        try enforcePullPolicyIfConfigured(init, input, policy_path);
+    }
     if (eq(cmd, "push") and platform == null) {
         const dst_ref = try registry.Reference.parse(arena, input);
         if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
@@ -140,4 +171,28 @@ pub fn uploadBlob(store: *image.Store, base: Bytes, desc: image.Descriptor) !boo
     if (put.status != .created) return error.RegistryBlobUploadFailed;
     if (put.digest) |d| if (!eq(d, desc.digest)) return error.DigestMismatch;
     return true;
+}
+
+fn enforcePullPolicyIfConfigured(init: std.process.Init, input: Bytes, policy_path: ?Bytes) !void {
+    const arena = init.arena.allocator();
+    if (policy_path == null) {
+        const default_path = try std.fs.path.join(arena, &.{ try files.base(init, .config), "policy.json" });
+        Io.Dir.cwd().access(init.io, default_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+    }
+    const clean = mem.cutPrefix(u8, input, "docker://") orelse input;
+    const ref = try registry.Reference.parse(arena, clean);
+    const cfg = try @import("auth.zig").config(init, ref.host);
+    var client = registry.Client.init(init, ref, cfg);
+    defer client.http.deinit();
+    const digest = if (mem.startsWith(u8, ref.selector, "sha256:"))
+        ref.selector
+    else
+        (try client.headManifest(ref.selector)) orelse blk: {
+            const fetched = try client.get(.manifests, ref.selector, null, image.max_json);
+            break :blk try arena.dupe(u8, &fetched.content.digest);
+        };
+    try @import("trust.zig").checkPolicy(init, policy_path, "docker", ref, &client, digest);
 }
