@@ -6,6 +6,9 @@ const linux = std.os.linux;
 const mem = std.mem;
 const Bytes = []const u8;
 const Log = @This();
+const Index = @import("logindex.zig");
+const time = @import("time.zig");
+pub const View = @import("logview.zig");
 
 pub const Config = struct {
     size: u64 = 10 * 1024 * 1024,
@@ -36,6 +39,7 @@ size: u64,
 // The cursor stores the total bytes written and holds the writer lifetime
 // lock. Older containers have only a directly appended output.log.
 cursor: ?Io.File,
+index: ?Index,
 
 fn openFile(io: Io, dir: Io.Dir, name: Bytes, create: bool, writable: bool) !Io.File {
     if (create) return dir.createFile(io, name, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) });
@@ -77,12 +81,20 @@ pub fn open(init: std.process.Init, dir: Io.Dir, config: ?Config, mode: enum { c
     if (create) {
         try cursor.?.writePositionalAll(io, &@as([8]u8, @splat(0)), 0);
     }
-    return .{ .files = files, .size = policy.size, .cursor = cursor };
+    const meta = if (cursor != null) openFile(io, dir, "log.meta", create, mode == .reopen) catch |err| switch (err) {
+        error.LogsUnavailable => if (mode == .reopen) try openFile(io, dir, "log.meta", true, true) else null,
+        else => return err,
+    } else null;
+    errdefer if (meta) |file| file.close(io);
+    const index = if (meta) |file| Index.init(file, policy.size *| policy.files) else null;
+    if (mode != .read and try meta.?.length(io) == 0) try meta.?.writePositionalAll(io, &@as([8]u8, @splat(0)), 0);
+    return .{ .files = files, .size = policy.size, .cursor = cursor, .index = index };
 }
 
 pub fn close(self: Log, io: Io) void {
     Io.File.closeMany(io, self.files);
     if (self.cursor) |file| file.close(io);
+    if (self.index) |index| index.file.close(io);
 }
 
 // Rotate only when another byte arrives after a full file.
@@ -96,7 +108,7 @@ fn slot(self: Log, position: u64) Io.File {
     return self.files[(position / self.size) % self.files.len];
 }
 
-pub fn append(self: Log, io: Io, start: u64, bytes: Bytes) !u64 {
+pub fn append(self: Log, io: Io, start: u64, bytes: Bytes, stream_id: Index.Stream) !u64 {
     const end = try std.math.add(u64, start, bytes.len);
     // Slot zero locks a short transfer, never a pipe read or terminal write.
     try self.files[0].lock(io, .exclusive);
@@ -113,6 +125,7 @@ pub fn append(self: Log, io: Io, start: u64, bytes: Bytes) !u64 {
         try file.writePositionalAll(io, bytes[pos - start ..][0..n], offset);
         pos += n;
     }
+    try self.index.?.append(io, start, end, stream_id);
     var buf: [8]u8 = undefined;
     mem.writeInt(u64, &buf, end, .little);
     try self.cursor.?.writePositionalAll(io, &buf, 0);
@@ -126,9 +139,58 @@ pub fn length(self: Log, io: Io) !u64 {
     return mem.readInt(u64, &buf, .little);
 }
 
-const Batch = struct { n: usize, skipped: u64, more: bool };
+const Batch = struct { n: usize, skipped: u64, more: bool, record: Index.Record };
 
-fn read(self: Log, io: Io, buf: []u8, offset: *?u64, limit: *?u64, done: bool) !Batch {
+fn copy(self: Log, io: Io, buf: []u8, start: u64) !void {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const pos = start + n;
+        const local = pos % self.size;
+        const take = @min(buf.len - n, self.size - local);
+        if (try self.slot(pos).readPositionalAll(io, buf[n..][0..take], local) != take) return error.InvalidLog;
+        n += take;
+    }
+}
+
+// Search backward in bounded chunks. Release the writer between chunks.
+fn tail(self: Log, io: Io, buf: []u8, view: View) !u64 {
+    var pos = try self.length(io);
+    var left = view.tail.?;
+    if (left == 0) return pos;
+    var last = true;
+    var hint: ?u64 = null;
+    while (pos != 0) {
+        if (self.cursor != null) try self.files[0].lock(io, .shared);
+        defer if (self.cursor != null) self.files[0].unlock(io);
+        const end = try self.length(io);
+        const floor = self.oldest(end);
+        if (pos <= floor) return floor;
+        var start = @max(floor, pos -| buf.len);
+        if (view.structured() and self.index != null) {
+            const rec = try self.index.?.find(io, pos - 1, end, &hint);
+            if (hint) |seq| hint = seq -| 2;
+            start = @max(start, rec.start);
+            if (!view.include(rec)) {
+                pos = start;
+                continue;
+            }
+        }
+        var i: usize = @intCast(pos - start);
+        try self.copy(io, buf[0..i], start);
+        while (i != 0) {
+            i -= 1;
+            if (buf[i] == '\n' and !last) {
+                left -= 1;
+                if (left == 0) return start + i + 1;
+            }
+            last = false;
+        }
+        pos = start;
+    }
+    return 0;
+}
+
+fn read(self: Log, io: Io, buf: []u8, offset: *?u64, limit: *?u64, done: bool, structured: bool, hint: *?u64) !Batch {
     if (self.cursor != null) try self.files[0].lock(io, .shared);
     defer if (self.cursor != null) self.files[0].unlock(io);
     const total = try self.length(io);
@@ -136,18 +198,16 @@ fn read(self: Log, io: Io, buf: []u8, offset: *?u64, limit: *?u64, done: bool) !
     const end = limit.* orelse total;
     const oldest_pos = @min(self.oldest(total), end);
     const start = offset.* orelse oldest_pos;
-    var pos = @max(start, oldest_pos);
-    const skipped = pos - start;
-    var n: usize = 0;
-    while (pos < end and n < buf.len) {
-        const local = pos % self.size;
-        const take = @min(buf.len - n, end - pos, self.size - local);
-        if (try self.slot(pos).readPositionalAll(io, buf[n..][0..take], local) != take) return error.InvalidLog;
-        n += take;
-        pos += take;
-    }
-    offset.* = pos;
-    return .{ .n = n, .skipped = skipped, .more = pos < end };
+    const pos = @max(start, oldest_pos);
+    if (pos > end) return error.InvalidLog;
+    const record = if (structured and self.index != null and pos < end)
+        try self.index.?.find(io, pos, end, hint)
+    else
+        Index.Record{ .start = pos, .end = end, .timestamp = null, .stream = .combined };
+    const n: usize = @intCast(@min(buf.len, @min(record.end, end) - pos));
+    try self.copy(io, buf[0..n], pos);
+    offset.* = pos + n;
+    return .{ .n = n, .skipped = pos - start, .more = pos + n < end, .record = record };
 }
 
 // Watch the pinned inode before taking the first snapshot. If the user
@@ -163,23 +223,32 @@ fn watch(file: Io.File) linux.fd_t {
     return -1;
 }
 
-pub fn stream(self: Log, io: Io, follow: bool) !void {
+pub fn stream(self: Log, io: Io, view: View) !void {
     const file = self.cursor orelse self.files[0];
     const out = Io.File.stdout();
-    const events = if (follow) watch(file) else -1;
+    const events = if (view.follow) watch(file) else -1;
     defer if (events >= 0) {
         _ = linux.close(events);
     };
     var buf: [32 * 1024]u8 = undefined;
-    var offset: ?u64 = null;
+    var offset: ?u64 = if (view.tail != null) try self.tail(io, &buf, view) else null;
+    var hint: ?u64 = null;
+    var warned = false;
     var limit: ?u64 = null;
-    var done = !follow;
+    var done = !view.follow;
     while (true) {
         // Check the lifetime lock before reading the final committed bytes.
         done = done or try file.tryLock(io, .shared);
-        const batch = try self.read(io, &buf, &offset, &limit, done);
+        if (view.until) |until| if (time.now(io) >= until) {
+            done = true;
+        };
+        const batch = try self.read(io, &buf, &offset, &limit, done, view.structured(), &hint);
         if (batch.skipped != 0) std.debug.print("zctr: log rotation skipped {d} bytes\n", .{batch.skipped});
-        out.writeStreamingAll(io, buf[0..batch.n]) catch |err| switch (err) {
+        if (!warned and view.structured() and batch.n != 0 and batch.record.timestamp == null) {
+            std.debug.print("zctr: capture metadata unavailable for older records\n", .{});
+            warned = true;
+        }
+        if (batch.n != 0) view.render(io, buf[0..batch.n], batch.record) catch |err| switch (err) {
             error.BrokenPipe => return,
             else => return err,
         };
@@ -192,7 +261,9 @@ pub fn stream(self: Log, io: Io, follow: bool) !void {
             .{ .fd = out.handle, .events = 0 },
             .{ .fd = events, .events = linux.POLL.IN },
         };
-        const result = linux.poll(&fds, fds.len, if (events >= 0) 1000 else 50);
+        var timeout: u64 = if (events >= 0) 1000 else 50;
+        if (view.until) |until| timeout = @min(timeout, 1 + (until -| time.now(io)) / std.time.ns_per_ms);
+        const result = linux.poll(&fds, fds.len, @intCast(timeout));
         switch (linux.errno(result)) {
             .SUCCESS => {},
             .INTR => continue,

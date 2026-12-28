@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     const unit = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/registry.zig"),
+        .root_source_file = b.path("src/unit.zig"),
         .target = target,
         .optimize = optimize,
     }) });

@@ -239,6 +239,28 @@ Omit `--rm` to keep logs for later. A follower that already opened a log
 can finish reading it after removal. Foreground runs and containers started
 before log capture was added return `LogsUnavailable`.
 
+### Select and format records
+
+```sh
+zctr logs --tail 50 --timestamps worker
+zctr logs --since 15m --stream stderr --json worker
+zctr logs --since 2026-01-01T00:00:00Z --until 2026-01-02T00:00:00Z worker
+zctr logs --tail 0 -f worker
+```
+
+Time bounds accept UTC timestamps ending in Z, Unix seconds including
+fractions, or a duration before now using ms, s, m, h or d. The lower
+bound is inclusive and the upper bound exclusive. A follower stops at
+the upper bound. Tail counts lines in the selected output, including
+a final line without a newline.
+
+The local driver captures stdout and stderr separately. A PTY has a
+single tty stream. JSON Lines records include UTC time, stream, encoding,
+log and a partial flag. The timestamp marks the capture, so one read can
+share its time across several lines. A partial line can continue in the
+next record. Non-UTF-8 bytes use base64 in JSON. Raw output remains binary.
+Use `--log-driver=none` on a detached noninteractive run to discard output.
+
 ### Limit disk usage
 
 Each new detached container keeps up to **30 MiB of output** by default,
@@ -260,6 +282,11 @@ file receives another byte, the writer moves to the next file, clearing
 the oldest one if all files have been used. With one file, the next byte
 starts a fresh log. Rotation can split lines. In the example, replay
 returns the last full file plus the partial one, or 1,854,272 bytes.
+
+A separate circular index uses eight header bytes plus 32 bytes per
+capture, capped at the smaller of 65,536 captures and the retention budget
+in bytes. Unindexed bytes remain readable as combined output. A structured
+reader reports missing metadata and time filters skip undated bytes.
 
 The files are reused in place so even a stalled reader cannot keep extra
 generations on disk. Use `logs` to read them in order. If rotation overtakes

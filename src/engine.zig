@@ -188,7 +188,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     defer gate.close();
     try command.appendSlice(arena, &.{ args[1], try arena.print("{d}", .{gate.child}) });
     try command.appendSlice(arena, args[3..]);
-    const log = if (detached) try Log.open(init, .cwd(), def.info.log orelse Log.Config{}, if (Dir.cwd().access(io, "log.pos", .{})) |_| .reopen else |_| .create) else null;
+    const log = if (detached and !def.spec.discard_logs) try Log.open(init, .cwd(), def.info.log orelse Log.Config{}, if (Dir.cwd().access(io, "log.pos", .{})) |_| .reopen else |_| .create) else null;
     defer if (log) |l| l.close(io);
     var pty = if (def.spec.tty and (detached or !Terminal.isTty())) try Terminal.Pty.create() else null;
     defer if (pty) |*p| p.close();
@@ -202,8 +202,8 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
         .inherit_dirs = dirs.items,
         .inherit_files = if (gate.child >= 0) &.{Io.File{ .handle = gate.child, .flags = .{ .nonblocking = false } }} else &.{},
         .stdin = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.interactive) .pipe else .ignore) else .inherit,
-        .stdout = if (pty) |p| .{ .file = p.slave } else if (detached) .pipe else .inherit,
-        .stderr = if (pty) |p| .{ .file = p.slave } else if (detached) .pipe else .inherit,
+        .stdout = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.discard_logs) .ignore else .pipe) else .inherit,
+        .stderr = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.discard_logs) .ignore else .pipe) else .inherit,
     });
     if (pty) |*p| p.release();
     errdefer if (child.id != null) child.kill(io);
@@ -281,7 +281,7 @@ fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel:
                 fds[2].fd = channel;
             }
         }
-        for (fds[0..2]) |*stream| {
+        for (fds[0..2], 0..) |*stream, number| {
             if (stream.revents == 0) continue;
             const n = linux.read(stream.fd, &buf, buf.len);
             if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
@@ -289,7 +289,7 @@ fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel:
                 stream.fd = -1;
                 continue;
             }
-            if (!failed) pos = log.append(io, pos, buf[0..n]) catch {
+            if (!failed) pos = log.append(io, pos, buf[0..n], if (pty != null) .tty else if (number == 0) .stdout else .stderr) catch {
                 failed = true;
                 continue;
             };

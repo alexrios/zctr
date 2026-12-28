@@ -406,7 +406,7 @@ pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
     return files.stdout(self.init, "{s}\n", .{id});
 }
 
-pub fn logs(self: *Runtime, target: Bytes, follow: bool) !u8 {
+pub fn logs(self: *Runtime, target: Bytes, view: output.View) !u8 {
     const io = self.init.io;
     // Pin the log while resolving the name. Removal or reuse of that name
     // cannot redirect a follower, and a slow reader never blocks stop/rm.
@@ -420,7 +420,7 @@ pub fn logs(self: *Runtime, target: Bytes, follow: bool) !u8 {
         break :blk try output.open(self.init, dir, entry.info.log, .read);
     };
     defer log.close(io);
-    try log.stream(io, follow);
+    try log.stream(io, view);
     return 0;
 }
 

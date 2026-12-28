@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -68,6 +69,54 @@ def read_exact(pipe, size):
         assert block, "follower exited early"
         data += block
     return data
+
+
+
+def test_log_view():
+    ident = launch("structured", "sh", "-ec", r"""
+        printf 'one\ntwo\n'
+        /bin/busybox sleep .08
+        printf 'three\n' >&2
+        /bin/busybox sleep .08
+        printf 'four'
+    """)
+    assert cli("wait", ident) == "0"
+    assert logs("--tail", "2", ident) == b"three\nfour"
+    assert logs(ident, "--tail=0") == b""
+    assert logs("--stream=stderr", ident) == b"three\n"
+    assert logs("--stream", "stdout", "-n2", ident) == b"two\nfour"
+    records = [json.loads(row) for row in logs("--json", ident).splitlines()]
+    assert [r["log"] for r in records] == ["one\n", "two\n", "three\n", "four"]
+    assert [r["stream"] for r in records] == ["stdout", "stdout", "stderr", "stdout"]
+    assert records[-1]["partial"]
+    at = records[2]["time"]
+    assert logs("--until", at, ident) == b"one\ntwo\n"
+    assert logs("--since", at, ident) == b"three\nfour"
+    assert logs("--since", "1m", ident) == logs(ident)
+    assert logs("--timestamps", "--tail", "2", ident).startswith(at.encode() + b" three\n")
+    cli("logs", "--since", "2025-02-29T10:00:00Z", ident, error="InvalidTimestamp")
+    index = bundles / ident / "log.meta"
+    assert index.stat().st_mode & 0o777 == 0o600
+    index.unlink()
+    assert logs(ident, "--tail=1") == b"four"
+    cli("rm", ident)
+
+    ident = launch("encoding", "sh", "-ec", r"printf '\377\000'", flags=("--log-max-size=2", "--log-max-files=1"))
+    record = json.loads(logs("-f", "--json", ident))
+    assert record["encoding"] == "base64" and record["log"] == "/wA="
+    assert (bundles / ident / "log.meta").stat().st_size <= 8 + 2 * 32
+    cli("rm", ident)
+    ident = launch("silent", "sh", "-ec", "echo message; exit 42", flags=("--log-driver=none",))
+    assert cli("wait", ident) == "42"
+    assert not list((bundles / ident).glob("output.log*"))
+    cli("logs", ident, error="LogsUnavailable")
+    cli("rm", ident)
+
+    ident = launch("until", "sleep", "10")
+    start = time.monotonic()
+    assert logs("-f", "--until", str(time.time() + .25), ident) == b""
+    assert .15 < time.monotonic() - start < 2
+    cli("rm", "-f", ident)
 
 
 def test_logs():
@@ -345,6 +394,7 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         test_detached()
         test_logs()
+        test_log_view()
         test_rotation()
         test_slow_follower()
         test_conflicts()

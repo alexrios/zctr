@@ -22,7 +22,7 @@ the installed newuidmap and newgidmap helpers.
 
 - Named networks and further isolation and recovery testing
 - Private registries, image transfer, builds and Compose
-- Health checks, restart policies, richer logs and filesystem tools
+- Health checks, restart policies and filesystem tools
 - Cross-architecture testing, benchmarks and release packaging
 
 ## How it works

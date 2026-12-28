@@ -1,6 +1,10 @@
 const std = @import("std");
 const linux = std.os.linux;
 
+// Keep Zig's 256 KiB alternate signal stack for debug stack-overflow traces.
+// Release supervisors use the normal stack for signal handling.
+pub const std_options: std.Options = if (@import("builtin").mode == .debug) .{} else .{ .signal_stack_size = null };
+
 const image = @import("image.zig");
 const catalog = @import("catalog.zig");
 const Runtime = @import("containers.zig");
@@ -27,7 +31,7 @@ const usage =
     \\       zctr stats|top [--json] CONTAINER
     \\       zctr port CONTAINER [PORT[/PROTOCOL]|--json]
     \\       zctr ps [-a|--all]
-    \\       zctr logs [-f|--follow] CONTAINER
+    \\       zctr logs [-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--json] CONTAINER
     \\       zctr stop [-t|--time SECONDS] CONTAINER
     \\       zctr rm [-f|--force] CONTAINER
     \\
@@ -39,7 +43,7 @@ const usage =
     \\  --memory SIZE --memory-swap SIZE --cpus COUNT --cpu-shares SHARES --cpuset-cpus LIST
     \\  --pids-limit COUNT --ulimit NAME=SOFT[:HARD]
     \\  --stop-signal SIGNAL --stop-timeout SECONDS
-    \\Detached log options: --log-max-size SIZE (default 10MiB) --log-max-files COUNT (1-32, default 3)
+    \\Detached log options: --log-driver local|none --log-max-size SIZE (default 10MiB) --log-max-files COUNT (1-32, default 3)
     \\
 ;
 
@@ -129,9 +133,8 @@ fn run(init: std.process.Init) !u8 {
         if (args.len < 3) return error.Usage;
         const target = args[args.len - 1];
         if (eq(args[1], "logs")) {
-            if (args.len > 4 or std.mem.startsWith(u8, target, "-") or
-                (args.len == 4 and !eq(args[2], "-f") and !eq(args[2], "--follow"))) return error.Usage;
-            return runtime.logs(target, args.len == 4);
+            const view = try @import("logs.zig").View.parse(io, params);
+            return runtime.logs(view.target.?, view);
         }
         if (eq(args[1], "rm")) {
             if (args.len > 4 or (args.len == 4 and !eq(args[2], "-f") and !eq(args[2], "--force"))) return error.Usage;

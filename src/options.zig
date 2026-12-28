@@ -42,6 +42,7 @@ pub const Spec = struct {
     gid_count: u32 = 0,
     interactive: bool = false,
     tty: bool = false,
+    discard_logs: bool = false,
     read_only: bool = false,
     rootfs: ?Bytes = null,
     root_identity: ?struct { inode: u64, major: u32, minor: u32 } = null,
@@ -171,6 +172,9 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
             try mounts.append(arena, try volumes.Mount.parse(init, v, true));
         } else if (try value(args, &pos, "--tmpfs")) |v| {
             try tmpfs.append(arena, v);
+        } else if (try value(args, &pos, "--log-driver")) |v| {
+            if (!eq(v, "local") and !eq(v, "none")) return error.InvalidLogDriver;
+            opt.spec.discard_logs = eq(v, "none");
         } else if (try value(args, &pos, "--log-max-size")) |v| {
             if (opt.log == null) opt.log = .{};
             opt.log.?.size = try Log.Config.parseSize(v);
@@ -187,6 +191,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     }
     if (pos >= args.len or ((opt.local or mode == .exec) and pos + 1 == args.len)) return error.Usage;
     if (mode == .create and (opt.detached or opt.remove)) return error.Usage;
+    if (opt.spec.discard_logs and (opt.log != null or opt.spec.interactive or opt.spec.tty or (!opt.detached and mode == .run))) return error.IncompatibleLogDriver;
     if (opt.log) |config| {
         if (!opt.detached and mode == .run) return error.LogOptionsRequireDetach;
         try config.validate();
