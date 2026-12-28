@@ -49,3 +49,7 @@ run = [
     "bash test.sh zig-out/bin/zctr",
     "python3 tests/distribution.py zig-out/bin/zctr",
 ]
+
+[tasks.test-upgrade]
+depends = ["build"]
+run = "python3 tests/upgrade.py zig-out/bin/zctr"

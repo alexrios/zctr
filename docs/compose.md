@@ -101,7 +101,7 @@ multiple Compose files, extension fields and YAML anchors. This is
 one-shot orchestration. Individual restart policies continue to work
 without a project daemon.
 
-The [offline suite](../tests/compose.py) uses a scratch image. Run
+The [offline suite](https://github.com/alexrios/zctr/blob/main/tests/compose.py) uses a scratch image. Run
 `mise run test-compose` in a normal user session for the
-[three-service example](../tests/compose_workloads.py) with real
+[three-service example](https://github.com/alexrios/zctr/blob/main/tests/compose_workloads.py) with real
 PostgreSQL, Redis and HTTP requests.

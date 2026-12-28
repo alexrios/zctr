@@ -24,12 +24,49 @@ The status and evidence below form the feature compatibility matrix.
 | 15. Compose | Verified | Start an app with PostgreSQL and Redis, check discovery, health ordering, persistence, project ownership and teardown. | [Supported subset](docs/compose.md). tests/compose.py covers validation, project isolation, rollback, orphans, foreground interruption and concurrent up. tests/compose_workloads.py served HTTP 200 with three healthy services. PostgreSQL and Redis counters advanced together from 1 to 4 through restart, stop/start and recreation. |
 | 16. CLI | Verified | Check discoverability, configuration, filtering, structured output, errors and shell completions. | tests/cli.py covered the command index, grouped aliases, JSON errors, restricted configuration, redaction, list filters and order. Bash and Fish returned command suggestions. A Zsh 5.9 PTY completed compose down. See the [CLI reference](docs/cli.md). |
 | 17. Performance | Verified | Measure cold and warm operations, concurrency, memory, logging, builds and collection on an identified machine. | [Six measured runs and raw data](docs/performance.md) on x86_64. Full-ID inspect took 0.465 ms and a cached build took 11.065 ms at the median. The four-process batch was 7.8% slower. Tested local rootless Podman and Docker separately. |
-| 18. Release | In progress | Run regression and acceptance suites, reproduce release builds, distinguish native from cross-target checks and document installation and recovery. | Native baseline verified. Packaging, CI and additional checks pending. |
+| 18. Release | Verified | Run regression and acceptance suites, reproduce release builds, distinguish native from cross-target checks and document installation and recovery. | See [release evidence](#release-evidence), [installation and upgrade](docs/install.md), [recovery](docs/troubleshooting.md) and the [release checklist](docs/release.md). |
 
-The implementation starts with persistence and process ownership because
-restart, attach, network cleanup and filesystem utilities share those contracts.
-Builds follow verified image import and snapshotting. Compose follows single
-service orchestration and network tests.
+## Release evidence
+
+The engine sources in [92f2394](https://github.com/alexrios/zctr/commit/92f2394)
+were tested on 2026-12-28. The local host used an unprivileged account on
+Linux 7.1.5 x86_64, ext4, Zig 0.17.1 and crun 1.14.1. The full test and
+Alpine build completed 20/20 steps with 15/15 Zig tests. The extracted
+x86_64 ReleaseSafe binary also passed the offline suite, Alpine, the
+loopback registry and the service tests in isolated XDG directories.
+
+Two builds from separate directories with independent compiler caches
+produced byte-identical tarballs for both targets. A clean install under a
+temporary home ran Alpine 3.25.1. These local packages target glibc 2.36
+and the baseline CPU for each architecture. No binary release was uploaded.
+
+| Environment | Verified coverage | Limits |
+| --- | --- | --- |
+| Local x86_64 | Interactive, network, database, resource, build, Compose and recovery scenarios A through G below. | No cpuset delegation, physical reboot or persistent service installation. |
+| [GitHub Ubuntu 24.04, x86_64 and ARM64](https://github.com/alexrios/zctr/actions/runs/52224825331) | Both native packages ran version, archive round trips and Compose parsing. Both machines passed the Zig tests. | User namespace mapping was denied. The container step was skipped on these runners. |
+| [GitHub Ubuntu 22.04, x86_64 and ARM64](https://github.com/alexrios/zctr/actions/runs/52224841822) | Native source builds ran rootless BusyBox with crun 0.17, a local rootfs and imported OCI images. Archive round trips and failed-load recovery passed. | The full network, cgroup and database suites ran on local x86_64 only. |
+
+- **A**. An Alpine 3.25.1 PTY resized from 24×79 to 52×120, returned 39
+  and restored terminal settings.
+- **B**. nginx 1.31.11 served HTTP, logged the request, reported its version
+  through exec and shut down cleanly. Separate IPv4 and IPv6 requests both
+  returned HTTP 200. Port tests used dynamic loopback addresses.
+- **C**. A PostgreSQL 17 row survived restart and recreation with the same
+  named volume. Both connections accepted SQL after startup.
+- **D**. Kernel files reported 256 MiB memory, 128 MiB swap, a half-CPU
+  quota, weight 39 and 128 processes. A separate memory-bound workload
+  reported an OOM kill. The missing cpuset controller produced exit 125.
+- **E**. The Alpine-to-nginx multi-stage build served HTTP 200 and passed
+  its health check. Rebuilding reused 8/8 steps and kept the image digest.
+- **F**. The application, PostgreSQL and Redis were healthy. Four HTTP 200
+  responses showed both counters progressing together from 1 to 4 through
+  restart, stop/start and recreation. Teardown released volumes and networks.
+- **G**. The suite checked immutable layers, retained leases, concurrent
+  metadata, interrupted transfers, log rotation, runtime and supervisor
+  loss, empty cgroup recovery and cleanup. A separate upgrade from
+  [c96e563](https://github.com/alexrios/zctr/commit/c96e563) reused an Alpine
+  layer with the same inode and ctime, read the old log, stopped the
+  running container and removed it.
 
 ## Backlog after the initial release
 

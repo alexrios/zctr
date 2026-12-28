@@ -21,20 +21,27 @@ the installed newuidmap and newgidmap helpers. Compose requires libyaml-0.so.2.
 
 ## Still to cover
 
-- Further isolation and recovery testing
-- More Compose directives and build instructions
-- Cross-architecture testing and release packaging
+- Independent isolation review and recovery after a real host reboot
+- CPU affinity on a host with delegated cpuset and more ARM64 workloads
+- More Compose directives, build instructions and multi-platform image operations
 
 ## How it works
 
-Zig checks image digests and atomically publishes layers in a per-user
-cache. Each container mounts those layers read-only in a private mount
-namespace. OverlayFS isolates writes. Image leases protect shared data from
-garbage collection. crun starts the workload and a per-container helper
-rotates detached logs.
+zctr checks image digests and atomically publishes layers in a per-user
+cache. Readers hold a shared lock until they acquire an image lease.
+Garbage collection takes an exclusive lock and preserves leased layers.
 
-zctr rejects UID 0. It checks runtime identity before sending signals and
-never falls back to privileged execution. Digests check content integrity.
+crun starts each workload in private namespaces. OverlayFS keeps writes
+separate from read-only layers. Persistent containers keep their definitions
+and writes if the runtime directory is lost. A per-container supervisor rotates
+detached logs. Slow readers keep their original files open across rotation
+and name reuse.
+
+zctr rejects UID 0, checks process identity before sending signals and
+publishes ports on loopback by default. It reports unavailable mappings
+and limits without escalating privileges. Digests verify content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[CLI and configuration](docs/cli.md) · [Usage](docs/usage.md) · [Images](docs/images.md) · [Builds](docs/build.md) · [Compose](docs/compose.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[Install and upgrade](docs/install.md) · [CLI and configuration](docs/cli.md) · [Usage](docs/usage.md) · [Troubleshooting](docs/troubleshooting.md)
+
+[Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [Release checklist](docs/release.md) · [AGPL-3.0-only](LICENSE)

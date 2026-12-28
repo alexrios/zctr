@@ -61,9 +61,10 @@ the image is an argument to the process. A command replaces image Cmd and
 follows the image Entrypoint. `--entrypoint CMD` replaces both. An empty
 entrypoint clears it. `-w` overrides WorkingDir. `--hostname` overrides zctr.
 
-Environment values are applied from image Env, each `--env-file` in order,
-then `-e` or `--env` in order. The last value for a key wins. Files contain
-literal NAME=value lines. Blank lines and lines starting with # are skipped.
+Environment values are applied from image Env, [configuration](cli.md#defaults),
+each `--env-file` in order, then `-e` or `--env` in order. The last value for
+a key wins. Files contain literal NAME=value lines. Blank lines and lines
+starting with # are skipped.
 A bare name takes the host value or removes the key if unset. Inspection
 omits environment values. The private definition contains them in plaintext.
 
@@ -359,8 +360,9 @@ startup with exit status 125.
 
 ## Images and cache
 
-The native Zig client implements public [OCI distribution](https://github.com/opencontainers/distribution-spec/blob/main/spec.md)
-pulls and [anonymous bearer authentication](https://docs.docker.com/reference/api/registry/auth/).
+The native Zig client implements [OCI distribution](https://github.com/opencontainers/distribution-spec/blob/main/spec.md)
+pulls, pushes and [bearer authentication](https://docs.docker.com/reference/api/registry/auth/).
+See [image distribution](images.md) for login, policy and archive formats.
 It accepts tags and SHA-256 digests, selects a native Linux image from
 OCI indexes or Docker manifest lists, and supports OCI and Docker schema 2
 manifests. Use a hostname and optional port for another HTTPS registry.
@@ -388,7 +390,8 @@ missing layers from the cached blobs, including with `--pull=never`.
 Plain, gzip and zstd tar layers are supported. Limits per image are 128
 layers, 512 MiB of stored layer data and 1 GiB of uncompressed tar data.
 Allow space on the cache filesystem for the shared directories and one
-temporary uncompressed tar per writer. Cached layers have no automatic eviction.
+temporary uncompressed tar per writer for compressed layers. Plain layers use
+the existing blob directly. Cached layers have no automatic eviction.
 
 The extractor supports files, directories, symlinks and hard links to
 earlier regular files in the same layer. It restores user attributes on

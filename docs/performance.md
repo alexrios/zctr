@@ -126,5 +126,5 @@ Its RSS rose from 4,092 to 16,372 KiB in five seconds. After switching
 to the lifetime lock, RSS stayed at 3,628 KiB across six measurements.
 Both runs used native ReleaseSafe. Samples came from smaps_rollup at
 0.2 seconds and then once per second. The regression in
-[tests/recovery.py](../tests/recovery.py) bounds reads while waiting and
+[tests/recovery.py](https://github.com/alexrios/zctr/blob/main/tests/recovery.py) bounds reads while waiting and
 checks that stopping the workload still reports exit code 137.
