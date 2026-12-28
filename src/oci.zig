@@ -1,0 +1,177 @@
+//! Construct an OCI configuration only after entering the private mount
+//! namespace. User lookup and mount validation see the same root as crun.
+const Terminal = @import("terminal.zig");
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+const files = @import("files.zig");
+const users = @import("users.zig");
+const layer = @import("layer.zig");
+const overlay = @import("overlay.zig");
+const Options = @import("options.zig");
+const eq = Options.eq;
+const Bytes = []const u8;
+const List = std.ArrayList(Bytes);
+
+pub const Mount = struct {
+    destination: Bytes,
+    type: Bytes,
+    source: Bytes,
+    options: []const Bytes,
+};
+
+fn capability(arena: mem.Allocator, key: Bytes) !Bytes {
+    const raw = mem.cutPrefix(u8, key, "CAP_") orelse key;
+    const names = [_]Bytes{ "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE" };
+    for (names) |name| if (std.ascii.eqlIgnoreCase(name, raw)) return arena.print("CAP_{s}", .{name});
+    return error.InvalidCapability;
+}
+
+fn capabilities(arena: mem.Allocator, spec: Options.Spec, uid: u32) ![]const Bytes {
+    var caps = std.StringArrayHashMapUnmanaged(void).empty;
+    if (uid == 0 and spec.userns != .single) {
+        for ([_]Bytes{ "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_NET_BIND_SERVICE" }) |c| try caps.put(arena, c, {});
+    }
+    for (spec.caps_drop) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "ALL")) caps.clearRetainingCapacity() else _ = caps.orderedRemove(try capability(arena, name));
+    }
+    for (spec.caps_add) |name| try caps.put(arena, try capability(arena, name), {});
+    return caps.keys();
+}
+
+fn temporary(arena: mem.Allocator, value: Bytes) !Mount {
+    var parts = mem.splitScalar(u8, value, ':');
+    const dest = parts.next().?;
+    try files.absolute(dest);
+    if (eq(dest, "/") or eq(dest, "/dev") or eq(dest, "/proc") or mem.startsWith(u8, dest, "/proc/") or mem.startsWith(u8, dest, "/sys/")) return error.ReservedMountPath;
+    var flags: List = .empty;
+    try flags.appendSlice(arena, &.{ "nosuid", "nodev" });
+    var has_size = false;
+    if (parts.next()) |opts| {
+        var it = mem.splitScalar(u8, opts, ',');
+        while (it.next()) |opt| {
+            if (mem.cutPrefix(u8, opt, "size=")) |v| {
+                if (try @import("logs.zig").Config.parseSize(v) == 0) return error.InvalidTmpfs;
+                has_size = true;
+            } else if (mem.cutPrefix(u8, opt, "mode=")) |v| {
+                _ = std.fmt.parseInt(u12, v, 8) catch return error.InvalidTmpfs;
+            } else if (!eq(opt, "ro") and !eq(opt, "rw") and !eq(opt, "noexec") and !eq(opt, "exec") and !eq(opt, "nodev") and !eq(opt, "nosuid")) return error.InvalidTmpfs;
+            try flags.append(arena, opt);
+        }
+    }
+    if (parts.next() != null) return error.InvalidTmpfs;
+    if (!has_size) try flags.append(arena, "size=64m");
+    return .{ .destination = dest, .type = "tmpfs", .source = "tmpfs", .options = flags.items };
+}
+
+const blocked = [_]Bytes{
+    "acct",            "add_key",     "bpf",           "delete_module",     "finit_module",    "init_module", "ioperm",           "iopl",              "kcmp",
+    "kexec_file_load", "kexec_load",  "keyctl",        "lookup_dcookie",    "mount",           "move_mount",  "open_tree",        "fsconfig",          "fsmount",
+    "fsopen",          "fspick",      "mount_setattr", "open_by_handle_at", "perf_event_open", "pivot_root",  "process_vm_readv", "process_vm_writev", "ptrace",
+    "reboot",          "request_key", "setns",         "settimeofday",      "swapoff",         "swapon",      "syslog",           "umount2",           "unshare",
+    "userfaultfd",
+};
+
+pub fn write(init: std.process.Init, spec: Options.Spec) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const path = spec.rootfs orelse overlay.merged;
+    const root = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer root.close(io);
+    const user = try users.resolve(init, root, spec);
+
+    if (spec.rootfs == null and !eq(spec.cwd, "/")) {
+        const wd = try layer.openPath(io, root, spec.cwd[1..], true);
+        wd.close(io);
+    }
+    var mounts: std.ArrayList(Mount) = .empty;
+    try mounts.appendSlice(arena, &.{
+        .{ .destination = "/proc", .type = "proc", .source = "proc", .options = &.{ "nosuid", "nodev", "noexec", "ro" } },
+        .{ .destination = "/dev", .type = "tmpfs", .source = "tmpfs", .options = &.{ "nosuid", "mode=755", "size=4m" } },
+        .{ .destination = "/dev/pts", .type = "devpts", .source = "devpts", .options = &.{ "nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620" } },
+        .{ .destination = "/dev/shm", .type = "tmpfs", .source = "shm", .options = &.{ "nosuid", "nodev", "noexec", "mode=1777", "size=64m" } },
+    });
+    var tmp = false;
+    for (spec.tmpfs) |raw| {
+        const m = try temporary(arena, raw);
+        for (mounts.items) |other| if (eq(other.destination, m.destination)) return error.DuplicateMount;
+        if (eq(m.destination, "/tmp")) tmp = true;
+        const dir = try layer.openPath(io, root, m.destination[1..], spec.rootfs == null);
+        dir.close(io);
+        try mounts.append(arena, m);
+    }
+    if (!tmp) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
+
+    if (spec.rootfs == null and !eq(spec.network, "none")) {
+        const etc = try layer.openPath(io, root, "etc", true);
+        defer etc.close(io);
+        const source = if (eq(spec.network, "host")) "/etc/resolv.conf" else blk: {
+            try files.atomic(io, .cwd(), "resolv.conf", "nameserver 169.254.1.1\noptions timeout:2 attempts:3\n");
+            break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
+        };
+        const target = etc.statFile(io, "resolv.conf", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (target) |t| if (t.kind != .file) return error.UnsafeResolverPath;
+        try mounts.append(arena, .{ .source = source, .type = "bind", .destination = "/etc/resolv.conf", .options = &.{ "bind", "ro", "nosuid", "nodev", "noexec", "rprivate" } });
+    }
+    const Namespace = struct { type: Bytes };
+    const namespaces = [_]Namespace{ .{ .type = "pid" }, .{ .type = "mount" }, .{ .type = "uts" }, .{ .type = "ipc" }, .{ .type = "network" }, .{ .type = "user" } };
+    var ns: std.ArrayList(Namespace) = .empty;
+    try ns.appendSlice(arena, namespaces[0..4]);
+    if (eq(spec.network, "none")) try ns.append(arena, .{ .type = "network" });
+    if (spec.keep_uid != 0) try ns.append(arena, .{ .type = "user" });
+    const config = .{
+        .ociVersion = "1.0.2",
+        .hostname = spec.hostname,
+        .root = .{ .path = path, .readonly = spec.rootfs != null or spec.read_only },
+        .process = try process(arena, spec, user),
+        .mounts = mounts.items,
+        .linux = .{
+            .namespaces = ns.items,
+            .uidMappings = users.keepMappings(spec.keep_uid, spec.uid_count),
+            .gidMappings = users.keepMappings(spec.keep_gid, spec.gid_count),
+            .rootfsPropagation = "private",
+            .maskedPaths = .{ "/proc/kcore", "/proc/keys", "/proc/timer_list", "/proc/sysrq-trigger", "/proc/acpi", "/proc/scsi", "/proc/asound", "/proc/interrupts", "/proc/sched_debug", "/sys/firmware" },
+            .readonlyPaths = .{ "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys" },
+            .seccomp = .{
+                .defaultAction = "SCMP_ACT_ALLOW",
+                .syscalls = .{.{ .names = blocked, .action = "SCMP_ACT_ERRNO", .errnoRet = 1 }},
+            },
+        },
+    };
+    try files.write(init, .cwd(), "config.json", config);
+}
+
+const Caps = struct {
+    bounding: []const Bytes,
+    effective: []const Bytes,
+    permitted: []const Bytes,
+    inheritable: []const Bytes = &.{},
+    ambient: []const Bytes = &.{},
+};
+
+pub const Process = struct {
+    terminal: bool,
+    consoleSize: ?Terminal.Size,
+    user: users.User,
+    args: []const Bytes,
+    env: []const Bytes,
+    cwd: Bytes,
+    noNewPrivileges: bool = true,
+    capabilities: Caps,
+};
+
+pub fn process(arena: mem.Allocator, spec: Options.Spec, user: users.User) !Process {
+    const caps = try capabilities(arena, spec, user.uid);
+    return .{
+        .terminal = spec.tty,
+        .consoleSize = if (spec.tty) Terminal.size() else null,
+        .user = user,
+        .args = spec.argv,
+        .env = spec.env,
+        .cwd = spec.cwd,
+        .capabilities = .{ .bounding = caps, .effective = caps, .permitted = caps },
+    };
+}

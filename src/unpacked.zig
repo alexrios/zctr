@@ -27,15 +27,20 @@ pub const Layers = struct {
     }
 };
 
-pub const Lease = struct { digest: Bytes, bundle: Bytes };
+pub const Lease = struct { digest: Bytes, bundle: Bytes, definition: ?Bytes = null };
 
 pub fn readLease(io: Io, file: Io.File, id: Bytes, buf: []u8) !Lease {
     const n = try file.readPositionalAll(io, buf, 0);
     const parts = std.mem.cutScalar(u8, buf[0..n], '\n') orelse return error.InvalidLease;
-    if (n == buf.len or !std.fs.path.isAbsolute(parts[1]) or
-        !std.mem.eql(u8, std.fs.path.basename(parts[1]), id)) return error.InvalidLease;
+    const paths = std.mem.cutScalar(u8, parts[1], '\n');
+    const bundle = if (paths) |p| p[0] else parts[1];
+    if (n == buf.len or !std.fs.path.isAbsolute(bundle) or
+        !std.mem.eql(u8, std.fs.path.basename(bundle), id)) return error.InvalidLease;
+    if (paths) |p| {
+        if (!std.fs.path.isAbsolute(p[1]) or !std.mem.eql(u8, std.fs.path.basename(p[1]), id)) return error.InvalidLease;
+    }
     try Content.validate(parts[0]);
-    return .{ .digest = parts[0], .bundle = parts[1] };
+    return .{ .digest = parts[0], .bundle = bundle, .definition = if (paths) |p| p[1] else null };
 }
 
 // Never hold up lifecycle operations behind a collection. GC removes
@@ -50,13 +55,13 @@ pub fn release(init: std.process.Init, bundle: Bytes) !void {
     const file = try leases.openFile(io, id, .{ .follow_symlinks = false });
     defer file.close(io);
     if (!try file.tryLock(io, .exclusive)) return;
-    var buf: [Dir.max_path_bytes + 72]u8 = undefined;
+    var buf: [2 * Dir.max_path_bytes + 73]u8 = undefined;
     const lease = try readLease(io, file, id, &buf);
     if (std.mem.eql(u8, lease.bundle, bundle)) try leases.deleteFile(io, id);
 }
 
 /// Returns open lower directories in OverlayFS order (newest first).
-pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes) !Layers {
+pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes, definition: ?Bytes) !Layers {
     const io = store.io;
     const cache = try store.dir.createDirPathOpen(io, "layers/v1", .{
         .permissions = .fromMode(0o700),
@@ -94,10 +99,11 @@ pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes) !Layers {
     const leases = try store.dir.openDir(io, "leases", .{ .follow_symlinks = false });
     defer leases.close(io);
     const id = std.fs.path.basename(bundle);
-    var tmp = try leases.createFileAtomic(io, id, .{ .permissions = .fromMode(0o600) });
+    var tmp = try leases.createFileAtomic(io, id, .{ .replace = true, .permissions = .fromMode(0o600) });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, try store.arena.print("{s}\n{s}", .{ img.digest, bundle }));
-    try tmp.link(io);
+    if (definition) |path| try tmp.file.writeStreamingAll(io, try store.arena.print("\n{s}", .{path}));
+    try tmp.replace(io);
     return .{
         .dirs = roots[0..count],
         .file_whiteouts = file_whiteouts,
@@ -132,6 +138,10 @@ fn ensure(store: *image.Store, cache: Dir, desc: image.Descriptor, id: Bytes, li
             const content = try layer.decode(store, desc, null, limit);
             try content.check(id, cached.info.size);
             try dir.writeFile(io, .{ .sub_path = proof, .data = "" });
+        };
+        dir.access(io, "owners", .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            try layer.recoverOwners(store, dir, desc, limit);
         };
         return cached;
     } else |err| if (err != error.FileNotFound) return err;

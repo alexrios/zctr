@@ -61,7 +61,7 @@ def image(*layers, user="", arch=None):
 
 
 def command(desc, *args):
-    return [sys.argv[1], "run", "--pull=never", "fixture@" + desc["digest"], *args]
+    return [sys.argv[1], "run", "--network=none", "--userns=single", "--pull=never", "fixture@" + desc["digest"], *args]
 
 
 def run(desc, *args, code=0, error=None):
@@ -218,6 +218,8 @@ native = {"x86_64": "amd64", "aarch64": "arm64", "riscv64": "riscv64"}[platform.
 with tempfile.TemporaryDirectory() as cache:
     cache_home = Path(cache) / "cache with spaces,colon:ok"
     os.environ["XDG_RUNTIME_DIR"] = str(Path(cache) / "runtime")
+    os.environ["XDG_DATA_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "data")
+    os.environ["XDG_CONFIG_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "config")
     os.environ["XDG_CACHE_HOME"] = str(cache_home)
     blobs = cache_home / "zctr/blobs/sha256"
     layers = cache_home / "zctr/layers/v1"
@@ -391,6 +393,30 @@ def test_catalog(root):
     assert not any(p.is_file() for p in root.rglob("*"))
 
 
+def test_persistence(root):
+    base = layer({"bin/busybox": Path(shutil.which("busybox")).read_bytes(),
+                  "work/value": b"original", "work/once": b"one"}, True)
+    name = "fixture@" + image(base)["digest"]
+    cid = zctr("create", "--name", "persistent", "--network=none", "--pull=never", name,
+               "echo run >> value; /bin/busybox rm -f once; /bin/busybox cat value; exit 63")
+    shared = layers / base[1][7:] / "rootfs"
+    initial = tree_state(shared)
+    zctr("rmi", name)
+    assert "layers=0" in zctr("gc")
+    zctr("start", cid)
+    assert zctr("wait", cid) == "63"
+    assert zctr("logs", cid) == "originalrun"
+    assert "layers=0" in zctr("gc")
+    shutil.rmtree(os.environ["XDG_RUNTIME_DIR"])
+    assert zctr("start", "persistent") == cid
+    assert zctr("wait", cid) == "63"
+    assert zctr("logs", cid) == "originalrun\nrun"
+    assert tree_state(shared) == initial
+    zctr("rm", "persistent")
+    assert "layers=1" in zctr("gc")
+    assert not shared.exists()
+
+
 def test_detached(root):
     base = layer({"bin/busybox": Path(shutil.which("busybox")).read_bytes(), "work/id": b"shared"}, True)
     name = "fixture@" + image(base)["digest"]
@@ -454,9 +480,12 @@ def test_detached(root):
 with tempfile.TemporaryDirectory() as cache:
     os.environ["XDG_CACHE_HOME"] = cache
     os.environ["XDG_RUNTIME_DIR"] = str(Path(cache) / "runtime")
+    os.environ["XDG_DATA_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "data")
+    os.environ["XDG_CONFIG_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "config")
     root = Path(cache) / "zctr"
     blobs = root / "blobs/sha256"
     layers = root / "layers/v1"
     test_catalog(root)
+    test_persistence(root)
     test_detached(root)
 print("Offline image catalog and garbage collection tests passed")

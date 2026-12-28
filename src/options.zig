@@ -1,0 +1,241 @@
+//! Parse engine flags only up to IMAGE. The rest belongs to the workload.
+const std = @import("std");
+const image = @import("image.zig");
+const Runtime = @import("containers.zig");
+const Network = @import("network.zig");
+const Log = @import("logs.zig");
+const files = @import("files.zig");
+const linux = std.os.linux;
+const Bytes = []const u8;
+const List = std.ArrayList(Bytes);
+const Options = @This();
+
+detached: bool = false,
+remove: bool = false,
+name: ?Bytes = null,
+log: ?Log.Config = null,
+policy: image.Policy = .missing,
+local: bool = false,
+target: Bytes = "",
+command: []const Bytes = &.{},
+env: List = .empty,
+env_files: List = .empty,
+workdir: ?Bytes = null,
+entrypoint: ?Bytes = null,
+user: ?Bytes = null,
+stop_signal: ?u8 = null,
+spec: Spec = .{},
+
+pub const Spec = struct {
+    argv: []const Bytes = &.{},
+    env: []const Bytes = &.{},
+    cwd: Bytes = "/",
+    hostname: Bytes = "zctr",
+    user: Bytes = "",
+    groups: []const Bytes = &.{},
+    userns: enum { auto, single, private, @"keep-id" } = .auto,
+    keep_uid: u32 = 0,
+    keep_gid: u32 = 0,
+    uid_count: u32 = 0,
+    gid_count: u32 = 0,
+    interactive: bool = false,
+    tty: bool = false,
+    read_only: bool = false,
+    rootfs: ?Bytes = null,
+    digest: ?Bytes = null,
+    stop_signal: u8 = 15,
+    stop_timeout: u16 = 3,
+    network: Bytes = "pasta",
+    ports: []const Network.Port = &.{},
+    tmpfs: []const Bytes = &.{},
+    caps_add: []const Bytes = &.{},
+    caps_drop: []const Bytes = &.{},
+};
+
+pub fn signal(name: Bytes) !u8 {
+    const short = std.mem.cutPrefix(u8, name, "SIG") orelse name;
+    if (std.meta.stringToEnum(linux.SIG, short)) |sig| return @intCast(@backingInt(sig));
+    const n = std.fmt.parseInt(u8, short, 10) catch return error.InvalidSignal;
+    if (n == 0 or n > 64) return error.InvalidSignal;
+    return n;
+}
+
+pub fn eq(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn value(args: []const Bytes, pos: *usize, comptime key: Bytes) !?Bytes {
+    const arg = args[pos.*];
+    if (std.mem.cutPrefix(u8, arg, key ++ "=")) |v| return v;
+    if (key.len == 2 and arg.len > 2 and std.mem.startsWith(u8, arg, key)) return arg[2..];
+    if (!eq(arg, key)) return null;
+    pos.* += 1;
+    if (pos.* == args.len) return error.Usage;
+    return args[pos.*];
+}
+
+pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, create, exec }) !Options {
+    const arena = init.arena.allocator();
+    var opt: Options = .{};
+    var pos: usize = 0;
+    var tmpfs: List = .empty;
+    var ports: std.ArrayList(Network.Port) = .empty;
+    var network: ?Bytes = null;
+    var groups: List = .empty;
+    var caps_add: List = .empty;
+    var caps_drop: List = .empty;
+    while (pos < args.len) : (pos += 1) {
+        const arg = args[pos];
+        if (eq(arg, "--")) {
+            pos += 1;
+            break;
+        }
+        if (arg.len == 0 or arg[0] != '-') break;
+        if (arg.len > 1 and arg[1] != '-' and std.mem.findNone(u8, arg[1..], "dit") == null) {
+            for (arg[1..]) |c| switch (c) {
+                'd' => opt.detached = true,
+                'i' => opt.spec.interactive = true,
+                't' => opt.spec.tty = true,
+                else => unreachable,
+            };
+            continue;
+        }
+        if (eq(arg, "--detach")) {
+            opt.detached = true;
+        } else if (eq(arg, "--interactive")) {
+            opt.spec.interactive = true;
+        } else if (eq(arg, "--tty")) {
+            opt.spec.tty = true;
+        } else if (try value(args, &pos, "--env") orelse try value(args, &pos, "-e")) |v| {
+            try opt.env.append(arena, v);
+        } else if (try value(args, &pos, "--env-file")) |v| {
+            try opt.env_files.append(arena, v);
+        } else if (try value(args, &pos, "--workdir") orelse try value(args, &pos, "-w")) |v| {
+            files.absolute(v) catch return error.InvalidWorkingDirectory;
+            opt.workdir = v;
+        } else if (try value(args, &pos, "--user") orelse try value(args, &pos, "-u")) |v| {
+            if (v.len == 0) return error.InvalidUser;
+            opt.user = v;
+        } else if (mode == .exec) {
+            return error.Usage;
+        } else if (eq(arg, "--rm")) {
+            opt.remove = true;
+        } else if (eq(arg, "--read-only")) {
+            opt.spec.read_only = true;
+        } else if (try value(args, &pos, "--name")) |v| {
+            if (opt.name != null) return error.Usage;
+            if (!Runtime.validName(v)) return error.InvalidContainerName;
+            opt.name = v;
+        } else if (try value(args, &pos, "--entrypoint")) |v| {
+            opt.entrypoint = v;
+        } else if (try value(args, &pos, "--hostname") orelse try value(args, &pos, "-h")) |v| {
+            if (!Runtime.validName(v) or std.mem.findScalar(u8, v, '_') != null) return error.InvalidHostname;
+            opt.spec.hostname = v;
+        } else if (try value(args, &pos, "--userns")) |v| {
+            opt.spec.userns = std.meta.stringToEnum(@TypeOf(opt.spec.userns), v) orelse return error.InvalidUserNamespace;
+        } else if (try value(args, &pos, "--group-add")) |v| {
+            try groups.append(arena, v);
+        } else if (try value(args, &pos, "--cap-add")) |v| {
+            try caps_add.append(arena, v);
+        } else if (try value(args, &pos, "--cap-drop")) |v| {
+            try caps_drop.append(arena, v);
+        } else if (try value(args, &pos, "--stop-signal")) |v| {
+            opt.stop_signal = try signal(v);
+        } else if (try value(args, &pos, "--stop-timeout")) |v| {
+            opt.spec.stop_timeout = std.fmt.parseInt(u16, v, 10) catch return error.InvalidStopTimeout;
+        } else if (try value(args, &pos, "--network")) |v| {
+            if (!eq(v, "pasta") and !eq(v, "none") and !eq(v, "host")) return error.InvalidNetwork;
+            network = v;
+        } else if (try value(args, &pos, "--publish") orelse try value(args, &pos, "-p")) |v| {
+            const port = try Network.Port.parse(init.io, v);
+            for (ports.items) |p| if (port.host_port == p.host_port and port.protocol == p.protocol and eq(port.host_ip, p.host_ip)) return error.DuplicatePort;
+            if (ports.items.len >= 128) return error.TooManyPorts;
+            try ports.append(arena, port);
+        } else if (try value(args, &pos, "--tmpfs")) |v| {
+            try tmpfs.append(arena, v);
+        } else if (try value(args, &pos, "--log-max-size")) |v| {
+            if (opt.log == null) opt.log = .{};
+            opt.log.?.size = try Log.Config.parseSize(v);
+        } else if (try value(args, &pos, "--log-max-files")) |v| {
+            if (opt.log == null) opt.log = .{};
+            opt.log.?.files = std.fmt.parseInt(u8, v, 10) catch return error.InvalidLogFiles;
+        } else if (eq(arg, "--rootfs")) {
+            opt.local = true;
+            pos += 1;
+            break;
+        } else if (try value(args, &pos, "--pull")) |v| {
+            opt.policy = std.meta.stringToEnum(image.Policy, v) orelse return error.Usage;
+        } else return error.Usage;
+    }
+    if (pos >= args.len or ((opt.local or mode == .exec) and pos + 1 == args.len)) return error.Usage;
+    if (mode == .create and (opt.detached or opt.remove)) return error.Usage;
+    if (opt.log) |config| {
+        if (!opt.detached and mode == .run) return error.LogOptionsRequireDetach;
+        try config.validate();
+    }
+    opt.target = args[pos];
+    opt.command = args[pos + 1 ..];
+    opt.spec.groups = groups.items;
+    opt.spec.caps_add = caps_add.items;
+    opt.spec.caps_drop = caps_drop.items;
+    opt.spec.tmpfs = tmpfs.items;
+    opt.spec.network = network orelse if (opt.local and ports.items.len == 0) "none" else "pasta";
+    if (ports.items.len != 0 and !eq(opt.spec.network, "pasta")) return error.PortRequiresPasta;
+    opt.spec.ports = ports.items;
+    return opt;
+}
+
+pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults) !void {
+    const arena = init.arena.allocator();
+    const spec = &self.spec;
+    var argv: List = .empty;
+    if (self.entrypoint) |v| {
+        if (v.len != 0) try argv.append(arena, v);
+    } else try argv.appendSlice(arena, defaults.Entrypoint orelse &.{});
+    if (self.command.len != 0) {
+        try argv.appendSlice(arena, self.command);
+    } else if (self.entrypoint == null) try argv.appendSlice(arena, defaults.Cmd orelse &.{});
+    if (argv.items.len == 0 or argv.items[0].len == 0) return error.MissingCommand;
+    for (argv.items) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidCommand;
+    spec.argv = argv.items;
+    const wd = self.workdir orelse defaults.WorkingDir orelse "/";
+    spec.cwd = if (wd.len == 0) "/" else if (wd.len > 1) std.mem.trimEnd(u8, wd, "/") else wd;
+    files.absolute(spec.cwd) catch return error.InvalidWorkingDirectory;
+    spec.user = self.user orelse defaults.User orelse "";
+    const stop = defaults.StopSignal orelse "";
+    spec.stop_signal = self.stop_signal orelse if (stop.len != 0) try signal(stop) else 15;
+    spec.env = try self.environment(init, defaults.Env orelse &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"});
+}
+
+pub fn environment(self: Options, init: std.process.Init, base_env: []const Bytes) ![]const Bytes {
+    const arena = init.arena.allocator();
+    var env = std.StringArrayHashMapUnmanaged(Bytes).empty;
+    for (base_env) |item| try setEnv(init, &env, item, false);
+    if (self.spec.tty and !env.contains("TERM")) try env.put(arena, "TERM", "TERM=xterm");
+    for (self.env_files.items) |path| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(1024 * 1024));
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
+            if (line.len != 0 and line[0] != '#') try setEnv(init, &env, line, true);
+        }
+    }
+    for (self.env.items) |v| try setEnv(init, &env, v, true);
+    return env.values();
+}
+
+fn setEnv(init: std.process.Init, env: *std.StringArrayHashMapUnmanaged(Bytes), raw: Bytes, inherit: bool) !void {
+    const arena = init.arena.allocator();
+    if (std.mem.findScalar(u8, raw, 0) != null) return error.InvalidEnvironment;
+    const pair = std.mem.cutScalar(u8, raw, '=');
+    const name = if (pair) |p| p[0] else raw;
+    if (name.len == 0 or std.mem.findAny(u8, name, "\n\r \t") != null) return error.InvalidEnvironment;
+    const item = if (pair != null) raw else if (inherit) blk: {
+        const val = init.environ_map.get(name) orelse {
+            _ = env.orderedRemove(name);
+            return;
+        };
+        break :blk try arena.print("{s}={s}", .{ name, val });
+    } else return error.InvalidEnvironment;
+    try env.put(arena, name, item);
+}

@@ -35,79 +35,120 @@ image=$(./zig-out/bin/zctr pull alpine)
 '
 ```
 
-A mapping of `0 1000 1` means container ID 0 maps to host ID 1000 for
-one ID. The host IDs depend on the caller. The process runs with no
-effective capabilities and with `noNewPrivileges` enabled.
+A single-ID mapping of `0 1000 1` maps container root to host ID 1000.
+With configured subordinates, `--userns=auto` can also map additional IDs.
+See the identity section below for prerequisites.
 
-## Commands
-
-```text
-zctr pull IMAGE
-zctr images
-zctr rmi IMAGE
-zctr gc [--dry-run]
-zctr run [-d|--detach] [LOG OPTIONS] [--name NAME] [--rm] [--pull=missing|always|never] IMAGE [COMMAND [ARG...]]
-zctr run [-d|--detach] [LOG OPTIONS] [--name NAME] [--rm] --rootfs DIR COMMAND [ARG...]
-zctr ps [-a|--all]
-zctr logs [-f|--follow] CONTAINER
-zctr stop [-t|--time SECONDS] CONTAINER
-zctr rm [-f|--force] CONTAINER
-
-LOG OPTIONS (detached only)
-  --log-max-size SIZE    Maximum bytes per file (default 10MiB)
-  --log-max-files COUNT  Files including the active one (1-32, default 3)
-```
-
-- `missing` uses the cached tag and fetches missing objects. This is the default.
-- `always` refreshes tags and reuses verified blobs. An explicit `pull`
-  also repairs corrupt blobs. `never` forbids registry access.
-- A command replaces the image's `Cmd` and follows its `Entrypoint`.
-  The image supplies `Env` and `WorkingDir`. Foreground runs inherit the
-  standard streams without a pseudo-terminal, return crun's exit status
-  and remove the container on exit. CLI errors return 125.
-- `--rootfs` mounts a dedicated local directory read-only without OverlayFS.
-  Supply the `dev`, `proc` and `tmp` mount points and an explicit command.
-
-## Manage containers
+## Sessions and runtime options
 
 ```sh
-id=$(./zig-out/bin/zctr run -d --name worker alpine sleep 300)
-./zig-out/bin/zctr ps
-./zig-out/bin/zctr stop -t 1 worker
-./zig-out/bin/zctr ps -a
-./zig-out/bin/zctr rm "$id"
+zctr run --rm -it alpine sh
+zctr run -dit --name console alpine sh
+zctr attach console
+zctr exec -it console sh
+zctr exec -e MESSAGE=hello -w /tmp console sh -c 'echo "$MESSAGE"'
+zctr rm -f console
 ```
 
-`run -d` starts the workload in a separate session, prints the container
-ID and exits. The workload reads from `/dev/null` and writes stdout and
-stderr to a shared pipe. Each detached container has one unprivileged crun
-process and a `zctr-log` helper. The helper reads only that pipe, rotates
-files even with no readers and exits when the pipe closes. There is no
-shared service or control socket.
+Use Ctrl-P Ctrl-Q to leave an attached session. Attach replays retained
+output before following it. A TTY merges both streams. The supervisor
+keeps stdin open for detached `-i` sessions. Foreground runs retain the
+original inherited stdin behavior. `exec` reads stdin with `-i` or `-t`.
+CLI failures return 125. Foreground commands return the process exit status.
 
-- `ps` shows starting and running containers, including foreground runs.
-  `ps -a` also shows retained exited containers. The PID is the host PID
-  of the container's initial process.
-- `stop` sends SIGTERM, waits up to three seconds by default, then sends
-  SIGKILL if necessary. `-t 0` skips straight to SIGKILL. Stopping an
-  already exited container succeeds. Signals use Linux pidfds after
-  checking the container ID, bundle and PID against crun's state.
-- `rm` removes a stopped container and frees its name. `rm -f` kills a
-  running container first. Both leave the cached image and any local
-  `--rootfs` directory intact.
+Put all engine options before the image or `--rootfs DIR`. Everything after
+the image is an argument to the process. A command replaces image Cmd and
+follows the image Entrypoint. `--entrypoint CMD` replaces both. An empty
+entrypoint clears it. `-w` overrides WorkingDir. `--hostname` overrides zctr.
 
-Use a name, the full ID or a unique ID prefix of at least four characters.
-Names are case-sensitive, start with an ASCII letter or digit and allow
-letters, digits, dots, underscores and hyphens up to 63 characters.
+Environment values are applied from image Env, each `--env-file` in order,
+then `-e` or `--env` in order. The last value for a key wins. Files contain
+literal NAME=value lines. Blank lines and lines starting with # are skipped.
+A bare name takes the host value or removes the key if unset. Inspection
+omits environment values. The private definition contains them in plaintext.
 
-Detached containers keep their records until `rm`. With `run -d --rm`,
-`stop` removes the record and a natural exit is cleaned up by the next
-`run`, `ps`, `logs`, `stop` or `rm`. In both cases private filesystem changes
-disappear when the workload exits. Records and OCI bundles live in
-`$XDG_RUNTIME_DIR/zctr/containers`. If `XDG_RUNTIME_DIR` is unset or
-relative, zctr uses `/tmp/zctr-runtime-<uid>/containers`. Use the same
-runtime directory across shells. These records are temporary and can
-disappear at logout or reboot.
+Use `--read-only` for an immutable root view and repeat `--tmpfs /path:size=8m,mode=1777,noexec`
+for writable scratch space. A local `--rootfs DIR` is always read-only.
+Provide its dev, proc and tmp mountpoints and a command.
+
+## Lifecycle
+
+```sh
+zctr create --name worker alpine sleep 300
+zctr start worker
+zctr ps -a
+zctr exec worker id
+zctr stop -t 2 worker
+zctr start worker
+zctr restart worker
+zctr rename worker old-worker
+zctr kill -s KILL old-worker
+zctr wait old-worker
+zctr inspect old-worker
+zctr rm old-worker
+```
+
+Use a name, a full ID or a unique ID prefix of four or more characters.
+Names start with an ASCII letter or digit and allow letters, digits, dots,
+underscores and hyphens up to 63 characters. `start -a` runs attached.
+`stop` uses `--stop-signal`, the image StopSignal or SIGTERM, in that order.
+It escalates to SIGKILL after `--stop-timeout` seconds (default three).
+`-t 0` skips the grace period. `rm -f` stops before removal. `wait` prints
+the exit code. Inspect timestamps are Unix milliseconds.
+
+Created, detached and named image containers keep definitions and writable
+state in `$XDG_DATA_HOME/zctr/containers` (default `~/.local/share/zctr/containers`).
+Unnamed foreground runs and foreground `--rootfs` runs retain the original
+ephemeral behavior. `--rm` always selects ephemeral storage. A subsequent
+lifecycle command reconciles naturally exited detached `--rm` containers.
+Runtime bundles and logs live under `$XDG_RUNTIME_DIR/zctr/containers` or the
+private fallback `/tmp/zctr-runtime-UID/containers`. An intact persistent
+definition can restart after runtime storage is lost. The log files cannot
+be recovered that way. Legacy runtime-only records can be stopped and removed.
+
+## Networking
+
+Image runs use pasta in a private namespace. `--network=none` keeps only
+loopback and `--network=host` explicitly shares the host network. Local
+rootfs runs default to none unless ports are requested. Automatic port
+forwarding is disabled. The supervisor sets up networking before executing
+the command and reaps pasta on exit. The image receives a read-only DNS
+resolver file when connected.
+
+```sh
+zctr run --rm alpine wget -qO- https://example.com
+zctr run -d --name web -p 8080:80 nginx:alpine
+zctr port web
+zctr port web 80/tcp
+zctr rm -f web
+```
+
+Use repeated `-p [ADDRESS:][HOST_PORT:]PORT[/tcp|udp]`. The default address
+is 127.0.0.1. An empty or zero host port selects an ephemeral port. Specify
+a non-loopback address only when external access is intended.
+
+## Identities and isolation
+
+Image runs use the installed newuidmap and newgidmap helpers when the user
+has subordinate ranges in /etc/subuid and /etc/subgid and the session
+permits them. `--userns=private` requires them. `--userns=single` restricts
+the mapping to root and the caller. `--userns=keep-id` uses a nested mapping
+to keep the caller's numeric IDs inside the workload. Specify
+`--user name[:group]` or numeric IDs and repeat `--group-add` for additional
+memberships. Host configuration is never modified. Single-ID mode cannot
+represent image owners other than root. Services that change identities,
+including nginx and PostgreSQL, should use a mapped session.
+
+All processes use no-new-privileges. The single-ID default has no effective
+capabilities. Mapped root receives CHOWN, DAC_OVERRIDE, FOWNER, FSETID,
+KILL, SETGID, SETUID and NET_BIND_SERVICE. Use `--cap-drop ALL` and
+`--cap-add NAME` to select a smaller set. The default crun seccomp filter
+rejects selected mount, tracing, keyring and kernel administration calls.
+The process sees a read-only proc mount with sensitive paths masked.
+This is a denylist. Use trusted images. Container root maps to an unprivileged
+user and can still affect accessible host data. Avoid sharing sensitive paths.
+The cache owner and host runtime are trusted. Image digests do not establish
+publisher identity.
 
 ## Read detached container logs
 
@@ -127,7 +168,7 @@ replays that history, follows rotations and exits after the final write.
 Ctrl+C stops the follower and leaves the container running. Applications
 that buffer output need to flush it before it becomes visible.
 
-Replay writes the combined stdout and stderr bytes to stdout in pipe
+Replay writes the combined stdout and stderr bytes to stdout in capture
 order, without labels, timestamps or added newlines. crun diagnostics
 stay separate.
 
@@ -189,10 +230,10 @@ pin or a full `sha256:…` digest that matches exactly one row. Tags and pins
 are independent. For example, running a digest returned by `pull alpine`
 records a separate pin. Removing the tag keeps that pin usable offline.
 
-`gc` keeps every image referenced by a tag, pin or running container.
+`gc` keeps every image referenced by a tag, pin or retained container.
 It follows the selected platform manifest, config, stored blobs and unpacked
 layer digests. A shared layer is collected only after its last user is gone.
-If a container still uses a removed image, run `gc` again after it exits.
+If a container still uses a removed image, run `gc` again after removing the container.
 The preview lists candidates. Both modes report logical file bytes, which
 can differ from the change in free disk space. The `active` count is the
 number of distinct images held by running containers. The `partials` and
@@ -216,26 +257,10 @@ Before the first collection, finish runs started by older binaries and use
 
 ## Writable image runs
 
-Each image run gets a fresh [OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
-root. Writes, deletions and permission changes last for that run only.
-For example, the second command prints the original Alpine release.
-
-```sh
-./zig-out/bin/zctr run --rm alpine sh -ec '
-  echo modified >/etc/alpine-release
-  cat /etc/alpine-release
-  echo hello >/created
-'
-./zig-out/bin/zctr run --pull=never alpine sh -ec '
-  test ! -e /created
-  cat /etc/alpine-release
-'
-```
-
-Each run bind-mounts the shared image layers read-only, newest first.
-The kernel copies changed files into a private upper directory and records
-deletions there. The upper and work directories share a fresh tmpfs, so
-writes consume memory and potentially swap.
+Each image container has its own [OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
+view. Shared layers are bound read-only. Retained writes use upper and work
+directories on persistent storage. Temporary runs use tmpfs. The host
+sees neither the private mounts nor the container root as a global mount.
 
 A fresh zctr process sets up the user and mount namespaces, maps the calling
 user, makes mount propagation private and mounts the overlay. It then becomes
@@ -276,23 +301,11 @@ layers, 512 MiB of stored layer data and 1 GiB of uncompressed tar data.
 Allow space on the cache filesystem for the shared directories and one
 temporary uncompressed tar per writer. Cached layers have no automatic eviction.
 
-## Current limits
-
-Use trusted images only. Digest checks establish content integrity. The
-engine does not verify publisher signatures or apply a seccomp profile.
-
-- Image files belong to the calling user. The engine maps only the caller's
-  UID and primary GID and rejects images requesting a non-root user.
-  Supplementary groups can appear as unmapped IDs.
-- The extractor supports files, directories, symlinks and hard links to
-  earlier regular files in the same layer. It restores user attributes on
-  files and directories except the reserved `user.overlay.*` namespace.
-  Device entries are rejected. Setuid and setgid bits are stripped.
-- `/tmp` and `/dev` are separate private tmpfs mounts. The container
-  has a private network namespace with no external connectivity.
-  Registry downloads use the host network before startup.
-- No registry login, persistent writable layers or resource limits.
-- Detached containers have no reattachment, restart or exit code history.
+The extractor supports files, directories, symlinks and hard links to
+earlier regular files in the same layer. It restores user attributes on
+files and directories except the reserved `user.overlay.*` namespace.
+Device entries are rejected. Setuid and setgid bits are stripped.
+See the [compatibility matrix](../ROADMAP.md) for remaining work.
 
 ## Tests
 

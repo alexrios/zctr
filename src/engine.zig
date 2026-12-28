@@ -1,0 +1,317 @@
+//! Definition creation, restart and per-container supervision.
+const std = @import("std");
+const linux = std.os.linux;
+const Io = std.Io;
+const Dir = Io.Dir;
+const mem = std.mem;
+const files = @import("files.zig");
+const Runtime = @import("containers.zig");
+const image = @import("image.zig");
+const unpacked = @import("unpacked.zig");
+const overlay = @import("overlay.zig");
+const Options = @import("options.zig");
+const network = @import("network.zig");
+const users = @import("users.zig");
+const oci = @import("oci.zig");
+const Log = @import("logs.zig");
+const attach = @import("attach.zig");
+const Terminal = @import("terminal.zig");
+const Bytes = []const u8;
+const eq = Options.eq;
+
+pub fn launch(init: std.process.Init, args: []const Bytes, create: bool) !u8 {
+    var opt = try Options.parse(init, args, if (create) .create else .run);
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    var store: ?image.Store = null;
+    defer if (store) |*s| s.close();
+    var img: ?image.Image = null;
+    if (opt.local) {
+        const path = try Dir.cwd().realPathFileAlloc(io, opt.target, arena);
+        if (eq(path, "/")) return error.HostRootForbidden;
+        const dir = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        dir.close(io);
+        opt.spec.rootfs = path;
+    } else {
+        store = try image.Store.open(init, opt.target, opt.policy);
+        img = try store.?.resolve();
+        opt.spec.digest = img.?.digest;
+    }
+    try opt.resolve(init, if (img) |i| i.defaults else .{});
+    try users.select(init, &opt.spec, opt.user == null);
+    const temporary = opt.remove or (!create and !opt.detached and (opt.name == null or opt.local));
+    const bundle = try runtime.create(.{
+        .name = opt.name,
+        .image = if (opt.local) null else opt.target,
+        .auto_remove = temporary,
+        .log = if (create or opt.detached) opt.log orelse Log.Config{} else null,
+        .created_at_ms = files.now(io),
+        .stop_signal = opt.spec.stop_signal,
+        .stop_timeout = opt.spec.stop_timeout,
+    });
+    var keep = false;
+    defer bundle.close(&runtime, keep);
+    const layers = if (img) |i| try unpacked.prepare(&store.?, i, bundle.path, if (temporary) null else try runtime.storage(bundle.id)) else null;
+    defer if (layers) |l| l.close(io);
+    try runtime.persist(bundle, opt.spec);
+    if (store) |*s| {
+        s.close();
+        store = null;
+    }
+    if (create) {
+        keep = true;
+        return files.stdout(init, "{s}\n", .{bundle.id});
+    }
+    const result = try startBundle(&runtime, bundle, layers, opt.detached);
+    keep = opt.detached or !temporary;
+    return result;
+}
+
+pub fn start(init: std.process.Init, target: Bytes, attached: bool) !u8 {
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    const bundle = try runtime.claim(target);
+    defer bundle.close(&runtime, true);
+    const def = try runtime.definition(bundle.id);
+    var layers: ?unpacked.Layers = null;
+    defer if (layers) |l| l.close(init.io);
+    if (def.spec.digest) |digest| {
+        var store = try image.Store.openCache(init, .read);
+        defer store.close();
+        const img = try store.inspect(digest);
+        for (img.layers) |desc| try store.ensureLayer(desc);
+        layers = try unpacked.prepare(&store, img, bundle.path, try runtime.storage(bundle.id));
+    }
+    return startBundle(&runtime, bundle, layers, !attached);
+}
+
+fn startBundle(runtime: *Runtime, bundle: Runtime.Bundle, layers: ?unpacked.Layers, detached: bool) !u8 {
+    const init = runtime.init;
+    const io = init.io;
+    const arena = runtime.arena;
+    var argv: std.ArrayList(Bytes) = .empty;
+    try argv.appendSlice(arena, &.{ "/proc/self/exe", "__watch", if (detached) "detached" else "foreground" });
+    if (layers) |l| {
+        if (l.file_whiteouts) try argv.append(arena, "--whiteouts");
+        for (l.dirs) |d| try argv.append(arena, try arena.print("{d}", .{d.handle}));
+    }
+    const log = try bundle.dir.createFile(io, "runtime.log", .{ .permissions = .fromMode(0o600) });
+    defer log.close(io);
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = .{ .dir = bundle.dir },
+        .inherit_dirs = if (layers) |l| l.dirs else &.{},
+        .inherit_files = if (layers) |l| &.{ bundle.live, l.lease } else &.{bundle.live},
+        .stdin = if (detached) .ignore else .inherit,
+        .stdout = if (detached) .ignore else .inherit,
+        .stderr = if (detached) .{ .file = log } else .inherit,
+    });
+    if (detached) {
+        if (!try runtime.started(bundle, child)) return error.ContainerStartFailed;
+        return files.stdout(init, "{s}\n", .{bundle.id});
+    }
+    // Only the supervisor keeps the live lock during a foreground wait.
+    const result = try Terminal.wait(io, &child);
+    if (try Runtime.readPid(io, bundle.dir) == null) return error.ContainerStartFailed;
+    return result;
+}
+
+pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    if (args.len < 2) return error.InvalidBundle;
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    const path = try std.process.currentPathAlloc(io, arena);
+    try runtime.checkBundle(path);
+    const id = std.fs.path.basename(path);
+    const def = try runtime.definition(id);
+    if (!eq(def.bundle, path)) return error.InvalidBundle;
+    const detached = eq(args[1], "detached");
+    if (eq(args[0], "__runtime")) {
+        const storage = if (def.info.auto_remove) null else try runtime.storage(id);
+        if (args.len < 3) return error.InvalidBundle;
+        try users.enter(init, def.spec);
+        if (eq(def.spec.network, "pasta")) try network.enter(try std.fmt.parseInt(linux.fd_t, args[2], 10));
+        if (def.spec.rootfs == null) try overlay.enter(io, arena, args[3..], storage, def.spec);
+        try oci.write(init, def.spec);
+        const base = try Runtime.crun(arena, path);
+        const command = [_]Bytes{ "run", "--bundle", path, "--pid-file", try arena.print("{s}/pid", .{path}), id };
+        const log = [_]Bytes{ "--log", try arena.print("{s}/crun.log", .{path}) };
+        return std.process.replace(io, .{ .argv = if (detached) &(base ++ log ++ command) else &(base ++ command) });
+    }
+    if (detached and linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
+    _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
+    var dirs: std.ArrayList(Dir) = .empty;
+    for (args[2..]) |arg| {
+        if (eq(arg, "--whiteouts")) continue;
+        const fd = try std.fmt.parseInt(linux.fd_t, arg, 10);
+        if (fd < 3) return error.InvalidLayerHandle;
+        try dirs.append(arena, .{ .handle = fd });
+    }
+    var command: std.ArrayList(Bytes) = .empty;
+    try command.appendSlice(arena, &.{ "/proc/self/exe", "__runtime" });
+    var gate = try network.Gate.open(eq(def.spec.network, "pasta"));
+    defer gate.close();
+    try command.appendSlice(arena, &.{ args[1], try arena.print("{d}", .{gate.child}) });
+    try command.appendSlice(arena, args[2..]);
+    const log = if (detached) try Log.open(init, .cwd(), def.info.log orelse Log.Config{}, if (Dir.cwd().access(io, "log.pos", .{})) |_| .reopen else |_| .create) else null;
+    defer if (log) |l| l.close(io);
+    var pty = if (def.spec.tty and (detached or !Terminal.isTty())) try Terminal.Pty.create() else null;
+    defer if (pty) |*p| p.close();
+    const channel = if (detached and (def.spec.interactive or def.spec.tty)) try attach.channel(.cwd(), true) else -1;
+    defer if (channel >= 0) {
+        _ = linux.close(channel);
+        Dir.cwd().deleteFile(io, "input") catch {};
+    };
+    var child = try std.process.spawn(io, .{
+        .argv = command.items,
+        .inherit_dirs = dirs.items,
+        .inherit_files = if (gate.child >= 0) &.{Io.File{ .handle = gate.child, .flags = .{ .nonblocking = false } }} else &.{},
+        .stdin = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.interactive) .pipe else .ignore) else .inherit,
+        .stdout = if (pty) |p| .{ .file = p.slave } else if (detached) .pipe else .inherit,
+        .stderr = if (pty) |p| .{ .file = p.slave } else if (detached) .pipe else .inherit,
+    });
+    if (pty) |*p| p.release();
+    errdefer if (child.id != null) child.kill(io);
+    var net = try network.start(init, &gate, child.id.?, def.spec);
+    defer if (net) |*helper| {
+        helper.kill(io);
+        Dir.cwd().deleteFile(io, "pasta.pid") catch {};
+    };
+    var status = Runtime.Status{ .state = .running, .started_at_ms = files.now(io) };
+    try runtime.setStatus(id, status);
+    const result = if (log) |l| try collect(init, &child, l, channel, pty) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
+    const started = try Runtime.readPid(io, .cwd()) != null;
+    const stopped = if (Dir.cwd().access(io, "stop.request", .{})) |_| true else |_| false;
+    status.finished_at_ms = files.now(io);
+    status.exit_code = result;
+    status.state = if (stopped) .stopped else .exited;
+    status.reason = if (!started) "start-failed" else if (stopped) "stopped" else if (result >= 128) "signal" else "exited";
+    try runtime.setStatus(id, status);
+    if (!started and detached) {
+        var buf: [4096]u8 = undefined;
+        const detail = Dir.cwd().readFile(io, "crun.log", &buf) catch "";
+        if (detail.len != 0) try Io.File.stderr().writeStreamingAll(io, detail);
+    }
+    return result;
+}
+
+fn collect(init: std.process.Init, child: *std.process.Child, log: Log, channel: linux.fd_t, pty: ?Terminal.Pty) !u8 {
+    const io = init.io;
+    const input = if (pty) |p| p.master else if (child.stdin) |stdin| stdin.handle else -1;
+    if (input >= 0) {
+        const flags = linux.fcntl(input, linux.F.GETFL, 0);
+        if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(input, linux.F.SETFL, flags | linux.SOCK.NONBLOCK)) != .SUCCESS) return error.TerminalSetupFailed;
+    }
+    var fds = [_]linux.pollfd{
+        .{ .fd = if (pty) |p| p.master else child.stdout.?.handle, .events = linux.POLL.IN },
+        .{ .fd = if (pty != null) -1 else child.stderr.?.handle, .events = linux.POLL.IN },
+        .{ .fd = channel, .events = linux.POLL.IN },
+        .{ .fd = -1, .events = linux.POLL.OUT },
+    };
+    var packet: [4096]u8 = undefined;
+    var pending: Bytes = "";
+    var pos = try log.length(io);
+    var failed = false;
+    var buf: [32768]u8 = undefined;
+    while (fds[0].fd >= 0 or fds[1].fd >= 0) {
+        switch (linux.errno(linux.poll(&fds, fds.len, -1))) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.LogWaitFailed,
+        }
+        if (fds[2].revents != 0) {
+            const n = linux.read(channel, &packet, packet.len);
+            if (linux.errno(n) == .SUCCESS and n > 1) {
+                if (packet[0] == 'w' and n == 5 and pty != null) {
+                    Terminal.Pty.resize(input, .{ .height = mem.readInt(u16, packet[1..3], .little), .width = mem.readInt(u16, packet[3..5], .little) });
+                    _ = linux.kill(child.id.?, .WINCH);
+                } else if (packet[0] == 'i' and input >= 0) {
+                    pending = packet[1..n];
+                    fds[2].fd = -1;
+                    fds[3].fd = input;
+                }
+            }
+        }
+        if (fds[3].revents != 0) {
+            const n = linux.write(input, pending.ptr, pending.len);
+            if (linux.errno(n) == .SUCCESS) pending = pending[n..] else if (linux.errno(n) != .AGAIN and linux.errno(n) != .INTR) pending = "";
+            if (pending.len == 0) {
+                fds[3].fd = -1;
+                fds[2].fd = channel;
+            }
+        }
+        for (fds[0..2]) |*stream| {
+            if (stream.revents == 0) continue;
+            const n = linux.read(stream.fd, &buf, buf.len);
+            if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
+            if (n == 0 or linux.errno(n) != .SUCCESS) {
+                stream.fd = -1;
+                continue;
+            }
+            if (!failed) pos = log.append(io, pos, buf[0..n]) catch {
+                failed = true;
+                continue;
+            };
+        }
+    }
+    return files.code(try child.wait(io));
+}
+
+pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
+    const opt = try Options.parse(init, args, .exec);
+    const arena = init.arena.allocator();
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    const entry = try runtime.lookup(opt.target);
+    if (!entry.active or entry.pid == null) return error.ContainerNotRunning;
+    const path = try std.fs.path.join(arena, &.{ runtime.path, entry.id });
+    const current = try Runtime.state(init.io, arena, path) orelse return error.ContainerNotRunning;
+    if (current.pid != entry.pid.?) return error.ContainerIdentityMismatch;
+    const def = try runtime.definition(entry.id);
+    var spec = def.spec;
+    spec.argv = opt.command;
+    spec.env = try opt.environment(init, def.spec.env);
+    spec.cwd = opt.workdir orelse spec.cwd;
+    spec.tty = opt.spec.tty;
+    if (opt.detached and spec.tty) return error.DetachedExecTtyUnsupported;
+    const dir = try runtime.dir.openDir(init.io, entry.id, .{ .follow_symlinks = false });
+    defer dir.close(init.io);
+    const data = try dir.readFileAlloc(init.io, "config.json", arena, .limited(4 * 1024 * 1024));
+    const saved = try std.json.parseFromSliceLeaky(struct { process: struct { user: users.User } }, arena, data, .{ .ignore_unknown_fields = true });
+    const user = if (opt.user) |u| blk: {
+        spec.user = u;
+        spec.groups = &.{};
+        const root = try Dir.cwd().openDir(init.io, try arena.print("/proc/{d}/root", .{current.pid}), .{});
+        defer root.close(init.io);
+        break :blk try users.resolve(init, root, spec);
+    } else saved.process.user;
+    const proc = try oci.process(arena, spec, user);
+    const fd = linux.memfd_create("zctr-exec", linux.MFD.CLOEXEC);
+    if (linux.errno(fd) != .SUCCESS) return error.ProcessConfigUnavailable;
+    const process_file: Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
+    defer process_file.close(init.io);
+    try process_file.writePositionalAll(init.io, try std.json.Stringify.valueAlloc(arena, proc, .{ .emit_null_optional_fields = false }), 0);
+    var argv: std.ArrayList(Bytes) = .empty;
+    try argv.appendSlice(arena, &try Runtime.crun(arena, path));
+    try argv.append(arena, "exec");
+    if (opt.detached) try argv.append(arena, "-d");
+    try argv.appendSlice(arena, &.{ "--process", try arena.print("/proc/self/fd/{d}", .{fd}), entry.id });
+    var pty = if (spec.tty and !Terminal.isTty()) try Terminal.Pty.create() else null;
+    defer if (pty) |*p| p.close();
+    var child = try std.process.spawn(init.io, .{
+        .argv = argv.items,
+        .inherit_files = &.{process_file},
+        .stdin = if (pty) |p| .{ .file = p.slave } else if ((opt.spec.interactive or opt.spec.tty) and !opt.detached) .inherit else .ignore,
+        .stdout = if (pty) |p| .{ .file = p.slave } else if (opt.detached) .ignore else .inherit,
+        .stderr = if (pty) |p| .{ .file = p.slave } else if (opt.detached) .ignore else .inherit,
+    });
+    if (pty) |*p| {
+        p.release();
+        return Terminal.relay(init, &child, p.*, opt.spec.interactive);
+    }
+    return Terminal.wait(init.io, &child);
+}

@@ -334,6 +334,8 @@ def test_foreground():
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp)
     os.environ["XDG_RUNTIME_DIR"] = str(home / "runtime with spaces")
+    os.environ["XDG_DATA_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "data")
+    os.environ["XDG_CONFIG_HOME"] = str(Path(os.environ["XDG_RUNTIME_DIR"]).parent / "config")
     os.environ["XDG_CACHE_HOME"] = str(home / "cache")
     bundles = Path(os.environ["XDG_RUNTIME_DIR"]) / "zctr/containers"
     root = home / "rootfs"

@@ -2,6 +2,8 @@
 //! lock and the image lease even when the CLI has detached.
 const std = @import("std");
 const linux = std.os.linux;
+const files = @import("files.zig");
+const Options = @import("options.zig");
 const unpacked = @import("unpacked.zig");
 const output = @import("logs.zig");
 const Io = std.Io;
@@ -14,12 +16,32 @@ init: std.process.Init,
 arena: mem.Allocator,
 dir: Dir,
 path: Bytes,
+data: Dir,
+data_path: Bytes,
+
+pub const Status = struct {
+    state: enum { created, running, stopped, exited } = .created,
+    started_at_ms: ?i64 = null,
+    finished_at_ms: ?i64 = null,
+    exit_code: ?u8 = null,
+    reason: ?Bytes = null,
+    restarts: u32 = 0,
+};
+
+pub const Definition = struct {
+    spec: Options.Spec,
+    info: Info,
+    bundle: Bytes,
+};
 
 pub const Info = struct {
     name: ?Bytes,
     image: ?Bytes,
     auto_remove: bool,
     log: ?output.Config = null,
+    created_at_ms: i64 = 0,
+    stop_signal: u8 = 15,
+    stop_timeout: u16 = 3,
 
     pub fn read(init: std.process.Init, dir: Dir) !Info {
         const arena = init.arena.allocator();
@@ -47,35 +69,93 @@ pub const Bundle = struct {
 pub fn open(init: std.process.Init) !Runtime {
     const io = init.io;
     const arena = init.arena.allocator();
-    const xdg = init.environ_map.get("XDG_RUNTIME_DIR") orelse "";
-    const base = if (std.fs.path.isAbsolute(xdg))
-        try std.fs.path.join(arena, &.{ xdg, "zctr" })
-    else
-        try arena.print("/tmp/zctr-runtime-{d}", .{linux.getuid()});
-    const parent = try Dir.cwd().createDirPathOpen(io, base, .{
-        .permissions = .fromMode(0o700),
-        .open_options = .{ .follow_symlinks = false },
-    });
+    const parent = try files.private(io, .cwd(), try files.base(init, .runtime));
     defer parent.close(io);
-    try checkPrivate(parent);
-    const dir = try parent.createDirPathOpen(io, "containers", .{
-        .permissions = .fromMode(0o700),
-        .open_options = .{ .iterate = true, .follow_symlinks = false },
-    });
+    const dir = try files.private(io, parent, "containers");
     errdefer dir.close(io);
-    try checkPrivate(dir);
-    return .{ .init = init, .arena = arena, .dir = dir, .path = try dir.realPathFileAlloc(io, ".", arena) };
-}
-
-fn checkPrivate(dir: Dir) !void {
-    var stat: linux.Statx = undefined;
-    const rc = linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &stat);
-    if (linux.errno(rc) != .SUCCESS or !stat.mask.UID or !stat.mask.MODE or
-        stat.uid != linux.getuid() or stat.mode & 0o077 != 0) return error.UnsafeRuntimeDirectory;
+    const store_dir = try files.private(io, .cwd(), try files.base(init, .data));
+    defer store_dir.close(io);
+    const data = try files.private(io, store_dir, "containers");
+    errdefer data.close(io);
+    return .{
+        .init = init,
+        .arena = arena,
+        .dir = dir,
+        .data = data,
+        .path = try dir.realPathFileAlloc(io, ".", arena),
+        .data_path = try data.realPathFileAlloc(io, ".", arena),
+    };
 }
 
 pub fn close(self: *Runtime) void {
     self.dir.close(self.init.io);
+    self.data.close(self.init.io);
+}
+
+pub fn storage(self: *Runtime, id: Bytes) !Bytes {
+    if (!validId(id)) return error.InvalidContainerName;
+    return std.fs.path.join(self.arena, &.{ self.data_path, id });
+}
+
+pub fn definition(self: *Runtime, id: Bytes) !Definition {
+    const dir = try self.data.openDir(self.init.io, id, .{ .follow_symlinks = false });
+    defer dir.close(self.init.io);
+    return files.read(self.init, dir, "definition.json", Definition);
+}
+
+pub fn readStatus(self: *Runtime, id: Bytes) !Status {
+    return files.read(self.init, self.data, try self.arena.print("{s}/status.json", .{id}), Status) catch |err| switch (err) {
+        error.FileNotFound => .{ .state = .exited },
+        else => return err,
+    };
+}
+
+pub fn setStatus(self: *Runtime, id: Bytes, value: Status) !void {
+    try files.write(self.init, self.data, try self.arena.print("{s}/status.json", .{id}), value);
+}
+
+pub fn persist(self: *Runtime, bundle: Bundle, spec: Options.Spec) !void {
+    const io = self.init.io;
+    const dir = try self.data.openDir(io, bundle.id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    try self.setStatus(bundle.id, .{});
+    try files.write(self.init, dir, "definition.json", Definition{ .spec = spec, .info = bundle.info, .bundle = bundle.path });
+}
+
+// Rehydrate only a complete definition. A live lock in a different session
+// prevents two runtime directories from using the same upper at once.
+fn restore(self: *Runtime) !void {
+    const io = self.init.io;
+    var it = self.data.iterate();
+    while (try it.next(io)) |item| {
+        if (item.kind != .directory or !validId(item.name)) continue;
+        const id = item.name;
+        const key = try self.arena.print("{s}/info.json", .{id});
+        self.dir.access(io, key, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            var def = self.definition(id) catch |e| switch (e) {
+                error.FileNotFound => continue,
+                else => return e,
+            };
+            const path = try std.fs.path.join(self.arena, &.{ self.path, id });
+            if (!mem.eql(u8, path, def.bundle)) {
+                if (Dir.cwd().openDir(io, def.bundle, .{ .follow_symlinks = false }) catch |e| switch (e) {
+                    error.FileNotFound => @as(?Dir, null),
+                    else => return e,
+                }) |other| {
+                    defer other.close(io);
+                    const live = try other.openFile(io, "info.json", .{ .follow_symlinks = false });
+                    defer live.close(io);
+                    if (!try live.tryLock(io, .shared) or try hasWorkload(io, self.arena, def.bundle)) return error.ActiveInAnotherSession;
+                }
+                def.bundle = path;
+                try files.write(self.init, self.data, try self.arena.print("{s}/definition.json", .{id}), def);
+            }
+            const dir = try files.private(io, self.dir, id);
+            defer dir.close(io);
+            try files.write(self.init, dir, "info.json", def.info);
+        };
+    }
 }
 
 pub fn validName(name: Bytes) bool {
@@ -95,8 +175,8 @@ pub fn checkBundle(self: *Runtime, path: Bytes) !void {
         !mem.eql(u8, self.path, std.fs.path.dirname(path) orelse "")) return error.InvalidBundle;
 }
 
-fn guard(self: *Runtime) !Io.File {
-    return self.dir.openFile(self.init.io, ".", .{ .lock = .exclusive });
+pub fn guard(self: *Runtime) !Io.File {
+    return self.data.openFile(self.init.io, ".", .{ .lock = .exclusive });
 }
 
 pub fn create(self: *Runtime, info: Info) !Bundle {
@@ -109,9 +189,9 @@ pub fn create(self: *Runtime, info: Info) !Bundle {
                 return error.ContainerNameInUse;
         }
     }
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const id = try self.arena.print("{x}", .{&nonce});
+    const id = try files.nonce(self.init);
+    try self.data.createDir(io, id, .fromMode(0o700));
+    errdefer self.data.deleteTree(io, id) catch {};
     const path = try std.fs.path.join(self.arena, &.{ self.path, id });
     try self.dir.createDir(io, id, .fromMode(0o700));
     errdefer self.dir.deleteTree(io, id) catch {};
@@ -125,7 +205,7 @@ pub fn create(self: *Runtime, info: Info) !Bundle {
     return .{ .id = id, .path = path, .dir = dir, .live = live, .info = info };
 }
 
-const Entry = struct {
+pub const Entry = struct {
     id: Bytes,
     info: Info,
     active: bool,
@@ -136,7 +216,7 @@ const Entry = struct {
     }
 };
 
-fn readPid(io: Io, dir: Dir) !?linux.pid_t {
+pub fn readPid(io: Io, dir: Dir) !?linux.pid_t {
     var buf: [32]u8 = undefined;
     const data = dir.readFile(io, "pid", &buf) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -152,7 +232,7 @@ const State = struct { id: Bytes, pid: linux.pid_t, bundle: Bytes, status: Bytes
 
 // A killed runtime can leave PID 1 alive. crun retains its state directory
 // in that case and checks the process start time when reporting its state.
-fn state(io: Io, arena: mem.Allocator, path: Bytes) !?State {
+pub fn state(io: Io, arena: mem.Allocator, path: Bytes) !?State {
     const id = std.fs.path.basename(path);
     if (!validId(id) or !std.fs.path.isAbsolute(path)) return error.InvalidBundle;
     const status = try std.fs.path.join(arena, &.{ path, "state", id, "status" });
@@ -183,7 +263,7 @@ pub fn hasWorkload(io: Io, arena: mem.Allocator, path: Bytes) !bool {
     return try state(io, arena, path) != null;
 }
 
-fn active(self: *Runtime, dir: Dir, id: Bytes) !bool {
+pub fn active(self: *Runtime, dir: Dir, id: Bytes) !bool {
     const file = try dir.openFile(self.init.io, "info.json", .{ .follow_symlinks = false });
     defer file.close(self.init.io);
     if (!try file.tryLock(self.init.io, .shared)) return true;
@@ -192,8 +272,9 @@ fn active(self: *Runtime, dir: Dir, id: Bytes) !bool {
 
 // The directory guard serializes name reservations and removal. No guard is
 // held while waiting for a workload or writing to the caller's terminal.
-fn scan(self: *Runtime) ![]Entry {
+pub fn scan(self: *Runtime) ![]Entry {
     const io = self.init.io;
+    try self.restore();
     var entries: std.ArrayList(Entry) = .empty;
     var expired: std.ArrayList(Entry) = .empty;
     var it = self.dir.iterate();
@@ -201,12 +282,20 @@ fn scan(self: *Runtime) ![]Entry {
         if (item.kind != .directory or !validId(item.name)) continue;
         const dir = try self.dir.openDir(io, item.name, .{ .follow_symlinks = false });
         defer dir.close(io);
-        const info = Info.read(self.init, dir) catch |err| switch (err) {
+        var info = Info.read(self.init, dir) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
         const id = try self.arena.dupe(u8, item.name);
         const live = try self.active(dir, id);
+        const new_name = self.data.readFileAlloc(io, try self.arena.print("{s}/name", .{id}), self.arena, .limited(63)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (new_name) |name| {
+            if (!validName(name)) return error.InvalidContainerName;
+            info.name = name;
+        }
         const target = if (info.auto_remove and !live) &expired else &entries;
         try target.append(self.arena, .{ .id = id, .info = info, .active = live, .pid = if (live) try readPid(io, dir) else null });
     }
@@ -214,7 +303,7 @@ fn scan(self: *Runtime) ![]Entry {
     return entries.items;
 }
 
-fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
+pub fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
     if (!validName(target)) return error.InvalidContainerName;
     var match: ?Entry = null;
     var ambiguous = false;
@@ -227,6 +316,48 @@ fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
     }
     if (ambiguous) return error.AmbiguousContainer;
     return match orelse error.ContainerNotFound;
+}
+
+pub fn lookup(self: *Runtime, target: Bytes) !Entry {
+    const lock = try self.guard();
+    defer lock.close(self.init.io);
+    return self.lookupLocked(target);
+}
+
+pub fn claim(self: *Runtime, target: Bytes) !Bundle {
+    const io = self.init.io;
+    const lock = try self.guard();
+    defer lock.close(io);
+    const entry = try self.lookupLocked(target);
+    if (entry.active) return error.ContainerRunning;
+    _ = self.definition(entry.id) catch |err| switch (err) {
+        error.FileNotFound => return error.LegacyContainerNotRestartable,
+        else => return err,
+    };
+    const dir = try self.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
+    errdefer dir.close(io);
+    const live = try dir.openFile(io, "info.json", .{ .lock = .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
+    errdefer live.close(io);
+    for ([_]Bytes{ "pid", "runtime.log", "stop.request", "paused", "input", "winsize", "pasta.pid" }) |file| {
+        dir.deleteFile(io, file) catch |err| if (err != error.FileNotFound) return err;
+    }
+    try dir.deleteTree(io, "state");
+    return .{ .dir = dir, .id = entry.id, .live = live, .info = entry.info, .path = try std.fs.path.join(self.arena, &.{ self.path, entry.id }) };
+}
+
+pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
+    if (!validName(name)) return error.InvalidContainerName;
+    const id = blk: {
+        const lock = try self.guard();
+        defer lock.close(self.init.io);
+        const entry = try self.lookupLocked(target);
+        for (try self.scan()) |other| {
+            if (mem.eql(u8, name, other.id) or mem.eql(u8, name, other.info.name orelse "")) return error.ContainerNameInUse;
+        }
+        try files.atomic(self.init.io, self.data, try self.arena.print("{s}/name", .{entry.id}), name);
+        break :blk entry.id;
+    };
+    return files.stdout(self.init, "{s}\n", .{id});
 }
 
 pub fn logs(self: *Runtime, target: Bytes, follow: bool) !u8 {
@@ -260,6 +391,12 @@ fn remove(self: *Runtime, id: Bytes, info: Info) !void {
 }
 
 fn erase(self: *Runtime, id: Bytes, info: Info) !void {
+    const fs_path = try self.arena.print("{s}/fs", .{id});
+    if (self.data.access(self.init.io, fs_path, .{})) |_| {
+        var child = try std.process.spawn(self.init.io, .{ .argv = &.{ "/proc/self/exe", "__clean", id }, .stdin = .ignore, .stdout = .ignore });
+        if (!(try child.wait(self.init.io)).success()) return error.WritableLayerCleanupFailed;
+    } else |err| if (err != error.FileNotFound) return err;
+    try self.data.deleteTree(self.init.io, id);
     if (info.image != null) {
         const path = try std.fs.path.join(self.arena, &.{ self.path, id });
         unpacked.release(self.init, path) catch |err| switch (err) {
@@ -284,7 +421,12 @@ pub fn list(self: *Runtime, all: bool) !u8 {
         try table.writer.print("{s}\t{s}\t{s}\t", .{ entry.id, entry.info.name orelse "-", entry.info.image orelse "--rootfs" });
         if (entry.pid) |pid| {
             try table.writer.print("running\t{d}\n", .{pid});
-        } else try table.writer.writeAll(if (entry.active) "starting\t-\n" else "exited\t-\n");
+        } else if (entry.active) {
+            try table.writer.writeAll("starting\t-\n");
+        } else {
+            const s = try self.readStatus(entry.id);
+            try table.writer.writeAll(if (s.state == .created) "created\t-\n" else "exited\t-\n");
+        }
     }
     try Io.File.stdout().writeStreamingAll(self.init.io, table.written());
     return 0;
@@ -319,7 +461,7 @@ pub fn started(self: *Runtime, bundle: Bundle, child: std.process.Child) !bool {
     }
 }
 
-pub const Action = union(enum) { stop: u16, remove: bool };
+pub const Action = union(enum) { stop: ?u16, remove: bool };
 
 pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
     const entry = blk: {
@@ -329,7 +471,7 @@ pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
     };
     if (entry.active) {
         const timeout = switch (action) {
-            .stop => |seconds| seconds,
+            .stop => |seconds| seconds orelse entry.info.stop_timeout,
             .remove => |force| if (force) @as(u16, 0) else return error.ContainerRunning,
         };
         try self.stop(entry, timeout);
@@ -339,7 +481,7 @@ pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
     return 0;
 }
 
-fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
+pub fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
     const pid = entry.pid orelse return error.ContainerStarting;
     const path = try std.fs.path.join(self.arena, &.{ self.path, entry.id });
     // Pin the process before asking crun to confirm the ID, bundle and PID.
@@ -355,7 +497,8 @@ fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
     const current = try state(self.init.io, self.arena, path) orelse return self.waitIdle(entry.id);
     if (try exited(fd, 0)) return self.waitIdle(entry.id);
     if (current.pid != pid or !mem.eql(u8, current.status, "running")) return error.ContainerIdentityMismatch;
-    if (seconds != 0) try send(fd, .TERM);
+    try files.atomic(self.init.io, self.dir, try self.arena.print("{s}/stop.request", .{entry.id}), "");
+    if (seconds != 0) try send(fd, @fromBackingInt(@intCast(entry.info.stop_signal)));
     if (seconds == 0 or !try exited(fd, @as(i32, seconds) * 1000)) {
         try send(fd, .KILL);
         if (!try exited(fd, 2000)) return error.ContainerStopTimeout;
@@ -363,14 +506,14 @@ fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
     try self.waitIdle(entry.id);
 }
 
-fn send(fd: linux.fd_t, signal: linux.SIG) !void {
+pub fn send(fd: linux.fd_t, signal: linux.SIG) !void {
     switch (linux.errno(linux.pidfd_send_signal(fd, signal, null, 0))) {
         .SUCCESS, .SRCH => {},
         else => return error.ContainerSignalFailed,
     }
 }
 
-fn exited(fd: linux.fd_t, timeout: i32) !bool {
+pub fn exited(fd: linux.fd_t, timeout: i32) !bool {
     var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
     while (true) {
         const rc = linux.poll(&fds, 1, timeout);
@@ -383,7 +526,7 @@ fn exited(fd: linux.fd_t, timeout: i32) !bool {
 }
 
 // crun releases the record and image lease after reaping the container.
-fn waitIdle(self: *Runtime, id: Bytes) !void {
+pub fn waitIdle(self: *Runtime, id: Bytes) !void {
     const dir = self.dir.openDir(self.init.io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,

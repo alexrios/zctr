@@ -37,10 +37,11 @@ size: u64,
 // lock. Older containers have only a directly appended output.log.
 cursor: ?Io.File,
 
-fn openFile(io: Io, dir: Io.Dir, name: Bytes, create: bool) !Io.File {
-    if (create) return dir.createFile(io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+fn openFile(io: Io, dir: Io.Dir, name: Bytes, create: bool, writable: bool) !Io.File {
+    if (create) return dir.createFile(io, name, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) });
     // A replaced FIFO must not block the container directory lock.
     const fd = std.posix.openat(dir.handle, name, .{
+        .ACCMODE = if (writable) .RDWR else .RDONLY,
         .NONBLOCK = true,
         .NOFOLLOW = true,
         .NOCTTY = true,
@@ -56,7 +57,7 @@ fn openFile(io: Io, dir: Io.Dir, name: Bytes, create: bool) !Io.File {
     return file;
 }
 
-pub fn open(init: std.process.Init, dir: Io.Dir, config: ?Config, mode: enum { create, read }) !Log {
+pub fn open(init: std.process.Init, dir: Io.Dir, config: ?Config, mode: enum { create, read, reopen }) !Log {
     const create = mode == .create;
     const io = init.io;
     const policy = config orelse Config{ .size = std.math.maxInt(i64), .files = 1 };
@@ -67,13 +68,13 @@ pub fn open(init: std.process.Init, dir: Io.Dir, config: ?Config, mode: enum { c
     for (files, 0..) |*file, i| {
         var buf: [32]u8 = undefined;
         const name = if (i == 0) "output.log" else try mem.print(&buf, "output.log.{d}", .{i});
-        file.* = try openFile(io, dir, name, create);
+        file.* = try openFile(io, dir, name, create, mode == .reopen);
         count += 1;
     }
-    const cursor = if (config != null) try openFile(io, dir, "log.pos", create) else null;
+    const cursor = if (config != null) try openFile(io, dir, "log.pos", create, mode == .reopen) else null;
     errdefer if (cursor) |file| file.close(io);
+    if (mode != .read) try cursor.?.lock(io, .exclusive);
     if (create) {
-        try cursor.?.lock(io, .exclusive);
         try cursor.?.writePositionalAll(io, &@as([8]u8, @splat(0)), 0);
     }
     return .{ .files = files, .size = policy.size, .cursor = cursor };
@@ -95,7 +96,7 @@ fn slot(self: Log, position: u64) Io.File {
     return self.files[(position / self.size) % self.files.len];
 }
 
-fn append(self: Log, io: Io, start: u64, bytes: Bytes) !u64 {
+pub fn append(self: Log, io: Io, start: u64, bytes: Bytes) !u64 {
     const end = try std.math.add(u64, start, bytes.len);
     // Slot zero locks a short transfer, never a pipe read or terminal write.
     try self.files[0].lock(io, .exclusive);
@@ -118,36 +119,7 @@ fn append(self: Log, io: Io, start: u64, bytes: Bytes) !u64 {
     return end;
 }
 
-// The launcher waits for readiness before handing the write end to crun.
-// Only EOF from this container's pipe controls the helper's lifetime.
-pub fn capture(init: std.process.Init, config: Config) !u8 {
-    const io = init.io;
-    if (linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
-    _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-log")}) catch {};
-    const log = try open(init, .cwd(), config, .create);
-    defer log.close(io);
-    // A reader woken by CLOSE_WRITE must already see the final state.
-    defer log.cursor.?.unlock(io);
-    try Io.File.stdout().writeStreamingAll(io, "1");
-    Io.File.stdout().close(io);
-    var buf: [32 * 1024]u8 = undefined;
-    var pos: u64 = 0;
-    var failed = false;
-    while (true) {
-        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch |err| switch (err) {
-            error.EndOfStream => return if (failed) 125 else 0,
-            else => return err,
-        };
-        if (n == 0 or failed) continue;
-        pos = log.append(io, pos, buf[0..n]) catch {
-            // Keep draining after a storage failure to avoid a broken pipe.
-            failed = true;
-            continue;
-        };
-    }
-}
-
-fn length(self: Log, io: Io) !u64 {
+pub fn length(self: Log, io: Io) !u64 {
     const cursor = self.cursor orelse return self.files[0].length(io);
     var buf: [8]u8 = undefined;
     if (try cursor.readPositionalAll(io, &buf, 0) != buf.len) return error.LogWriteFailed;

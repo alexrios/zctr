@@ -9,6 +9,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export XDG_CACHE_HOME=$cache
+export XDG_DATA_HOME="$cache/data" XDG_CONFIG_HOME="$cache/config"
 export XDG_RUNTIME_DIR="$cache/runtime"
 image=docker.io/library/alpine:latest
 
@@ -31,7 +32,7 @@ for blob in "$cache"/zctr/blobs/sha256/*; do
     printf '%s  %s\n' "${blob##*/}" "$blob" | sha256sum --check --status
 done
 
-run() { "$engine" run --rm --pull=never "$pinned" "$@"; }
+run() { "$engine" run --rm --userns=single --pull=never "$pinned" "$@"; }
 test "$(run id -u)" = 0
 test "$(run id -g)" = 0
 test "$(run awk '{print $1,$2,$3}' /proc/self/uid_map)" = "0 $(id -u) 1"
@@ -41,6 +42,7 @@ test "$(run awk '/^NoNewPrivs:/{print $2}' /proc/self/status)" = 1
 release=$(printf 'cat /etc/alpine-release\n' | run)
 test -n "$release"
 test "$release" = "$("$engine" run --pull=never alpine cat /etc/alpine-release)"
+python3 tests/network.py "$engine" "$pinned"
 run awk '$2 == "/" && $3 == "overlay" && $4 ~ /^rw,/ { ok=1 } END { exit !ok }' /proc/mounts
 run sh -ec '
     echo changed >/etc/alpine-release

@@ -269,8 +269,15 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
             defer file.close(io);
             var live = !try file.tryLock(io, .exclusive);
             const digest = if (legacy) try arena.print("sha256:{s}", .{entry.name}) else blk: {
-                var buf: [Dir.max_path_bytes + 72]u8 = undefined;
+                var buf: [2 * Dir.max_path_bytes + 73]u8 = undefined;
                 const lease = try layer_cache.readLease(io, file, entry.name, &buf);
+                if (!live) if (lease.definition) |path| {
+                    const record = try std.fs.path.join(arena, &.{ path, "definition.json" });
+                    if (Dir.accessAbsolute(io, record, .{})) |_| {
+                        try roots.put(try arena.dupe(u8, lease.digest), {});
+                        continue;
+                    } else |err| if (err != error.FileNotFound) return err;
+                };
                 if (!live) live = try Runtime.hasWorkload(io, arena, lease.bundle);
                 break :blk try arena.dupe(u8, lease.digest);
             };

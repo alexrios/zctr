@@ -128,15 +128,7 @@ fn apply(io: Io, root: Dir, tar: Io.File, owners: Io.File, pass: enum { entries,
             }
             continue;
         }
-        if (entry.uid != 0 or entry.gid != 0) {
-            if (entry.uid == 0xffffffff or entry.gid == 0xffffffff) return error.InvalidArchiveOwner;
-            var meta: [10]u8 = undefined;
-            mem.writeInt(u32, meta[0..4], entry.uid, .little);
-            mem.writeInt(u32, meta[4..8], entry.gid, .little);
-            mem.writeInt(u16, meta[8..10], @intCast(entry.name.len), .little);
-            try owners.writeStreamingAll(io, &meta);
-            try owners.writeStreamingAll(io, entry.name);
-        }
+        try writeOwner(io, owners, entry);
         if (entry.kind == .directory) {
             const stat = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => null,
@@ -179,4 +171,33 @@ fn apply(io: Io, root: Dir, tar: Io.File, owners: Io.File, pass: enum { entries,
         }
     }
     return whiteouts;
+}
+
+fn writeOwner(io: Io, owners: Io.File, entry: Archive.Entry) !void {
+    if (entry.uid != 0 or entry.gid != 0) {
+        if (entry.uid == 0xffffffff or entry.gid == 0xffffffff) return error.InvalidArchiveOwner;
+        var meta: [10]u8 = undefined;
+        mem.writeInt(u32, meta[0..4], entry.uid, .little);
+        mem.writeInt(u32, meta[4..8], entry.gid, .little);
+        mem.writeInt(u16, meta[8..10], @intCast(entry.name.len), .little);
+        try owners.writeStreamingAll(io, &meta);
+        try owners.writeStreamingAll(io, entry.name);
+    }
+}
+
+// Older trees lack the ownership index. Recover it from the verified encoding
+// without editing any file in the shared lower.
+pub fn recoverOwners(store: *image.Store, dir: Dir, desc: image.Descriptor, limit: usize) !void {
+    const io = store.io;
+    const blob = try store.dir.openFile(io, try store.blobPath(desc.digest), .{ .follow_symlinks = false });
+    defer blob.close(io);
+    var tar = try Archive.open(blob, true, limit);
+    defer tar.close();
+    var record = try dir.createFileAtomic(io, "owners", .{ .permissions = .fromMode(0o600), .replace = true });
+    defer record.deinit(io);
+    while (try tar.next()) |entry| {
+        if (std.mem.startsWith(u8, std.fs.path.basename(entry.name), ".wh.")) continue;
+        try writeOwner(io, record.file, entry);
+    }
+    try record.replace(io);
 }

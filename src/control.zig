@@ -1,0 +1,89 @@
+//! Operations on existing definitions. Pin a pidfd before trusting crun state.
+const std = @import("std");
+const Io = std.Io;
+const linux = std.os.linux;
+const Runtime = @import("containers.zig");
+const Options = @import("options.zig");
+const eq = Options.eq;
+const files = @import("files.zig");
+const engine = @import("engine.zig");
+const Bytes = []const u8;
+
+pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
+    if (args.len == 0) return error.Usage;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    var pos: usize = 0;
+    var sig: u8 = 9;
+    if (eq(cmd, "kill")) {
+        if (try Options.value(args, &pos, "--signal") orelse try Options.value(args, &pos, "-s")) |raw| {
+            sig = try Options.signal(raw);
+            pos += 1;
+        }
+    }
+    if (pos + 1 != args.len) return error.Usage;
+    const target = args[pos];
+    const entry = try runtime.lookup(target);
+    const path = try std.fs.path.join(arena, &.{ runtime.path, entry.id });
+    if (eq(cmd, "restart")) {
+        if (entry.info.auto_remove) return error.AutoRemoveContainer;
+        if (entry.active) try runtime.stop(entry, entry.info.stop_timeout);
+        return engine.start(init, entry.id, false);
+    }
+    if (eq(cmd, "wait")) {
+        const dir = try runtime.dir.openDir(io, entry.id, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        while (try runtime.active(dir, entry.id)) try Io.sleep(io, .fromMilliseconds(20), .awake);
+        const s = try runtime.readStatus(entry.id);
+        return files.stdout(init, "{d}\n", .{s.exit_code orelse return error.ExitCodeUnavailable});
+    }
+    const pause_file = try arena.print("{s}/paused", .{entry.id});
+    const paused = entry.active and if (runtime.dir.access(io, pause_file, .{})) |_| true else |_| false;
+    if (eq(cmd, "inspect")) {
+        const s = try runtime.readStatus(entry.id);
+        const def = try runtime.definition(entry.id);
+        const state: Bytes = if (entry.active) (if (paused) "paused" else if (entry.pid == null) "starting" else "running") else if (s.state == .running) "exited" else @tagName(s.state);
+        return files.json(init, .{
+            .id = entry.id,
+            .name = entry.info.name,
+            .image = entry.info.image,
+            .digest = def.spec.digest,
+            .state = state,
+            .pid = entry.pid,
+            .exit_code = s.exit_code,
+            .reason = if (!entry.active and s.state == .running) "runtime-lost" else s.reason,
+            .created_at_ms = entry.info.created_at_ms,
+            .started_at_ms = s.started_at_ms,
+            .finished_at_ms = s.finished_at_ms,
+            .restart_count = s.restarts,
+            .auto_remove = entry.info.auto_remove,
+            .user = def.spec.user,
+            .userns = def.spec.userns,
+            .cwd = def.spec.cwd,
+            .hostname = def.spec.hostname,
+            .tty = def.spec.tty,
+            .interactive = def.spec.interactive,
+            .read_only = def.spec.read_only or def.spec.rootfs != null,
+            .network = def.spec.network,
+            .ports = def.spec.ports,
+            .stop_signal = def.spec.stop_signal,
+            .stop_timeout = def.spec.stop_timeout,
+        });
+    }
+    const pid = entry.pid orelse return error.ContainerNotRunning;
+    const rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const current = try Runtime.state(io, arena, path) orelse return error.ContainerNotRunning;
+    if (current.pid != pid or try Runtime.exited(fd, 0)) return error.ContainerIdentityMismatch;
+    if (eq(cmd, "pause") or eq(cmd, "unpause")) {
+        const stop = eq(cmd, "pause");
+        if (stop == paused) return error.InvalidContainerState;
+        try Runtime.send(fd, if (stop) .STOP else .CONT);
+        if (stop) try files.atomic(io, runtime.dir, pause_file, "") else try runtime.dir.deleteFile(io, pause_file);
+    } else try Runtime.send(fd, @fromBackingInt(@intCast(sig)));
+    return files.stdout(init, "{s}\n", .{entry.id});
+}

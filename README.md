@@ -5,8 +5,8 @@ in Zig. Use trusted images and disposable data. The CLI and storage formats
 can still change.
 
 zctr pulls public OCI images, checks digests and runs containers through
-crun with shared read-only image layers, private OverlayFS writes and bounded
-detached logs.
+crun with shared read-only image layers, persistent OverlayFS writes, interactive terminals,
+pasta networking and bounded logs.
 
 ```sh
 mise install
@@ -14,13 +14,13 @@ mise run build
 ./zig-out/bin/zctr run --rm alpine cat /etc/alpine-release
 ```
 
-Requires an unprivileged Linux account, user namespaces, OverlayFS, crun and libarchive.so.13.
+Requires an unprivileged Linux account, user namespaces, OverlayFS, crun,
+pasta and libarchive.so.13.
 
 ## Still to cover
 
-- Interactive terminals, exec, attach and runtime overrides
-- Networking, port publishing, persistent containers and volumes
-- Subordinate IDs, cgroups v2, seccomp and workload isolation
+- Persistent volumes, resource accounting and cgroups v2 limits
+- Named networks and further isolation and recovery testing
 - Private registries, image transfer, builds and Compose
 - Health checks, restart policies, richer logs and filesystem tools
 - Cross-architecture testing, benchmarks and release packaging

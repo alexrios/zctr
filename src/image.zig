@@ -68,6 +68,7 @@ pub const Defaults = struct {
     Entrypoint: ?[]const Bytes = null,
     WorkingDir: ?Bytes = null,
     User: ?Bytes = null,
+    StopSignal: ?Bytes = null,
 };
 
 const Config = struct {
@@ -261,7 +262,7 @@ pub const Store = struct {
         return result.data;
     }
 
-    fn ensureLayer(self: *Store, layer: Descriptor) !void {
+    pub fn ensureLayer(self: *Store, layer: Descriptor) !void {
         const path = try self.blobPath(layer.digest);
         if (self.dir.openFile(self.io, path, .{})) |file| {
             defer file.close(self.io);
