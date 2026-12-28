@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .link_libc = true,
+            .strip = b.option(bool, "strip", "Strip executable debug information"),
             .target = target,
             .optimize = optimize,
         }),
@@ -20,8 +21,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }) });
+    const unit_step = b.step("test-unit", "Run Zig unit tests without container prerequisites");
+    unit_step.dependOn(&b.addRunArtifact(unit).step);
     const tests = b.step("test", "Run offline unit and rootless integration tests");
-    tests.dependOn(&b.addRunArtifact(unit).step);
+    tests.dependOn(unit_step);
     const smoke = b.addSystemCommand(&.{ "bash", "test.sh" });
     smoke.addArtifactArg(exe);
     tests.dependOn(&smoke.step);

@@ -1,0 +1,51 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.11.6
+          cache: false
+      - run: mise run check
+      - run: mise run test-unit
+      - name: Build both targets and exercise the native package
+        run: mise run test-release
+      - name: Check rootless prerequisites
+        id: kernel
+        run: |
+          if unshare --user --map-root-user --mount --net true && test -w /dev/net/tun; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Integration tests require user, mount and network namespaces and a writable /dev/net/tun"
+          fi
+      - name: Run offline container integration tests
+        if: steps.kernel.outputs.ready == 'true'
+        run: |
+          deps=$(mktemp -d "$RUNNER_TEMP/zctr.XXXXXXXX")
+          (
+            cd "$deps"
+            apt-get download busybox-static crun libyajl2 passt
+            for deb in ./*.deb; do dpkg-deb --extract "$deb" .; done
+          )
+          export PATH="$deps/usr/bin:$deps/bin:$PATH"
+          export LD_LIBRARY_PATH="$deps/usr/lib/$(gcc -dumpmachine)"
+          setpriv --no-new-privs mise run test

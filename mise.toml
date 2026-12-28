@@ -4,6 +4,12 @@ zig = "0.17.1"
 [tasks.build]
 run = "zig build -Doptimize=ReleaseSafe"
 
+[tasks.release]
+run = "bash scripts/release.sh"
+
+[tasks.test-unit]
+run = "zig build test-unit --summary all"
+
 [tasks.test]
 run = "zig build test --summary all"
 
@@ -32,3 +38,7 @@ run = "python3 tests/benchmark.py zig-out/bin/zctr"
 [tasks.compare-rootless]
 depends = ["build"]
 run = "python3 tests/compare_rootless.py zig-out/bin/zctr"
+
+[tasks.test-release]
+depends = ["release"]
+run = "bash tests/release.sh"
