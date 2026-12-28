@@ -46,6 +46,10 @@ const usage =
     \\       zctr events [--container NAME] [--since TIME] [--until TIME] [--json]
     \\       zctr system info|df [--json] | system prune [--volumes|--dry-run]
     \\       zctr version [--json] | generate systemd CONTAINER
+    \\       zctr network create [--internal] NAME | network ls [-q|--json]
+    \\       zctr network connect [--alias NAME] NETWORK CONTAINER
+    \\       zctr network disconnect NETWORK CONTAINER
+    \\       zctr network inspect|rm NAME | network prune
     \\       zctr port CONTAINER [PORT[/PROTOCOL]|--json]
     \\       zctr ps [-a|--all]
     \\       zctr logs [-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--json] CONTAINER
@@ -54,7 +58,7 @@ const usage =
     \\
     \\Run options: -it -e NAME=VALUE --env-file FILE -w DIR --entrypoint CMD --hostname NAME
     \\  --user USER[:GROUP] --userns auto|single|private|keep-id --group-add GROUP
-    \\  --network pasta|none|host -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
+    \\  --network pasta|none|host|NAME [--network-alias NAME] -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
     \\  --read-only --tmpfs PATH[:OPTIONS] --cap-add CAP --cap-drop CAP
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro] --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
     \\  --memory SIZE --memory-swap SIZE --cpus COUNT --cpu-shares SHARES --cpuset-cpus LIST
@@ -112,6 +116,8 @@ fn run(init: std.process.Init) !u8 {
     if (eq(cmd, "volume")) return @import("volumes.zig").run(init, params);
     if (eq(cmd, "__clean-volume") and params.len == 1) return @import("volumes.zig").clean(init, params[0]);
     if (eq(cmd, "port")) return @import("network.zig").list(init, params);
+    if (eq(cmd, "network")) return @import("networks.zig").run(init, params);
+    if (eq(cmd, "__links")) return @import("links.zig").serve(init, params);
     if (eq(cmd, "__pasta")) return @import("network.zig").pasta(init, params);
     if (eq(cmd, "__clean") and params.len == 2 and Runtime.validId(params[0])) {
         const stage = params[1];

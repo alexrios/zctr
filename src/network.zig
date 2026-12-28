@@ -150,11 +150,17 @@ fn tentative(io: Io) !bool {
     return false;
 }
 
-pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Options.Spec) !?std.process.Child {
+pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Options.Spec, local: *?std.process.Child) !?std.process.Child {
     if (gate.parent < 0) return null;
     _ = linux.close(gate.child);
     gate.child = -1;
     try readReady(gate.parent);
+    if (!@import("networks.zig").outbound(spec.networks)) {
+        local.* = try @import("links.zig").start(init, .cwd(), pid, null);
+        try ready(gate.parent);
+        gate.close();
+        return null;
+    }
     const io = init.io;
     const arena = init.arena.allocator();
     const path = try std.process.currentPathAlloc(io, arena);
@@ -199,6 +205,7 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
         if (reported == child.id.?) break;
         if (before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > 10000) return error.PastaStartTimeout;
     }
+    if (spec.networks.len != 0) local.* = try @import("links.zig").start(init, .cwd(), pid, null);
     try ready(gate.parent);
     gate.close();
     return child;

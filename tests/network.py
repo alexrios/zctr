@@ -67,3 +67,18 @@ finally:
 assert not helper.exists()
 assert not bundle.exists()
 print("Pasta namespaces, TCP, UDP, dynamic ports, collision and cleanup passed")
+
+
+name = "udp-private"
+run("network", "create", "--internal", name)
+try:
+    cid = run("run", "-d", "--pull=never", "--network", name, "--network-alias", "echopeer",
+              image, "nc", "-l", "-p", "15002", "-u", "-e", "/bin/cat")
+    try:
+        assert run("run", "--rm", "--network", name, "--pull=never", image, "sh", "-ec",
+                   "echo udp-via-dns | nc -u -w 2 echopeer 15002 | head -n 1") == "udp-via-dns"
+    finally:
+        run("rm", "-f", cid)
+finally:
+    run("network", "rm", name)
+print("Named internal network UDP echo through DNS passed")

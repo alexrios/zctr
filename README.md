@@ -6,7 +6,7 @@ can still change.
 
 zctr pulls and pushes OCI images, checks digests and runs containers through
 crun with shared read-only layers, persistent OverlayFS writes, volumes,
-interactive terminals, pasta networking, cgroup limits and bounded logs.
+interactive terminals, pasta, named networks, cgroup limits and bounded logs.
 
 ```sh
 mise install
@@ -20,7 +20,7 @@ the installed newuidmap and newgidmap helpers.
 
 ## Still to cover
 
-- Named networks and further isolation and recovery testing
+- Further isolation and recovery testing
 - Native builds and Compose
 - Cross-architecture testing, benchmarks and release packaging
 
@@ -36,4 +36,4 @@ zctr rejects UID 0. It checks runtime identity before sending signals and
 never falls back to privileged execution. Digests check content integrity.
 Choosing a trusted publisher is still the operator's responsibility.
 
-[Usage](docs/usage.md) · [Images](docs/images.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)
+[Usage](docs/usage.md) · [Images](docs/images.md) · [Filesystems](docs/filesystems.md) · [Operations](docs/operations.md) · [Networks](docs/networks.md) · [Roadmap and verification](ROADMAP.md) · [AGPL-3.0-only](LICENSE)

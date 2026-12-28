@@ -186,7 +186,9 @@ fn retryLoop(runtime: *Runtime, id: Bytes, def: Runtime.Definition, args: []cons
         temp.arena = scratch.allocator();
         temp.init.arena = &scratch;
         const began = Io.Clock.awake.now(io);
-        const result = try supervise(temp.init, &temp, id, def, args, detached, initial +| attempts);
+        // A live network attachment may have changed since the last run.
+        const configured = if (attempts == 0) def else try temp.definition(id);
+        const result = try supervise(temp.init, &temp, id, configured, args, detached, initial +| attempts);
         if (!def.spec.restart.retry(result, attempts) or try Runtime.readPid(io, .cwd()) == null) return result;
         var status = try temp.readStatus(id);
         if (status.state == .stopped) return result;
@@ -262,7 +264,9 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     });
     if (pty) |*p| p.release();
     errdefer if (child.id != null) child.kill(io);
-    var net = try network.start(init, &gate, child.id.?, def.spec);
+    var local_network: ?std.process.Child = null;
+    defer if (local_network) |*child_link| @import("links.zig").stop(init, child_link);
+    var net = try network.start(init, &gate, child.id.?, def.spec, &local_network);
     defer if (net) |*helper| {
         helper.kill(io);
         Dir.cwd().deleteFile(io, "pasta.pid") catch {};

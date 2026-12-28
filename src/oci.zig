@@ -116,7 +116,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
         const etc = try layer.openPath(io, root, "etc", true);
         defer etc.close(io);
         const source = if (eq(spec.network, "host")) "/etc/resolv.conf" else blk: {
-            try files.atomic(io, .cwd(), "resolv.conf", "nameserver 169.254.1.1\noptions timeout:2 attempts:3\n");
+            try files.atomic(io, .cwd(), "resolv.conf", if (spec.networks.len != 0) @import("links.zig").local_dns else @import("links.zig").external_dns);
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
         };
         const target = etc.statFile(io, "resolv.conf", .{ .follow_symlinks = false }) catch |err| switch (err) {

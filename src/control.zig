@@ -67,6 +67,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
             .oom_killed = s.oom_killed,
             .mounts = def.spec.mounts,
             .network = def.spec.network,
+            .networks = def.spec.networks,
             .ports = def.spec.ports,
             .stop_signal = def.spec.stop_signal,
             .stop_timeout = def.spec.stop_timeout,

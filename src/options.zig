@@ -4,6 +4,7 @@ const policy_spec = @import("policy.zig");
 const image = @import("image.zig");
 const Runtime = @import("containers.zig");
 const cg = @import("cgroups.zig");
+const networks = @import("networks.zig");
 const Network = @import("network.zig");
 const volumes = @import("volumes.zig");
 const Log = @import("logs.zig");
@@ -54,6 +55,7 @@ pub const Spec = struct {
     health: ?policy_spec.Health = null,
     restart: policy_spec.Restart = .{},
     network: Bytes = "pasta",
+    networks: []const networks.Endpoint = &.{},
     ports: []const Network.Port = &.{},
     limits: cg.Limits = .{},
     ulimits: []const cg.Limit = &.{},
@@ -94,6 +96,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     var ulimits: std.ArrayList(cg.Limit) = .empty;
     var ports: std.ArrayList(Network.Port) = .empty;
     var network: ?Bytes = null;
+    var endpoints: std.ArrayList(networks.Endpoint) = .empty;
     var groups: List = .empty;
     var caps_add: List = .empty;
     var caps_drop: List = .empty;
@@ -167,8 +170,18 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
         } else if (try value(args, &pos, "--stop-timeout")) |v| {
             opt.spec.stop_timeout = std.fmt.parseInt(u16, v, 10) catch return error.InvalidStopTimeout;
         } else if (try value(args, &pos, "--network")) |v| {
-            if (!eq(v, "pasta") and !eq(v, "none") and !eq(v, "host")) return error.InvalidNetwork;
-            network = v;
+            if (eq(v, "pasta") or eq(v, "none") or eq(v, "host")) {
+                if (endpoints.items.len > 0 or network != null) return error.IncompatibleNetworkMode;
+                network = v;
+            } else {
+                if (!networks.valid(v) or network != null) return error.InvalidNetwork;
+                if (endpoints.items.len >= networks.max_networks) return error.NetworkLimit;
+                for (endpoints.items) |ep| if (eq(v, ep.name)) return error.AlreadyConnected;
+                try endpoints.append(arena, .{ .name = v });
+            }
+        } else if (try value(args, &pos, "--network-alias")) |v| {
+            if (endpoints.items.len == 0) return error.NamedNetworkRequired;
+            try endpoints.items[endpoints.items.len - 1].alias(arena, v);
         } else if (try value(args, &pos, "--publish") orelse try value(args, &pos, "-p")) |v| {
             const port = try Network.Port.parse(init.io, v);
             for (ports.items) |p| if (port.host_port == p.host_port and port.protocol == p.protocol and eq(port.host_ip, p.host_ip)) return error.DuplicatePort;
@@ -216,6 +229,7 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: enum { run, crea
     opt.spec.tmpfs = tmpfs.items;
     opt.spec.network = network orelse if (opt.local and ports.items.len == 0) "none" else "pasta";
     if (ports.items.len != 0 and !eq(opt.spec.network, "pasta")) return error.PortRequiresPasta;
+    opt.spec.networks = endpoints.items;
     opt.spec.ports = ports.items;
     return opt;
 }

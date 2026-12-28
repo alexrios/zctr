@@ -123,10 +123,12 @@ pub fn persist(self: *Runtime, bundle: Bundle, spec: Options.Spec) !void {
     defer dir.close(io);
     const lock = try self.guard();
     defer lock.close(io);
+    var configured = spec;
+    try @import("networks.zig").allocate(self, bundle.id, &configured);
     try volumes.reserve(self.init, spec.mounts);
     errdefer volumes.release(self, spec.mounts) catch {};
     try self.setStatus(bundle.id, .{});
-    try files.write(self.init, dir, "definition.json", Definition{ .spec = spec, .info = bundle.info, .bundle = bundle.path });
+    try files.write(self.init, dir, "definition.json", Definition{ .spec = configured, .info = bundle.info, .bundle = bundle.path });
 }
 
 // Rehydrate only a complete definition. A live lock in a different session
@@ -429,6 +431,7 @@ pub fn rename(self: *Runtime, target: Bytes, name: Bytes) !u8 {
             if (mem.eql(u8, name, other.id) or mem.eql(u8, name, other.info.name orelse "")) return error.ContainerNameInUse;
         }
         try files.atomic(self.init.io, self.data, try self.arena.print("{s}/name", .{entry.id}), name);
+        if (entry.active) try @import("links.zig").refresh(self, entry.id);
         break :blk entry.id;
     };
     events.record(self.init, id, name, "rename", null);
