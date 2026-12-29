@@ -47,7 +47,7 @@ latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
 ```
 
-Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.4.0`) to pin a release or
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.5.0`) to pin a release or
 `ZCTR_INSTALL_DIR` to change the target directory.
 
 ### Ubuntu AppArmor user namespaces

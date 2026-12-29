@@ -23,7 +23,7 @@ fn alias(name: Bytes, target: Bytes) Entry {
 }
 
 fn group(name: Bytes, description: Bytes, children: []const Entry) Entry {
-    return .{ .name = name, .usage = if (eq(name, "compose")) "[-f FILE] [-p NAME] COMMAND" else "COMMAND", .description = description, .children = children };
+    return .{ .name = name, .usage = if (eq(name, "compose")) "[-f FILE]... [--env-file FILE]... [--profile NAME]... [-p NAME] COMMAND" else "COMMAND", .description = description, .children = children };
 }
 
 const list = "[-q|--json] [--filter KEY=VALUE] [--sort FIELD]";
@@ -138,17 +138,18 @@ const commands = [_]Entry{
         cmd("serve", "[--socket PATH] [--idle-timeout DURATION] [--once]", "Listen on a private Unix socket with SO_PEERCRED UID verification."),
     }),
     group("compose", "Manage a local multi-service project.", &.{
-        cmd("up", "[-d] [--wait] [--wait-timeout SECONDS] [--build|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]", "Create or reuse services in dependency order."),
-        cmd("down", "[-v] [--remove-orphans]", "Remove project containers and networks. Add -v to remove unused project volumes."),
+        cmd("up", "[-d|--detach] [--wait] [--wait-timeout SECONDS] [--build|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]", "Create or reuse services in dependency order."),
+        cmd("down", "[-v|--volumes] [--remove-orphans]", "Remove project containers and networks. Add -v to remove unused project volumes."),
         cmd("start", "[SERVICE...]", "Start existing services and dependencies."),
         cmd("stop", "[SERVICE...]", "Stop services in reverse dependency order."),
         cmd("restart", "[SERVICE...]", "Restart existing service definitions."),
-        cmd("ps", "[-q|--json] [SERVICE...]", "List project services."),
+        cmd("ps", "[-q|--quiet|--json|--format=json] [SERVICE...]", "List project services."),
         cmd("logs", "[-f] [--tail N] [SERVICE...]", "Read project logs."),
-        cmd("exec", "[-T|-it] SERVICE COMMAND [ARG...]", "Execute a command in a running service."),
+        cmd("exec", "[-i] [-T|-t|-it] SERVICE COMMAND [ARG...]", "Execute a command in a running service."),
         cmd("build", "[--no-cache] [SERVICE...]", "Build project images locally."),
         cmd("pull", "[SERVICE...]", "Pull explicit service images."),
-        cmd("config", "[--services|--json|-q]", "Validate the project and show interpolated configuration."),
+        cmd("watch", "[--no-up] [--quiet|-q] [--once] [SERVICE...]", "Watch develop.watch paths and sync, restart or rebuild services."),
+        cmd("config", "[--services|--json|--format=json|-q|--quiet]", "Validate the project and show interpolated configuration."),
     }),
     group("config", "Inspect defaults for new containers.", &.{
         cmd("path", "", "Print the selected configuration file path."),
@@ -179,7 +180,7 @@ const runtime =
     \\  --pull missing|always|never
     \\  --network pasta|none|host|NAME, --network-alias NAME
     \\  -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
-    \\  --read-only, --tmpfs PATH[:OPTIONS], --cap-add CAP, --cap-drop CAP
+    \\  --read-only, --tmpfs PATH[:OPTIONS], --shm-size SIZE, --cap-add CAP, --cap-drop CAP
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro], --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
     \\  --memory SIZE, --memory-swap SIZE, --cpus COUNT, --cpu-shares SHARES
     \\  --cpuset-cpus LIST, --cpuset-mems LIST, --pids-limit COUNT, --ulimit NAME=SOFT[:HARD]

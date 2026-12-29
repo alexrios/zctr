@@ -64,7 +64,8 @@ regular non-symlink files, leading spaces/tabs trimmed) are documented in
 `TERM=xterm` if `TERM` is unset. `inspect` omits environment values, whereas
 the private container definition on disk stores them in plaintext.
 
-Use `--read-only` for an immutable root view and repeat
+Use `--read-only` for an immutable root view, `--shm-size SIZE` to size
+`/dev/shm` (default `64m`), and repeat
 `--tmpfs /path:size=8m,mode=1777,noexec` for writable scratch space (default
 `size=64m` when omitted). A local `--rootfs DIR` is always mounted read-only,
 defaults to `--network=none` and `--userns=single`, and requires a non-`/`

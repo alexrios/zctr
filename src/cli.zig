@@ -43,6 +43,7 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
         var index: usize = 1;
         while (index < args.len) : (index += 1) {
             _ = try Options.value(args, &index, "--file") orelse try Options.value(args, &index, "-f") orelse
+                try Options.value(args, &index, "--env-file") orelse try Options.value(args, &index, "--profile") orelse
                 try Options.value(args, &index, "--project-name") orelse try Options.value(args, &index, "-p") orelse break;
         }
         if (index > 1 and index < args.len) {

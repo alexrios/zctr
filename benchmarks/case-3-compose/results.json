@@ -1,0 +1,40 @@
+{
+  "case": "case-3-compose",
+  "samples": 15,
+  "docker_compose_version": "5.5.1",
+  "zctr_version": "zctr 0.4.0-dev linux/x86_64 (Zig 0.17.1, safe)",
+  "metrics": {
+    "compose_config_quiet": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 0.728,
+        "p95_ms": 0.848,
+        "min_ms": 0.608,
+        "max_ms": 0.848
+      },
+      "docker_compose": {
+        "n": 15,
+        "median_ms": 34.846,
+        "p95_ms": 36.979,
+        "min_ms": 32.211,
+        "max_ms": 36.979
+      }
+    },
+    "compose_up_down_cfg_secret_override": {
+      "zctr": {
+        "n": 7,
+        "median_ms": 107.796,
+        "p95_ms": 373.267,
+        "min_ms": 95.045,
+        "max_ms": 373.267
+      },
+      "docker_compose": {
+        "n": 7,
+        "median_ms": 436.671,
+        "p95_ms": 529.22,
+        "min_ms": 406.199,
+        "max_ms": 529.22
+      }
+    }
+  }
+}

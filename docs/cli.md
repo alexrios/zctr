@@ -18,7 +18,7 @@ the image, root filesystem or exec target. Later arguments, including
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
 | [Connect containers](networks.md) | `port`, `network create`, `network ls`, `network inspect`, `network connect`, `network disconnect`, `network rm`, `network prune` |
 | [Build](build.md) | `build`, `from`, `builder from`, `builder copy`, `builder add`, `builder run`, `builder config`, `builder ls`, `builder du`, `builder prune` |
-| [Compose](compose.md) | `compose config`, `compose pull`, `compose build`, `compose up`, `compose ps`, `compose logs`, `compose exec`, `compose stop`, `compose start`, `compose restart`, `compose down` |
+| [Compose](compose.md) | `compose config`, `compose pull`, `compose build`, `compose up`, `compose ps`, `compose logs`, `compose exec`, `compose stop`, `compose start`, `compose restart`, `compose watch`, `compose down` |
 | [Configure and complete CLI](#defaults) | `config path`, `config show`, `completion`, `help` |
 
 `zctr container` groups 25 container and filesystem subcommands: `run`,

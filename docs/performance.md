@@ -172,9 +172,24 @@ Measured with `zctr 0.3.0-dev` on local Linux 7.1.5 x86_64 (`ReleaseSafe`,
 raw data in [results.json](../benchmarks/case-2-buildkit/results.json)) against
 `DOCKER_BUILDKIT=1 docker build` on `Docker 29.8.1`. The recipe uses a
 two-stage BusyBox `Dockerfile` with `COPY --link --from=builder` and a `RUN`
-step mounting both `--mount=type=cache` and `--mount=type=secret`.
+step mounting both `--mount=type=cache` and `--mount=type=secret` (cold builds
+capped at `min(samples, 7)` rounds).
 
 | Operation | Samples | `zctr` median (ms) | `docker` BuildKit median (ms) | Ratio |
 | --- | ---: | ---: | ---: | ---: |
 | Cold `--no-cache` build (`cache` + `secret` + `COPY --link`) | 7 | 149.983 | 275.525 | 1.84× faster |
 | Warm cached rebuild (`cache` + `secret` + `COPY --link`) | 15 | 39.323 | 191.656 | 4.87× faster |
+
+## Real-world Compose ergonomics vs Docker Compose 5.5.1
+
+Measured with `zctr 0.4.0-dev` on local Linux 7.1.5 x86_64 (`ReleaseSafe`,
+`python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 3 --samples 15`,
+raw data in [results.json](../benchmarks/case-3-compose/results.json)) against
+`docker compose 5.5.1`. The project merges `compose.yaml` + `override.yaml`
+with a profiled service, a `configs` file mount, and an environment-backed
+`secrets` mount (`up -d` + `down` capped at `min(samples, 7)` rounds).
+
+| Operation | Samples | `zctr` median (ms) | `docker compose` median (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `compose config -q` (multi-file + profiles + config/secret) | 15 | 0.728 | 34.846 | 47.87× faster |
+| `compose up -d` + `compose down` | 7 | 107.796 | 436.671 | 4.05× faster |

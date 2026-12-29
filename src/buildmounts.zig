@@ -295,9 +295,13 @@ pub fn pruneCache(init: std.process.Init) !usize {
 }
 
 pub fn appendOci(init: std.process.Init, root: Dir, spec: @import("options.zig").Spec, user: users.User, mounts: *std.ArrayList(oci.Mount)) !void {
+    return appendList(init, root, spec, user, spec.build_mounts, mounts);
+}
+
+pub fn appendList(init: std.process.Init, root: Dir, spec: @import("options.zig").Spec, user: users.User, list: []const Spec, mounts: *std.ArrayList(oci.Mount)) !void {
     const io = init.io;
     const arena = init.arena.allocator();
-    for (spec.build_mounts) |m| {
+    for (list) |m| {
         const clean = mem.trimStart(u8, m.target, "/");
         if (clean.len == 0) return error.ReservedMountPath;
         if (m.kind == .tmpfs) {
