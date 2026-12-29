@@ -76,7 +76,10 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
     if (eq(cmd, "volume")) return @import("volumes.zig").run(init, params);
     if (eq(cmd, "__clean-volume") and params.len == 1) return @import("volumes.zig").clean(init, params[0]);
     if (eq(cmd, "port")) return @import("network.zig").list(init, params);
-    if (eq(cmd, "network")) return @import("networks.zig").run(init, params);
+    if (eq(cmd, "context") and params.len >= 1 and eq(params[0], "inspect")) {
+        return @import("system.zig").contextInspect(init, params[1..]);
+    }
+    if (eq(cmd, "network")) return @import("networks.zig").runMode(init, params, cli.shim_flavor == .docker);
     if (eq(cmd, "__links")) return @import("links.zig").serve(init, params);
     if (eq(cmd, "__pasta")) return @import("network.zig").pasta(init, params);
     if (eq(cmd, "__clean") and params.len == 2 and Runtime.validId(params[0])) {
@@ -115,7 +118,11 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
         defer runtime.close();
         return runtime.rename(params[0], params[1]);
     }
-    if (eq(cmd, "inspect") or eq(cmd, "restart") or eq(cmd, "wait") or eq(cmd, "kill") or eq(cmd, "pause") or eq(cmd, "unpause"))
+    if (eq(cmd, "inspect")) {
+        const docker_mode = cli.shim_flavor == .docker;
+        return @import("control.zig").inspectCmd(init, params, docker_mode);
+    }
+    if (eq(cmd, "restart") or eq(cmd, "wait") or eq(cmd, "kill") or eq(cmd, "pause") or eq(cmd, "unpause"))
         return @import("control.zig").run(init, cmd, params);
     if (eq(cmd, "ps") or eq(cmd, "logs") or eq(cmd, "stop") or eq(cmd, "rm")) {
         var runtime = try Runtime.open(init);
@@ -190,7 +197,7 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
         return catalog.run(init, .{ .gc = params.len == 1 });
     }
     if (eq(cmd, "image") and params.len > 0) {
-        if (eq(params[0], "inspect")) return @import("distribution.zig").run(init, "inspect", params[1..]);
+        if (eq(params[0], "inspect")) return @import("distribution.zig").inspectCmd(init, params[1..], cli.shim_flavor == .docker);
         return @import("skopeo.zig").dispatch(init, params[0], params[1..]);
     }
     if (eq(cmd, "copy") or eq(cmd, "sync") or eq(cmd, "list-tags")) return @import("skopeo.zig").dispatch(init, cmd, params);

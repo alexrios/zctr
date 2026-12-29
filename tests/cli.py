@@ -146,6 +146,57 @@ CMD ["sleep","60"]
     assert not out("volume", "ls", "-q")
 
 
+def kind_compat(root):
+    (root / "config/zctr/config.json").unlink(missing_ok=True)
+    short = out("version", "--short")
+    assert short.startswith("zctr version ") and len(short.split()) == 3, short
+
+    for fmt in ("{{json .}}", "json"):
+        info = get("info", "--format", fmt)
+        assert info["CgroupVersion"] in ("1", "2"), info
+        assert info["Driver"] == "overlayfs", info
+        assert "name=rootless" in info["SecurityOptions"], info
+        assert info["host"]["cgroupVersion"] in ("v1", "v2"), info
+        assert info["host"]["security"]["rootless"] is True, info
+
+    cg_v = out("info", "--format", "{{.CgroupVersion}}")
+    host_cg_v = out("info", "--format", "{{.Host.CgroupVersion}}")
+    assert (cg_v, host_cg_v) in (("2", "v2"), ("1", "v1")), (cg_v, host_cg_v)
+    run("info", "--format", "{{unknown .CgroupVersion}}", code=125)
+    run("info", "--json", "--format", "{{.CgroupVersion}}", code=125)
+
+    labeled = out("create", "--name", "kind-node", "--network=none", "--pull=never", "-l", "io.x-k8s.kind.cluster=demo", "local/cli")
+    try:
+        assert out("ps", "-a", "--filter", "label=io.x-k8s.kind.cluster", "--format", '{{.Label "io.x-k8s.kind.cluster"}}') == "demo"
+        assert out("ps", "-a", "--filter", "label=io.x-k8s.kind.cluster=demo", "--format", '{{index .Labels "io.x-k8s.kind.cluster"}}') == "demo"
+        assert out("ps", "-a", "--filter", "label=io.x-k8s.kind.cluster=demo", "--format", "{{.Names}}") == "kind-node"
+        assert out("ps", "-a", "--filter", "name=kind-node", "--format", "{{.ID}}\\t{{.Status}}") == f"{labeled}\tcreated"
+        assert get("ps", "-a", "--filter", "name=kind-node", "--format", "{{json .}}")[0]["id"] == labeled
+        run("ps", "-a", "--format", "{{unknown .ID}}", code=125)
+
+        shim_dir = root / "shims"
+        shim_dir.mkdir(exist_ok=True)
+        for name in ("docker", "podman", "nerdctl"):
+            shim = shim_dir / name
+            if not shim.exists():
+                shim.symlink_to(binary)
+            ver = subprocess.run([str(shim), "--version"], capture_output=True, text=True, timeout=15)
+            assert ver.returncode == 0, (name, ver.stderr)
+            if name == "podman":
+                assert len(ver.stdout.strip().split()) == 3 and ver.stdout.startswith("zctr version "), ver.stdout
+            else:
+                assert ver.stdout.strip() == out("version"), (name, ver.stdout)
+            inf = subprocess.run([str(shim), "info", "--format", "json" if name == "podman" else "{{json .}}"],
+                                 capture_output=True, text=True, timeout=15)
+            assert inf.returncode == 0 and json.loads(inf.stdout)["Driver"] == "overlayfs", (name, inf.stderr)
+            ps_fmt = '{{index .Labels "io.x-k8s.kind.cluster"}}' if name == "podman" else '{{.Label "io.x-k8s.kind.cluster"}}'
+            ps = subprocess.run([str(shim), "ps", "-a", "--filter", "label=io.x-k8s.kind.cluster", "--format", ps_fmt],
+                                capture_output=True, text=True, timeout=15)
+            assert ps.returncode == 0 and ps.stdout.strip() == "demo", (name, ps.stdout, ps.stderr)
+    finally:
+        out("rm", labeled)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     location = Path(tmp)
     for key, sub in (("RUNTIME_DIR", "run"), ("CONFIG_HOME", "config"),
@@ -155,6 +206,7 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         discovery()
         settings(location)
+        kind_compat(location)
     finally:
         for bundle in (location / "run/zctr/containers").glob("?" * 32):
             subprocess.run([binary, "rm", "-f", bundle.name], capture_output=True, timeout=15)

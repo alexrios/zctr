@@ -8,7 +8,9 @@ const Bytes = []const u8;
 const files = @import("files.zig");
 const image = @import("image.zig");
 const Runtime = @import("containers.zig");
-const eq = @import("options.zig").eq;
+const cgroups = @import("cgroups.zig");
+const Options = @import("options.zig");
+const eq = Options.eq;
 const version = @import("build_options").version;
 const arch = @tagName(builtin.cpu.arch);
 
@@ -26,15 +28,50 @@ fn details(init: std.process.Init, name: Bytes) !?Bytes {
     return lines.next();
 }
 
-fn info(init: std.process.Init, json: bool) !u8 {
-    const runtime: Bytes = try init.arena.allocator().print("libcrun {s} (static)", .{@import("crun.zig").version});
+fn info(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    const tmpl_mod = @import("template.zig");
+    var mode: enum { text, json, template } = .text;
+    var tmpl: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (eq(args[i], "--json")) {
+            if (mode == .template) return error.ConflictingOutputOptions;
+            mode = .json;
+        } else if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (eq(trimmed, "json") or eq(trimmed, "{{json .}}") or eq(trimmed, "{{ json . }}")) {
+                if (mode == .template) return error.ConflictingOutputOptions;
+                mode = .json;
+            } else {
+                if (mode != .text) return error.ConflictingOutputOptions;
+                try tmpl_mod.validate(arena, raw);
+                mode = .template;
+                tmpl = raw;
+            }
+        } else return error.Usage;
+    }
+    const runtime: Bytes = try arena.print("libcrun {s} (static)", .{@import("crun.zig").version});
     const network = try details(init, "pasta");
-    const group = try @import("cgroups.zig").delegated(init);
+    const is_v2 = cgroups.isV2(init.io);
+    const group = try cgroups.delegated(init);
+    const ctrls: []const Bytes = if (group) |g| try cgroups.delegatedControllers(init, g) else &.{};
+    const cgroup_driver: Bytes = if (group) |g|
+        (if (std.mem.find(u8, g, ".slice") != null or std.mem.find(u8, g, ".service") != null or std.mem.find(u8, g, ".scope") != null) "systemd" else "cgroupfs")
+    else
+        "cgroupfs";
+    const sec_opts = &[_]Bytes{ "name=seccomp,profile=default", "name=userns", "name=rootless", "name=cgroupns" };
+    const ncpu = std.Thread.getCpuCount() catch 1;
+    var si: linux.Sysinfo = undefined;
+    const mem_total: u64 = if (linux.errno(linux.sysinfo(&si)) == .SUCCESS)
+        @as(u64, si.totalram) * @as(u64, si.mem_unit)
+    else
+        0;
     const data = try files.base(init, .data);
     const cache = try image.cachePath(init);
     const run_dir = try files.base(init, .runtime);
     const nnp = linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0) != 0;
-    if (json) return files.json(init, .{
+    const payload = .{
         .version = version,
         .arch = arch,
         .os = "linux",
@@ -48,8 +85,64 @@ fn info(init: std.process.Init, json: bool) !u8 {
         .data = data,
         .cache = cache,
         .runtime = run_dir,
-    });
+        .ID = "zctr",
+        .ServerVersion = version,
+        .Driver = "overlayfs",
+        .DriverStatus = &[_]Bytes{},
+        .OSType = "linux",
+        .Architecture = arch,
+        .NCPU = ncpu,
+        .MemTotal = mem_total,
+        .CgroupVersion = if (is_v2) "2" else "1",
+        .CgroupDriver = cgroup_driver,
+        .SecurityOptions = sec_opts,
+        .MemoryLimit = cgroups.hasController(ctrls, "memory"),
+        .PidsLimit = cgroups.hasController(ctrls, "pids"),
+        .CPUShares = cgroups.hasController(ctrls, "cpu"),
+        .CPUSet = cgroups.hasController(ctrls, "cpuset"),
+        .host = .{
+            .cgroupVersion = if (is_v2) "v2" else "v1",
+            .cgroupControllers = ctrls,
+            .security = .{ .rootless = true },
+        },
+    };
+    if (mode == .json) return files.json(init, payload);
+    if (mode == .template) {
+        const json_raw = try std.json.Stringify.valueAlloc(arena, payload, .{});
+        const root_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_raw, .{});
+        const rendered = try tmpl_mod.render(arena, tmpl.?, .{ .root = root_val });
+        return files.stdout(init, "{s}\n", .{rendered});
+    }
     return files.stdout(init, "zctr {s} linux/{s}\nUID\t{d} (rootless)\nRuntime\t{s}\nNetwork\t{s}\nDelegated cgroups\t{}\nNoNewPrivs\t{}\nData\t{s}\nCache\t{s}\nRuntime files\t{s}\n", .{ version, arch, linux.getuid(), runtime, network orelse "pasta unavailable", group != null, nnp, data, cache, run_dir });
+}
+
+pub fn contextInspect(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    const tmpl_mod = @import("template.zig");
+    var tmpl: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |raw| {
+            tmpl = raw;
+        } else if (std.mem.startsWith(u8, args[i], "-")) {
+            return error.Usage;
+        }
+    }
+    const item = .{
+        .Name = "default",
+        .Endpoints = .{
+            .docker = .{
+                .Host = "unix:///var/run/docker.sock",
+            },
+        },
+    };
+    if (tmpl) |fmt| {
+        const raw = try std.json.Stringify.valueAlloc(arena, item, .{});
+        const val = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        const rendered = try tmpl_mod.render(arena, fmt, .{ .root = val });
+        return files.stdout(init, "{s}\n", .{rendered});
+    }
+    return files.json(init, [_]@TypeOf(item){item});
 }
 
 const Usage = struct {
@@ -108,9 +201,11 @@ fn df(init: std.process.Init, json: bool) !u8 {
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (eq(cmd, "version")) {
         if (args.len == 1 and eq(args[0], "--json")) return files.json(init, .{ .version = version, .os = "linux", .arch = arch, .zig = builtin.zig_version_string, .optimize = @tagName(builtin.mode) });
+        if (args.len == 1 and eq(args[0], "--short")) return files.stdout(init, "zctr version {s}\n", .{version});
         if (args.len != 0) return error.Usage;
         return files.stdout(init, "zctr {s} linux/{s} (Zig {s}, {t})\n", .{ version, arch, builtin.zig_version_string, builtin.mode });
     }
+    if (eq(cmd, "info")) return info(init, args);
     if (args.len == 0) return error.Usage;
     if (eq(cmd, "generate") and args.len == 2 and eq(args[0], "systemd")) return generate(init, args[1]);
     if (eq(cmd, "generate") and args.len >= 1 and eq(args[0], "systemd-socket")) return generateSocket(init, args[1..]);
@@ -131,9 +226,9 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         if (volumes) _ = try @import("volumes.zig").run(init, &.{"prune"});
         return @import("catalog.zig").run(init, .{ .gc = dry });
     }
+    if (eq(args[0], "info")) return info(init, args[1..]);
     const json = args.len == 2 and eq(args[1], "--json");
     if (args.len != 1 and !json) return error.Usage;
-    if (eq(args[0], "info")) return info(init, json);
     if (eq(args[0], "df")) return df(init, json);
     return error.Usage;
 }

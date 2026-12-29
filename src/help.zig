@@ -46,7 +46,7 @@ const commands = [_]Entry{
     cmd("stop", "[-t|--time SECONDS] CONTAINER", "Request shutdown, then kill after the timeout."),
     cmd("kill", "[-s|--signal SIGNAL] CONTAINER", "Send a signal to the main process. The default is KILL."),
     cmd("wait", "CONTAINER", "Wait for termination and print the exit code."),
-    cmd("rm", "[-f|--force] CONTAINER", "Remove a definition and its writable layer. Force stops a running container."),
+    cmd("rm", "[-f|--force] [-v|--volumes] CONTAINER [CONTAINER...]", "Remove containers and their writable layers. -f stops running ones; -v removes anonymous volumes."),
     cmd("cp", "[-a] HOST_PATH CONTAINER:PATH", "Copy files into or out of a container. Reverse the paths to copy out."),
     cmd("diff", "[--json] CONTAINER", "Show changes in the writable layer."),
     cmd("commit", "[--format oci|docker] [--squash] [--rm] [--author NAME] CONTAINER [IMAGE]", "Create a local OCI or Docker snapshot."),

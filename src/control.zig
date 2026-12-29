@@ -16,6 +16,169 @@ pub fn stateName(entry: Runtime.Entry, s: Runtime.Status, paused: bool) Bytes {
     return if (entry.pid == null) "starting" else "running";
 }
 
+fn formatRfc3339(arena: std.mem.Allocator, ms: i64) !Bytes {
+    const secs_i: i64 = @divFloor(ms, 1000);
+    if (secs_i < 0) return "1970-01-01T00:00:00Z";
+    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(secs_i) };
+    const day = epoch.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = epoch.getDaySeconds();
+    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    });
+}
+
+fn dockerContainerJson(
+    init: std.process.Init,
+    runtime: *Runtime,
+    target: Bytes,
+) !std.json.Value {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const entry = try runtime.lookup(target);
+    const pause_file = try arena.print("{s}/paused", .{entry.id});
+    const paused = entry.active and if (runtime.dir.access(io, pause_file, .{})) |_| true else |_| false;
+    const s = try runtime.readStatus(entry.id);
+    const def = try runtime.definition(entry.id);
+    const state = stateName(entry, s, paused);
+    const labels_val = try labelsObject(arena, def.spec.labels);
+    var ports_obj = std.json.ObjectMap.empty;
+    for (def.spec.ports) |p| {
+        const key = try arena.print("{d}/{t}", .{ p.container_port, p.protocol });
+        var arr = std.json.Array.init(arena);
+        var b = std.json.ObjectMap.empty;
+        try b.put(arena, "HostIp", .{ .string = p.host_ip });
+        try b.put(arena, "HostPort", .{ .string = try arena.print("{d}", .{p.host_port}) });
+        try arr.append(.{ .object = b });
+        try ports_obj.put(arena, key, .{ .array = arr });
+    }
+    var nets_obj = std.json.ObjectMap.empty;
+    for (def.spec.networks) |ep| {
+        var nobj = std.json.ObjectMap.empty;
+        try nobj.put(arena, "NetworkID", .{ .string = ep.key });
+        try nobj.put(arena, "IPAddress", .{ .string = try arena.print("10.231.{d}.{d}", .{ ep.prefix, ep.address }) });
+        const v6 = if (ep.ipv6) try arena.print("fd7a:6374:7200:{x}::{x}", .{ ep.prefix, ep.address }) else "";
+        try nobj.put(arena, "GlobalIPv6Address", .{ .string = v6 });
+        try nets_obj.put(arena, ep.name, .{ .object = nobj });
+    }
+    const name_str = if (entry.info.name) |n| try arena.print("/{s}", .{n}) else try arena.print("/{s}", .{entry.id});
+    const doc = .{
+        .Id = entry.id,
+        .Name = name_str,
+        .Created = try formatRfc3339(arena, entry.info.created_at_ms),
+        .Image = def.spec.digest orelse entry.info.image orelse "",
+        .State = .{
+            .Status = state,
+            .Running = eq(state, "running") or eq(state, "starting"),
+            .Paused = paused,
+            .Restarting = eq(state, "restarting"),
+            .OOMKilled = s.oom_killed,
+            .Dead = false,
+            .Pid = entry.pid orelse 0,
+            .ExitCode = s.exit_code orelse 0,
+        },
+        .Config = .{
+            .Hostname = def.spec.hostname,
+            .Image = entry.info.image orelse "",
+            .Cmd = def.spec.argv,
+            .WorkingDir = def.spec.cwd,
+            .User = def.spec.user,
+            .Tty = def.spec.tty,
+            .OpenStdin = def.spec.interactive,
+            .Labels = labels_val,
+        },
+        .Labels = labels_val,
+        .HostConfig = .{
+            .Privileged = def.spec.privileged,
+            .AutoRemove = entry.info.auto_remove,
+            .NetworkMode = if (def.spec.networks.len > 0) def.spec.networks[0].name else def.spec.network,
+            .CgroupnsMode = @tagName(def.spec.cgroupns),
+            .ReadonlyRootfs = def.spec.read_only or def.spec.rootfs != null,
+            .RestartPolicy = .{
+                .Name = @tagName(def.spec.restart.mode),
+                .MaximumRetryCount = def.spec.restart.limit orelse 0,
+            },
+        },
+        .Mounts = def.spec.mounts,
+        .NetworkSettings = .{
+            .Ports = std.json.Value{ .object = ports_obj },
+            .Networks = std.json.Value{ .object = nets_obj },
+        },
+    };
+    const raw = try std.json.Stringify.valueAlloc(arena, doc, .{});
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+}
+
+pub fn inspectCmd(init: std.process.Init, args: []const Bytes, docker_mode: bool) !u8 {
+    if (args.len == 0) return error.Usage;
+    const arena = init.arena.allocator();
+    const tmpl_mod = @import("template.zig");
+    var fmt: ?Bytes = null;
+    var kind: enum { auto, container, image } = if (docker_mode) .auto else .container;
+    var targets: std.ArrayList(Bytes) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |v| {
+            fmt = v;
+        } else if (try Options.value(args, &i, "--type")) |t| {
+            if (eq(t, "image")) {
+                kind = .image;
+            } else if (eq(t, "container")) {
+                kind = .container;
+            } else return error.Usage;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.Usage;
+        } else {
+            try targets.append(arena, a);
+        }
+    }
+    if (targets.items.len == 0) return error.Usage;
+    if (!docker_mode and fmt == null and kind == .container and targets.items.len == 1) {
+        return run(init, "inspect", targets.items);
+    }
+    if (kind == .image) {
+        return @import("distribution.zig").inspectDockerImages(init, targets.items, fmt);
+    }
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    var items: std.ArrayList(std.json.Value) = .empty;
+    for (targets.items) |target| {
+        const val = dockerContainerJson(init, &runtime, target) catch |err| {
+            if (err == error.ContainerNotFound and kind == .auto) {
+                const img_val = @import("distribution.zig").dockerImageJson(init, target) catch {
+                    std.debug.print("Error: No such object: {s}\n", .{target});
+                    return 1;
+                };
+                try items.append(arena, img_val);
+                continue;
+            }
+            if (docker_mode and err == error.ContainerNotFound) {
+                std.debug.print("Error: No such object: {s}\n", .{target});
+                return 1;
+            }
+            return err;
+        };
+        try items.append(arena, val);
+    }
+    if (fmt) |tmpl| {
+        var out = Io.Writer.Allocating.init(arena);
+        for (items.items) |item| {
+            try out.writer.writeAll(try tmpl_mod.render(arena, tmpl, .{ .root = item }));
+            try out.writer.writeByte('\n');
+        }
+        try Io.File.stdout().writeStreamingAll(init.io, out.written());
+        return 0;
+    }
+    return files.json(init, items.items);
+}
+
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (args.len == 0) return error.Usage;
     const io = init.io;

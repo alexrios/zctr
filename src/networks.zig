@@ -242,15 +242,90 @@ fn matchAnchored(value: Bytes, pattern: Bytes) bool {
     return mem.find(u8, value, core) != null;
 }
 
+fn optionsObject(arena: mem.Allocator, opts: []const Bytes) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(arena, "com.docker.network.driver.mtu", .{ .string = "1500" });
+    for (opts) |raw| {
+        const pair = mem.cutScalar(u8, raw, '=') orelse continue;
+        try obj.put(arena, pair[0], .{ .string = pair[1] });
+    }
+    return .{ .object = obj };
+}
+
+fn dockerNetworkJson(
+    arena: mem.Allocator,
+    runtime: *Runtime,
+    entries: []Runtime.Entry,
+    net: Network,
+) !std.json.Value {
+    var cfg_arr = std.json.Array.init(arena);
+    var v4 = std.json.ObjectMap.empty;
+    try v4.put(arena, "Subnet", .{ .string = try arena.print("10.231.{d}.0/24", .{net.prefix}) });
+    try v4.put(arena, "Gateway", .{ .string = try arena.print("10.231.{d}.1", .{net.prefix}) });
+    try cfg_arr.append(.{ .object = v4 });
+    if (net.ipv6) {
+        var v6 = std.json.ObjectMap.empty;
+        try v6.put(arena, "Subnet", .{ .string = try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) });
+        try v6.put(arena, "Gateway", .{ .string = try arena.print("fd7a:6374:7200:{x}::1", .{net.prefix}) });
+        try cfg_arr.append(.{ .object = v6 });
+    }
+    const peers = try members(runtime, entries, net);
+    var conts = std.json.ObjectMap.empty;
+    for (peers) |m| {
+        var cobj = std.json.ObjectMap.empty;
+        try cobj.put(arena, "Name", .{ .string = m.name orelse m.id });
+        try cobj.put(arena, "IPv4Address", .{ .string = try arena.print("{s}/24", .{m.ip}) });
+        if (m.ipv6) |ip6| try cobj.put(arena, "IPv6Address", .{ .string = try arena.print("{s}/64", .{ip6}) });
+        try conts.put(arena, m.id, .{ .object = cobj });
+    }
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(arena, "Name", .{ .string = net.name });
+    try obj.put(arena, "Id", .{ .string = net.key });
+    try obj.put(arena, "Driver", .{ .string = "bridge" });
+    try obj.put(arena, "Scope", .{ .string = "local" });
+    try obj.put(arena, "EnableIPv6", .{ .bool = net.ipv6 });
+    try obj.put(arena, "Internal", .{ .bool = net.internal });
+    try obj.put(arena, "Options", try optionsObject(arena, net.options));
+    var ipam = std.json.ObjectMap.empty;
+    try ipam.put(arena, "Driver", .{ .string = "default" });
+    try ipam.put(arena, "Config", .{ .array = cfg_arr });
+    try obj.put(arena, "IPAM", .{ .object = ipam });
+    try obj.put(arena, "Containers", .{ .object = conts });
+    return .{ .object = obj };
+}
+
+fn syntheticBridge(arena: mem.Allocator) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(arena, "Name", .{ .string = "bridge" });
+    try obj.put(arena, "Id", .{ .string = "00000000000000000000000000000000" });
+    try obj.put(arena, "Driver", .{ .string = "bridge" });
+    try obj.put(arena, "Scope", .{ .string = "local" });
+    try obj.put(arena, "EnableIPv6", .{ .bool = false });
+    try obj.put(arena, "Internal", .{ .bool = false });
+    try obj.put(arena, "Options", try optionsObject(arena, &.{}));
+    var ipam = std.json.ObjectMap.empty;
+    try ipam.put(arena, "Driver", .{ .string = "default" });
+    try ipam.put(arena, "Config", .{ .array = std.json.Array.init(arena) });
+    try obj.put(arena, "IPAM", .{ .object = ipam });
+    try obj.put(arena, "Containers", .{ .object = std.json.ObjectMap.empty });
+    return .{ .object = obj };
+}
+
 pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
+    return runMode(init, args, false);
+}
+
+pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !u8 {
     if (args.len == 0) return error.Usage;
     const cmd = args[0];
     const io = init.io;
+    const tmpl_mod = @import("template.zig");
     var runtime = try Runtime.open(init);
     defer runtime.close();
     const arena = runtime.arena;
     var buf = Io.Writer.Allocating.init(arena);
     const out = &buf.writer;
+    var rc: u8 = 0;
     {
         const lock = try runtime.guard();
         defer lock.close(io);
@@ -295,9 +370,10 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
             const ls = eq(cmd, "ls");
             var quiet = false;
             var json = false;
+            var fmt: ?Bytes = null;
             var name_filter: ?Bytes = null;
             var driver_filter: ?Bytes = null;
-            var target: ?Bytes = null;
+            var targets: std.ArrayList(Bytes) = .empty;
             if (ls) {
                 var pos: usize = 1;
                 while (pos < args.len) : (pos += 1) {
@@ -306,65 +382,134 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
                         quiet = true;
                     } else if (eq(a, "--json")) {
                         json = true;
-                    } else if (try Options.value(args, &pos, "--filter") orelse try Options.value(args, &pos, "-f")) |raw| {
+                    } else if (try Options.value(args, &pos, "--filter")) |raw| {
                         const pair = mem.cutScalar(u8, raw, '=') orelse return error.InvalidFilter;
                         if (eq(pair[0], "name")) {
                             name_filter = pair[1];
                         } else if (eq(pair[0], "driver")) {
                             driver_filter = pair[1];
                         } else return error.InvalidFilter;
+                    } else if (try Options.value(args, &pos, "--format") orelse try Options.value(args, &pos, "-f")) |raw| {
+                        // On `network ls`, `-f` may be either `--filter` (KEY=VAL) or Docker's format.
+                        if (eq(a, "-f") or (mem.startsWith(u8, a, "-f") and !mem.startsWith(u8, raw, "{{"))) {
+                            if (mem.cutScalar(u8, raw, '=')) |pair| {
+                                if (eq(pair[0], "name")) {
+                                    name_filter = pair[1];
+                                } else if (eq(pair[0], "driver")) {
+                                    driver_filter = pair[1];
+                                } else return error.InvalidFilter;
+                                continue;
+                            }
+                        }
+                        if (eq(mem.trim(u8, raw, " \t"), "json") or eq(mem.trim(u8, raw, " \t"), "{{json .}}")) {
+                            json = true;
+                        } else {
+                            fmt = try tmpl_mod.expandEscapes(arena, raw);
+                        }
                     } else return error.Usage;
                 }
-            } else if (inspect or remove) {
+            } else if (inspect) {
+                var pos: usize = 1;
+                while (pos < args.len) : (pos += 1) {
+                    const a = args[pos];
+                    if (try Options.value(args, &pos, "--format") orelse try Options.value(args, &pos, "-f")) |raw| {
+                        fmt = try tmpl_mod.expandEscapes(arena, raw);
+                    } else if (mem.startsWith(u8, a, "-")) {
+                        return error.Usage;
+                    } else {
+                        try targets.append(arena, a);
+                    }
+                }
+                if (targets.items.len == 0) return error.Usage;
+            } else if (remove) {
                 if (args.len != 2) return error.Usage;
-                target = args[1];
+                try targets.append(arena, args[1]);
             } else if (!prune or args.len != 1) {
                 return error.Usage;
             }
-            const nets = if (inspect or remove) try arena.dupe(Network, &.{try read(&runtime, dir, target.?)}) else try list(&runtime, dir);
-            if (ls and !quiet and !json) try out.writeAll("NAME\tSUBNET\tINTERNAL\tCONTAINERS\n");
-            if (json) try out.writeByte('[');
-            var emitted: usize = 0;
-            for (nets) |net| {
-                if (ls) {
-                    if (name_filter) |pat| if (!matchAnchored(net.name, pat)) continue;
-                    if (driver_filter) |drv| if (!eq(drv, "bridge") and !eq(drv, "zctr")) continue;
-                }
-                const peers = try members(&runtime, entries, net);
-                if (remove or prune) {
-                    if (peers.len > 0) {
-                        if (remove) return error.NetworkInUse;
-                        continue;
-                    }
-                    try dir.deleteFile(io, net.name);
-                    try links.cleanup(init, net.key);
-                    try out.print("{s}\n", .{net.name});
-                } else if (inspect or json) {
-                    const value = .{
-                        .name = net.name,
-                        .id = net.key,
-                        .created_at_ms = net.created_at_ms,
-                        .subnet = try arena.print("10.231.{d}.0/24", .{net.prefix}),
-                        .ipv6 = net.ipv6,
-                        .ipv6_subnet = if (net.ipv6) try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) else null,
-                        .internal = net.internal,
-                        .containers = peers,
+
+            if (inspect and (docker_mode or fmt != null)) {
+                var vals: std.ArrayList(std.json.Value) = .empty;
+                for (targets.items) |tname| {
+                    const val = blk: {
+                        const found = read(&runtime, dir, tname) catch |err| {
+                            if (err == error.NetworkNotFound and eq(tname, "bridge")) {
+                                break :blk try syntheticBridge(arena);
+                            }
+                            if (err == error.NetworkNotFound and docker_mode) {
+                                std.debug.print("Error: No such network: {s}\n", .{tname});
+                                rc = 1;
+                                continue;
+                            }
+                            return err;
+                        };
+                        break :blk try dockerNetworkJson(arena, &runtime, entries, found);
                     };
-                    if (json and emitted != 0) try out.writeByte(',');
-                    try out.writeAll(try std.json.Stringify.valueAlloc(arena, value, .{}));
-                    if (inspect) try out.writeByte('\n');
-                    emitted += 1;
-                } else if (quiet) {
-                    try out.print("{s}\n", .{net.name});
-                } else {
-                    try out.print("{s}\t10.231.{d}.0/24\t{}\t{d}\n", .{ net.name, net.prefix, net.internal, peers.len });
+                    try vals.append(arena, val);
                 }
+                if (fmt) |tmpl| {
+                    for (vals.items) |val| {
+                        try out.writeAll(try tmpl_mod.render(arena, tmpl, .{ .root = val }));
+                        try out.writeByte('\n');
+                    }
+                } else if (rc == 0) {
+                    try out.writeAll(try std.json.Stringify.valueAlloc(arena, vals.items, .{}));
+                    try out.writeByte('\n');
+                }
+            } else {
+                const nets = if (inspect or remove) try arena.dupe(Network, &.{try read(&runtime, dir, targets.items[0])}) else try list(&runtime, dir);
+                if (ls and !quiet and !json and fmt == null) try out.writeAll("NAME\tSUBNET\tINTERNAL\tCONTAINERS\n");
+                if (json) try out.writeByte('[');
+                var emitted: usize = 0;
+                for (nets) |net| {
+                    if (ls) {
+                        if (name_filter) |pat| if (!matchAnchored(net.name, pat)) continue;
+                        if (driver_filter) |drv| if (!eq(drv, "bridge") and !eq(drv, "zctr")) continue;
+                    }
+                    const peers = try members(&runtime, entries, net);
+                    if (remove or prune) {
+                        if (peers.len > 0) {
+                            if (remove) return error.NetworkInUse;
+                            continue;
+                        }
+                        try dir.deleteFile(io, net.name);
+                        try links.cleanup(init, net.key);
+                        try out.print("{s}\n", .{net.name});
+                    } else if (ls and fmt != null) {
+                        var row = std.json.ObjectMap.empty;
+                        try row.put(arena, "ID", .{ .string = net.key });
+                        try row.put(arena, "Name", .{ .string = net.name });
+                        try row.put(arena, "Driver", .{ .string = "bridge" });
+                        try row.put(arena, "Scope", .{ .string = "local" });
+                        try out.writeAll(try tmpl_mod.render(arena, fmt.?, .{ .root = .{ .object = row } }));
+                        try out.writeByte('\n');
+                    } else if (inspect or json) {
+                        const value = .{
+                            .name = net.name,
+                            .id = net.key,
+                            .created_at_ms = net.created_at_ms,
+                            .subnet = try arena.print("10.231.{d}.0/24", .{net.prefix}),
+                            .ipv6 = net.ipv6,
+                            .ipv6_subnet = if (net.ipv6) try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) else null,
+                            .internal = net.internal,
+                            .containers = peers,
+                        };
+                        if (json and emitted != 0) try out.writeByte(',');
+                        try out.writeAll(try std.json.Stringify.valueAlloc(arena, value, .{}));
+                        if (inspect) try out.writeByte('\n');
+                        emitted += 1;
+                    } else if (quiet) {
+                        try out.print("{s}\n", .{net.name});
+                    } else {
+                        try out.print("{s}\t10.231.{d}.0/24\t{}\t{d}\n", .{ net.name, net.prefix, net.internal, peers.len });
+                    }
+                }
+                if (json) try out.writeAll("]\n");
             }
-            if (json) try out.writeAll("]\n");
         }
     }
-    try Io.File.stdout().writeStreamingAll(io, buf.written());
-    return 0;
+    if (buf.written().len > 0) try Io.File.stdout().writeStreamingAll(io, buf.written());
+    return rc;
 }
 
 pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: bool, ipv6: bool) !void {

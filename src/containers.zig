@@ -623,6 +623,7 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
     const ListRow = struct {
         row: ContainerRow,
         labels: []const Bytes,
+        ports: []const @import("network.zig").Port,
 
         fn less(v: Listing, a: @This(), b: @This()) bool {
             return ContainerRow.less(v, a.row, b.row);
@@ -634,6 +635,7 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
         break :blk try self.scan();
     };
     var rows: std.ArrayList(ListRow) = .empty;
+    const load_def = view.needsLabels() or view.needsPorts();
     for (entries) |entry| {
         if ((!view.all and !entry.active) or !view.matches(.id, entry.id) or
             !view.matches(.name, entry.info.name orelse "") or !view.matches(.image, entry.info.image orelse "--rootfs")) continue;
@@ -642,12 +644,16 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
         const label = @import("control.zig").stateName(entry, status, paused);
         if (!view.matches(.status, label)) continue;
         var labels: []const Bytes = &.{};
-        if (view.needsLabels()) {
+        var ports: []const @import("network.zig").Port = &.{};
+        if (load_def) {
             const def = self.definition(entry.id) catch |err| switch (err) {
                 error.FileNotFound => if (view.hasLabelFilter()) continue else null,
                 else => return err,
             };
-            if (def) |d| labels = d.spec.labels;
+            if (def) |d| {
+                labels = d.spec.labels;
+                ports = d.spec.ports;
+            }
             if (view.hasLabelFilter() and !view.matchesLabels(labels)) continue;
         }
         try rows.append(self.arena, .{
@@ -661,6 +667,7 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
                 .created_at_ms = entry.info.created_at_ms,
             },
             .labels = labels,
+            .ports = ports,
         });
     }
     mem.sortUnstable(ListRow, rows.items, view, ListRow.less);
@@ -678,12 +685,13 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
             continue;
         }
         if (view.format == .template) {
-            try view.renderContainer(&table.writer, .{
+            try view.renderContainer(self.arena, &table.writer, .{
                 .id = row.id,
                 .name = row.name,
                 .image = row.image,
                 .status = row.status,
                 .labels = item.labels,
+                .ports = item.ports,
             });
             try table.writer.writeByte('\n');
             continue;

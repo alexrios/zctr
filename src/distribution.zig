@@ -19,6 +19,82 @@ pub fn local(init: std.process.Init, name: Bytes) !image.Store {
     return store;
 }
 
+pub fn dockerImageJson(init: std.process.Init, input: Bytes) !std.json.Value {
+    const arena = init.arena.allocator();
+    var store = try local(init, input);
+    defer store.close();
+    store.target = image.Platform{};
+    const img = try store.resolve();
+    const ref = store.client.?.ref;
+    const canonical = try ref.canonical(arena);
+    const repo_tag = try @import("transport.zig").dockerRepoTag(arena, canonical);
+    const repo_base = if (mem.cutScalarLast(u8, repo_tag, ':')) |p| p[0] else repo_tag;
+    const repo_no_digest = if (mem.cutScalar(u8, repo_base, '@')) |p| p[0] else repo_base;
+    const repo_tags: []const Bytes = if (mem.startsWith(u8, ref.selector, "sha256:")) &.{} else &.{repo_tag};
+    const repo_digests: []const Bytes = &.{try arena.print("{s}@{s}", .{ repo_no_digest, img.digest })};
+    const doc = .{
+        .Id = img.config_digest,
+        .RepoTags = repo_tags,
+        .RepoDigests = repo_digests,
+        .Architecture = img.platform.architecture,
+        .Os = img.platform.os,
+        .Created = img.config.created orelse "",
+    };
+    const raw = try std.json.Stringify.valueAlloc(arena, doc, .{});
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+}
+
+pub fn inspectDockerImages(init: std.process.Init, targets: []const Bytes, fmt: ?Bytes) !u8 {
+    const arena = init.arena.allocator();
+    const tmpl_mod = @import("template.zig");
+    var items: std.ArrayList(std.json.Value) = .empty;
+    for (targets) |target| {
+        const val = dockerImageJson(init, target) catch |err| {
+            if (err == error.ImageNotCached) {
+                std.debug.print("Error: No such image: {s}\n", .{target});
+                return 1;
+            }
+            return err;
+        };
+        try items.append(arena, val);
+    }
+    if (fmt) |tmpl| {
+        var out = Io.Writer.Allocating.init(arena);
+        for (items.items) |item| {
+            try out.writer.writeAll(try tmpl_mod.render(arena, tmpl, .{ .root = item }));
+            try out.writer.writeByte('\n');
+        }
+        try Io.File.stdout().writeStreamingAll(init.io, out.written());
+        return 0;
+    }
+    return files.json(init, items.items);
+}
+
+pub fn inspectCmd(init: std.process.Init, args: []const Bytes, docker_mode: bool) !u8 {
+    const arena = init.arena.allocator();
+    var fmt: ?Bytes = null;
+    var targets: std.ArrayList(Bytes) = .empty;
+    var passthrough = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |v| {
+            fmt = v;
+        } else if (eq(a, "--remote") or eq(a, "--raw") or eq(a, "--config") or eq(a, "--platform") or mem.startsWith(u8, a, "--platform=")) {
+            passthrough = true;
+        } else if (mem.startsWith(u8, a, "-")) {
+            return error.Usage;
+        } else {
+            try targets.append(arena, a);
+        }
+    }
+    if (passthrough or (!docker_mode and fmt == null)) {
+        return run(init, "inspect", args);
+    }
+    if (targets.items.len == 0) return error.Usage;
+    return inspectDockerImages(init, targets.items, fmt);
+}
+
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     const arena = init.arena.allocator();
     const pull = eq(cmd, "pull");

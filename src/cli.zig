@@ -5,6 +5,7 @@ const Bytes = []const u8;
 const Options = @import("options.zig");
 const eq = Options.eq;
 const help = @import("help.zig");
+const shim = @import("docker_shim.zig");
 const Cli = @This();
 
 debug: bool = false,
@@ -14,6 +15,7 @@ config: ?Bytes = null,
 command: ?Bytes = null,
 help_path: ?[]const Bytes = null,
 shim_push_tag: ?Bytes = null,
+shim_flavor: ?shim.Flavor = null,
 
 pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     const arena = init.arena.allocator();
@@ -22,14 +24,18 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     var argv = try arena.alloc(Bytes, raw.len + 1);
     for (raw, 0..) |arg, n| argv[n] = arg;
     var args = argv[1..raw.len];
-    if (eq(std.fs.path.basename(raw[0]), "docker")) {
-        const tr = try @import("docker_shim.zig").translate(arena, args);
+    if (std.meta.stringToEnum(shim.Flavor, std.fs.path.basename(raw[0]))) |flavor| {
+        self.shim_flavor = flavor;
+        const tr = try shim.translateFor(arena, flavor, args);
         self.shim_push_tag = tr.push_tag;
         args = @constCast(tr.args);
-    } else if (args.len > 0 and eq(args[0], "docker")) {
-        const tr = try @import("docker_shim.zig").translate(arena, args[1..]);
-        self.shim_push_tag = tr.push_tag;
-        args = @constCast(tr.args);
+    } else if (args.len > 0) {
+        if (std.meta.stringToEnum(shim.Flavor, args[0])) |flavor| {
+            self.shim_flavor = flavor;
+            const tr = try shim.translateFor(arena, flavor, args[1..]);
+            self.shim_push_tag = tr.push_tag;
+            args = @constCast(tr.args);
+        }
     }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -85,7 +91,7 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     if (self.quiet) {
         const listing = eq(args[0], "images") or eq(args[0], "ps") or (args.len >= 2 and (eq(args[0], "network") or eq(args[0], "volume")) and eq(args[1], "ls"));
         if (listing) {
-            for (args[1..]) |a| if (eq(a, "-q") or eq(a, "--quiet") or eq(a, "--json") or eq(a, "--format=json")) return args;
+            for (args[1..]) |a| if (eq(a, "-q") or eq(a, "--quiet") or eq(a, "--json") or eq(a, "--format") or std.mem.startsWith(u8, a, "--format=")) return args;
             argv[raw.len] = "-q";
             args = argv[raw.len - args.len ..];
         }
@@ -117,7 +123,7 @@ pub fn failure(self: Cli, init: std.process.Init, err: anyerror) void {
 fn hint(err: anyerror) ?Bytes {
     return switch (err) {
         error.Usage, error.UnknownCommand => "Run zctr help COMMAND to see usage.",
-        error.InvalidFilter, error.InvalidSortField => "Check the supported fields with --help.",
+        error.InvalidFilter, error.InvalidSortField, error.InvalidFormat => "Check the supported fields with --help.",
         error.InvalidConfig => "Check JSON keys and types in the file reported by zctr config path.",
         error.UnsafeConfig => "Use a regular configuration file owned by this account without group or other write permission.",
         error.RequiresUnprivilegedUser => "Run as a regular Linux user.",
