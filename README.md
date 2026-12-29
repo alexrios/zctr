@@ -64,6 +64,6 @@ still the operator's responsibility.
 
 [Install and upgrade](docs/install.md) · [CLI and configuration](docs/cli.md) · [Containers and storage](docs/usage.md) · [Images and signing](docs/images.md) · [Builds](docs/build.md)
 
-[Container filesystems](docs/filesystems.md) · [Named networks](docs/networks.md) · [Compose](docs/compose.md) · [Operations](docs/operations.md) · [Troubleshooting](docs/troubleshooting.md)
+[Container filesystems](docs/filesystems.md) · [Named networks](docs/networks.md) · [Compose](docs/compose.md) · [Engine API](docs/api.md) · [Operations](docs/operations.md) · [Troubleshooting](docs/troubleshooting.md)
 
 [Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [Release checklist](docs/release.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [AGPL-3.0-only](LICENSE)

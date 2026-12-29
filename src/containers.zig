@@ -395,7 +395,11 @@ fn candidates(self: *Runtime, target: ?Bytes) ![]Entry {
     while (try it.next(io)) |item| {
         if (item.kind != .directory or !validId(item.name)) continue;
         const entry = try self.readEntry(item.name, target) orelse continue;
-        const list_out = if (entry.info.auto_remove and !entry.active) &expired else &entries;
+        const status_created = if (entry.info.auto_remove and !entry.active)
+            (try self.readStatus(entry.id)).state == .created
+        else
+            false;
+        const list_out = if (entry.info.auto_remove and !entry.active and !status_created) &expired else &entries;
         try list_out.append(self.arena, entry);
     }
     for (expired.items) |entry| try self.erase(entry.id, entry.info);
@@ -409,7 +413,11 @@ pub fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
     if (validId(target)) {
         try self.restoreOne(target);
         if (try self.readEntry(target, null)) |entry| {
-            if (!entry.info.auto_remove or entry.active) return entry;
+            const status_created = if (entry.info.auto_remove and !entry.active)
+                (try self.readStatus(entry.id)).state == .created
+            else
+                false;
+            if (!entry.info.auto_remove or entry.active or status_created) return entry;
             try self.erase(entry.id, entry.info);
         }
     }
@@ -625,6 +633,13 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
         const paused = entry.active and if (self.dir.access(self.init.io, try self.arena.print("{s}/paused", .{entry.id}), .{})) |_| true else |_| false;
         const label = @import("control.zig").stateName(entry, status, paused);
         if (!view.matches(.status, label)) continue;
+        if (view.hasLabelFilter()) {
+            const def = self.definition(entry.id) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (!view.matchesLabels(def.spec.labels)) continue;
+        }
         try rows.append(self.arena, .{
             .id = entry.id,
             .name = entry.info.name,

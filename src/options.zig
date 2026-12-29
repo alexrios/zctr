@@ -72,6 +72,7 @@ pub const Spec = struct {
     tmpfs: []const Bytes = &.{},
     caps_add: []const Bytes = &.{},
     caps_drop: []const Bytes = &.{},
+    labels: []const Bytes = &.{},
 };
 
 pub fn signal(name: Bytes) !u8 {
@@ -118,6 +119,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     var groups: List = .empty;
     var caps_add: List = .empty;
     var caps_drop: List = .empty;
+    var labels: List = .empty;
     while (pos < args.len) : (pos += 1) {
         const arg = args[pos];
         if (eq(arg, "--")) {
@@ -179,6 +181,8 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             try caps_add.append(arena, v);
         } else if (try value(args, &pos, "--cap-drop")) |v| {
             try caps_drop.append(arena, v);
+        } else if (try value(args, &pos, "--label") orelse try value(args, &pos, "-l")) |v| {
+            try labels.append(arena, v);
         } else if (try opt.health.parse(arena, args, &pos)) {
             continue;
         } else if (try value(args, &pos, "--restart")) |v| {
@@ -232,7 +236,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     }
     if (pos >= args.len or ((opt.local or mode == .exec) and pos + 1 == args.len)) return error.Usage;
     if (opt.spec.restart.mode != .no and opt.remove) return error.AutoRemoveWithRestart;
-    if (mode == .create and (opt.detached or opt.remove)) return error.Usage;
+    if (mode == .create and opt.detached) return error.Usage;
     if (opt.spec.discard_logs and (opt.log != null or opt.spec.interactive or opt.spec.tty or (!opt.detached and mode == .run))) return error.IncompatibleLogDriver;
     if (opt.log == null and !opt.spec.discard_logs and (mode == .create or opt.detached)) opt.log = logging;
     if (opt.log) |config| {
@@ -244,6 +248,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     opt.spec.groups = groups.items;
     opt.spec.caps_add = caps_add.items;
     opt.spec.caps_drop = caps_drop.items;
+    opt.spec.labels = labels.items;
     try opt.spec.limits.validate();
     opt.spec.ulimits = ulimits.items;
     opt.spec.mounts = mounts.items;
@@ -279,6 +284,36 @@ pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults)
     spec.health = try self.health.resolve(arena, defaults);
     try volumes.resolve(init, spec, defaults);
     spec.env = try self.environment(init, defaults.Env orelse &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"});
+    spec.labels = try mergeLabels(arena, defaults.Labels, spec.labels);
+}
+
+pub fn mergeLabels(arena: std.mem.Allocator, base: ?std.json.Value, cli_labels: []const Bytes) ![]const Bytes {
+    var map = std.StringArrayHashMapUnmanaged(Bytes).empty;
+    if (base) |obj| {
+        if (obj == .object) {
+            for (obj.object.keys(), obj.object.values()) |k, v| {
+                if (v == .string) try putLabel(arena, &map, k, v.string);
+            }
+        }
+    }
+    for (cli_labels) |raw| {
+        const pair = std.mem.cutScalar(u8, raw, '=');
+        const k = if (pair) |p| p[0] else raw;
+        const v = if (pair) |p| p[1] else "";
+        try putLabel(arena, &map, k, v);
+    }
+    const out = try arena.alloc(Bytes, map.count());
+    for (map.keys(), map.values(), out) |k, v, *slot| {
+        slot.* = try arena.print("{s}={s}", .{ k, v });
+    }
+    return out;
+}
+
+fn putLabel(arena: std.mem.Allocator, map: *std.StringArrayHashMapUnmanaged(Bytes), k: Bytes, v: Bytes) !void {
+    if (k.len == 0 or k.len > 255 or v.len > 4096) return error.InvalidLabel;
+    if (std.mem.findAny(u8, k, "\x00\r\n=") != null or std.mem.findAny(u8, v, "\x00\r\n") != null) return error.InvalidLabel;
+    if (!map.contains(k) and map.count() >= 128) return error.TooManyLabels;
+    try map.put(arena, k, v);
 }
 
 pub fn environment(self: Options, init: std.process.Init, base_env: []const Bytes) ![]const Bytes {

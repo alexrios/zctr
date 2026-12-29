@@ -7,7 +7,7 @@ const eq = Options.eq;
 const List = @This();
 
 const Kind = enum { containers, images, volumes };
-const Field = enum { name, id, status, image, created, digest, layers, size, references, dangling };
+const Field = enum { name, id, status, image, label, created, digest, layers, size, references, dangling };
 const Filter = struct { key: Field, value: Bytes };
 
 format: enum { table, json, quiet } = .table,
@@ -36,7 +36,7 @@ pub fn parse(arena: mem.Allocator, args: []const Bytes, kind: Kind) !List {
             if (pair[1].len == 0 or result.filters.items.len >= 32) return error.InvalidFilter;
             switch (key) {
                 .name => {},
-                .id, .image, .status => {
+                .id, .image, .status, .label => {
                     if (kind != .containers) return error.InvalidFilter;
                     if (key == .status) {
                         if (std.meta.stringToEnum(enum { created, starting, running, restarting, paused, stopped, exited }, pair[1]) == null) return error.InvalidFilter;
@@ -73,6 +73,28 @@ pub fn matches(self: List, key: Field, value: Bytes) bool {
             else => eq(value, filter.value),
         };
         if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn hasLabelFilter(self: List) bool {
+    for (self.filters.items) |filter| {
+        if (filter.key == .label) return true;
+    }
+    return false;
+}
+
+pub fn matchesLabels(self: List, labels: []const Bytes) bool {
+    for (self.filters.items) |filter| {
+        if (filter.key != .label) continue;
+        const pair = mem.cutScalar(u8, filter.value, '=');
+        const found = for (labels) |raw| {
+            const kv = mem.cutScalar(u8, raw, '=') orelse continue;
+            if (pair) |p| {
+                if (eq(kv[0], p[0]) and eq(kv[1], p[1])) break true;
+            } else if (eq(kv[0], filter.value)) break true;
+        } else false;
+        if (!found) return false;
     }
     return true;
 }

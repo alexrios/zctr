@@ -12,4 +12,5 @@ test {
     _ = @import("cgroups.zig");
     _ = @import("trust.zig");
     _ = @import("health.zig");
+    _ = @import("api_http.zig");
 }

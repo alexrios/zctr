@@ -113,6 +113,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     }
     if (args.len == 0) return error.Usage;
     if (eq(cmd, "generate") and args.len == 2 and eq(args[0], "systemd")) return generate(init, args[1]);
+    if (eq(cmd, "generate") and args.len >= 1 and eq(args[0], "systemd-socket")) return generateSocket(init, args[1..]);
     if (eq(cmd, "__unit") and args.len == 2) return unit(init, args);
     if (!eq(cmd, "system")) return error.Usage;
     if (eq(args[0], "prune")) {
@@ -156,6 +157,50 @@ fn generate(init: std.process.Init, target: Bytes) !u8 {
         \\WantedBy=default.target
         \\
     , .{ entry.id, path, entry.id, path, entry.id, @as(u32, entry.info.stop_timeout) + 10 });
+}
+
+fn generateSocket(init: std.process.Init, args: []const Bytes) !u8 {
+    var socket_path: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try @import("options.zig").value(args, &i, "--socket")) |v| {
+            if (socket_path != null or v.len == 0) return error.Usage;
+            socket_path = v;
+        } else return error.Usage;
+    }
+    const arena = init.arena.allocator();
+    const sock = socket_path orelse try std.fs.path.join(arena, &.{ try files.base(init, .runtime), "docker.sock" });
+    try files.absolute(sock);
+    if (std.mem.findAny(u8, sock, "\n\r\t\\\"$%") != null) return error.UnsupportedUnitPath;
+    const exe = try std.process.executablePathAlloc(init.io, arena);
+    if (std.mem.findAny(u8, exe, "\n\r\t\\\"$%") != null) return error.UnsupportedUnitPath;
+    return files.stdout(init,
+        \\# Save as zctr-api.socket
+        \\[Unit]
+        \\Description=zctr Docker-compatible API socket
+        \\
+        \\[Socket]
+        \\ListenStream={s}
+        \\SocketMode=0600
+        \\DirectoryMode=0700
+        \\RemoveOnStop=yes
+        \\
+        \\[Install]
+        \\WantedBy=sockets.target
+        \\
+        \\# Save as zctr-api.service
+        \\[Unit]
+        \\Description=zctr on-demand Docker-compatible API server
+        \\Requires=zctr-api.socket
+        \\
+        \\[Service]
+        \\Type=simple
+        \\Delegate=yes
+        \\ExecStart="{s}" api serve --socket "{s}" --idle-timeout 60s
+        \\KillMode=mixed
+        \\TimeoutStopSec=15
+        \\
+    , .{ sock, exe, sock });
 }
 
 fn unit(init: std.process.Init, args: []const Bytes) !u8 {

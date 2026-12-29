@@ -112,7 +112,7 @@ pub fn start(init: std.process.Init, target: Bytes, attached: bool) !u8 {
         const img = try store.inspect(digest);
         if (!img.platform.matches(.{})) return error.NoMatchingPlatform;
         for (img.layers) |desc| try store.ensureLayer(desc);
-        layers = try unpacked.prepare(&store, img, bundle.path, try runtime.storage(bundle.id));
+        layers = try unpacked.prepare(&store, img, bundle.path, if (bundle.info.auto_remove) null else try runtime.storage(bundle.id));
     }
     return startBundle(&runtime, bundle, layers, !attached);
 }

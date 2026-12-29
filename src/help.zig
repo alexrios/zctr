@@ -33,7 +33,7 @@ const commands = [_]Entry{
     cmd("start", "[-a|--attach] CONTAINER", "Start a saved definition and optionally wait in the foreground."),
     cmd("exec", "[-itd] [-e NAME=VALUE] [--env-file FILE] [-w DIR] [--user USER] CONTAINER COMMAND [ARG...]", "Execute a command in a running container."),
     cmd("attach", "CONTAINER", "Connect to the main session. Use Ctrl-P Ctrl-Q to detach."),
-    cmd("ps", "[-a|--all] " ++ list, "List containers. Filter by id, name, image or status. Sort by these fields or created."),
+    cmd("ps", "[-a|--all] " ++ list, "List containers. Filter by id, name, image, label or status. Sort by these fields or created."),
     cmd("inspect", "CONTAINER", "Print a container definition and current state as JSON without environment values."),
     cmd("rename", "CONTAINER NAME", "Change the container name."),
     cmd("logs", "[-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--stream STREAM] [--json] CONTAINER", "Read captured output. Times may be UTC, Unix timestamps or relative durations."),
@@ -132,6 +132,10 @@ const commands = [_]Entry{
     }),
     group("generate", "Generate optional integration files.", &.{
         cmd("systemd", "CONTAINER", "Print a user unit for a persistent container."),
+        cmd("systemd-socket", "[--socket PATH]", "Print paired systemd user socket and service units for the API."),
+    }),
+    group("api", "Serve an on-demand Docker Engine compatible HTTP API over a Unix socket.", &.{
+        cmd("serve", "[--socket PATH] [--idle-timeout DURATION] [--once]", "Listen on a private Unix socket with SO_PEERCRED UID verification."),
     }),
     group("compose", "Manage a local multi-service project.", &.{
         cmd("up", "[-d] [--wait] [--wait-timeout SECONDS] [--build|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]", "Create or reuse services in dependency order."),
@@ -167,6 +171,7 @@ const global =
 const runtime =
     \\  -i, -t, -it                         Keep stdin open or allocate a terminal
     \\  -e NAME=VALUE, --env-file FILE      Set environment values
+    \\  -l KEY[=VALUE], --label KEY[=VALUE] Attach metadata labels
     \\  -w DIR, --entrypoint CMD            Override working directory or entrypoint
     \\  --name NAME, --hostname NAME        Set the container name or hostname
     \\  --user USER[:GROUP], --group-add G  Set process identity and extra groups

@@ -78,6 +78,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
             .network = def.spec.network,
             .networks = def.spec.networks,
             .ports = def.spec.ports,
+            .labels = try labelsObject(arena, def.spec.labels),
             .stop_signal = def.spec.stop_signal,
             .stop_timeout = def.spec.stop_timeout,
         });
@@ -145,4 +146,13 @@ fn wait(runtime: *Runtime, target: Bytes) !u8 {
     }
     const s = try runtime.readStatus(entry.id);
     return files.stdout(runtime.init, "{d}\n", .{s.exit_code orelse return error.ExitCodeUnavailable});
+}
+
+fn labelsObject(arena: std.mem.Allocator, labels: []const Bytes) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    for (labels) |raw| {
+        const pair = std.mem.cutScalar(u8, raw, '=') orelse continue;
+        try obj.put(arena, pair[0], .{ .string = pair[1] });
+    }
+    return .{ .object = obj };
 }
