@@ -285,6 +285,32 @@ pub fn writeConsole(
         const hsrc = try Io.Dir.cwd().realPathFileAlloc(io, "hosts", arena);
         try mounts.append(arena, .{ .source = hsrc, .type = "bind", .destination = "/etc/hosts", .options = etc_opts });
     }
+    if (spec.rootfs == null and !spec.build_step and spec.privileged and spec.hostname.len > 0) {
+        var has_hostname_mount = false;
+        for (mounts.items) |m| {
+            if (eq(m.destination, "/etc/hostname")) {
+                has_hostname_mount = true;
+                break;
+            }
+        }
+        if (!has_hostname_mount) {
+            const etc = try layer.openPath(io, root, "etc", true);
+            defer etc.close(io);
+            const hntarget = etc.statFile(io, "hostname", .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (hntarget) |t| {
+                if (t.kind != .file) return error.UnsafeHostnamePath;
+            } else {
+                const stub = try etc.createFile(io, "hostname", .{ .truncate = false, .permissions = .fromMode(0o644) });
+                stub.close(io);
+            }
+            try files.atomic(io, .cwd(), "hostname", try arena.print("{s}\n", .{spec.hostname}));
+            const hnsrc = try Io.Dir.cwd().realPathFileAlloc(io, "hostname", arena);
+            try mounts.append(arena, .{ .source = hnsrc, .type = "bind", .destination = "/etc/hostname", .options = etc_opts });
+        }
+    }
     const Namespace = struct { type: Bytes };
     const namespaces = [_]Namespace{ .{ .type = "pid" }, .{ .type = "mount" }, .{ .type = "uts" }, .{ .type = "ipc" }, .{ .type = "network" }, .{ .type = "user" } };
     var ns: std.ArrayList(Namespace) = .empty;

@@ -115,8 +115,11 @@ pub const Pty = struct {
     }
 
     pub fn release(self: *Pty) void {
-        _ = linux.close(self.slave.handle);
-        self.slave.handle = -1;
+        std.debug.assert(self.master >= 0);
+        if (self.slave.handle >= 0) {
+            _ = linux.close(self.slave.handle);
+            self.slave.handle = -1;
+        }
     }
 };
 

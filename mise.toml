@@ -121,3 +121,11 @@ run = [
 [tasks.test-upgrade]
 depends = ["build"]
 run = "python3 tests/upgrade.py zig-out/bin/zctr"
+
+[tasks.test-dind]
+depends = ["build"]
+run = "python3 tests/dind.py zig-out/bin/zctr"
+
+[tasks.test-kind]
+depends = ["build"]
+run = "python3 tests/kind.py zig-out/bin/zctr"

@@ -307,7 +307,9 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
         .stdout = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.discard_logs) .ignore else .pipe) else .inherit,
         .stderr = if (pty) |p| .{ .file = p.slave } else if (detached) (if (def.spec.discard_logs) .ignore else .pipe) else .inherit,
     });
-    if (pty) |*p| p.release();
+    if (!detached or log == null) {
+        if (pty) |*p| p.release();
+    }
     errdefer if (child.id != null) child.kill(io);
     var local_network: ?std.process.Child = null;
     defer if (local_network) |*child_link| @import("links.zig").stop(init, child_link);
@@ -322,7 +324,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     events.record(init, id, def.info.name, "start", null);
     try runtime.setStatus(id, status);
     const helpers = [3]*?std.process.Child{ &net, &local_network, &timer };
-    const result = if (detached) try watchDetached(init, &child, log, channel, pty, helpers) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
+    const result = if (detached) try watchDetached(init, &child, log, channel, &pty, helpers) else if (pty) |p| try Terminal.relay(init, &child, p, def.spec.interactive) else try Terminal.wait(io, &child);
     const started = try Runtime.readPid(io, .cwd()) != null;
     const stopped = if (Dir.cwd().access(io, "stop.request", .{})) |_| true else |_| false;
     status.finished_at_ms = files.now(io);
@@ -410,7 +412,7 @@ fn watchDetached(
     child: *std.process.Child,
     log: ?Log,
     channel: linux.fd_t,
-    pty: ?Terminal.Pty,
+    pty: *?Terminal.Pty,
     helpers: [3]*?std.process.Child,
 ) !u8 {
     const io = init.io;
@@ -472,20 +474,32 @@ fn collect(
     child: *std.process.Child,
     log: Log,
     channel: linux.fd_t,
-    pty: ?Terminal.Pty,
+    pty: *?Terminal.Pty,
     helpers: [3]*?std.process.Child,
 ) !u8 {
+    std.debug.assert(child.id != null);
+    std.debug.assert(child.id.? > 1);
     const io = init.io;
-    const input = if (pty) |p| p.master else if (child.stdin) |stdin| stdin.handle else -1;
+    const input = if (pty.*) |p| p.master else if (child.stdin) |stdin| stdin.handle else -1;
     if (input >= 0) {
         const flags = linux.fcntl(input, linux.F.GETFL, 0);
         if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(input, linux.F.SETFL, flags | linux.SOCK.NONBLOCK)) != .SUCCESS) return error.TerminalSetupFailed;
     }
+    var pid_fd: linux.fd_t = -1;
+    if (pty.* != null) {
+        const rc = linux.pidfd_open(child.id.?, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.PidfdUnavailable;
+        pid_fd = @intCast(rc);
+    }
+    defer if (pid_fd >= 0) {
+        _ = linux.close(pid_fd);
+    };
     var fds = [_]linux.pollfd{
-        .{ .fd = if (pty) |p| p.master else child.stdout.?.handle, .events = linux.POLL.IN },
-        .{ .fd = if (pty != null) -1 else child.stderr.?.handle, .events = linux.POLL.IN },
+        .{ .fd = if (pty.*) |p| p.master else child.stdout.?.handle, .events = linux.POLL.IN },
+        .{ .fd = if (pty.* != null) -1 else child.stderr.?.handle, .events = linux.POLL.IN },
         .{ .fd = channel, .events = linux.POLL.IN },
         .{ .fd = -1, .events = linux.POLL.OUT },
+        .{ .fd = pid_fd, .events = linux.POLL.IN },
     };
     var packet: [4096]u8 = undefined;
     var pending: Bytes = "";
@@ -501,7 +515,7 @@ fn collect(
         if (fds[2].revents != 0) {
             const n = linux.read(channel, &packet, packet.len);
             if (linux.errno(n) == .SUCCESS and n > 1) {
-                if (packet[0] == 'w' and n == 5 and pty != null) {
+                if (packet[0] == 'w' and n == 5 and pty.* != null) {
                     Terminal.Pty.resize(input, .{ .height = mem.readInt(u16, packet[1..3], .little), .width = mem.readInt(u16, packet[3..5], .little) });
                     _ = linux.kill(child.id.?, .WINCH);
                 } else if (packet[0] == 'i' and input >= 0) {
@@ -527,10 +541,14 @@ fn collect(
                 stream.fd = -1;
                 continue;
             }
-            if (!failed) pos = log.append(io, pos, buf[0..n], if (pty != null) .tty else if (number == 0) .stdout else .stderr) catch {
+            if (!failed) pos = log.append(io, pos, buf[0..n], if (pty.* != null) .tty else if (number == 0) .stdout else .stderr) catch {
                 failed = true;
                 continue;
             };
+        }
+        if (fds[4].revents != 0) {
+            if (pty.*) |*p| p.release();
+            fds[4].fd = -1;
         }
     }
     return waitSubreaper(io, child, helpers);

@@ -158,6 +158,23 @@ echo "uid_range=$(awk 'NR==2{print $3}' /proc/self/uid_map)"
         if cid:
             subprocess.run([binary, "rm", "-f", cid], env=env, capture_output=True, timeout=15)
 
+    # 4. Detached PTY keeps /dev/console alive even if PID 1 closes inherited stdio.
+    tty_cid = ""
+    try:
+        tty_cid, _ = z(env, "run", "-d", "-t", "--name", "priv-tty", "--privileged",
+                       "--network=none", "--pull=never", "--stop-timeout=0",
+                       "privtest", bb, "sh", "-ec",
+                       "exec 0<&- 1>&- 2>&-; /bin/busybox sleep 0.2; echo console-reopen-ok > /dev/console")
+        code, _ = z(env, "wait", tty_cid)
+        assert code == "0", code
+        tty_logs, _ = z(env, "logs", tty_cid)
+        assert "console-reopen-ok" in tty_logs, repr(tty_logs)
+        z(env, "rm", "-f", tty_cid)
+        tty_cid = ""
+    finally:
+        if tty_cid:
+            subprocess.run([binary, "rm", "-f", tty_cid], env=env, capture_output=True, timeout=15)
+
     # Verify no residual mounts under temp root
     mountinfo = Path("/proc/self/mountinfo").read_text()
     assert str(root) not in mountinfo, f"residual mount under {root}"
