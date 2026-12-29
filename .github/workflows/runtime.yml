@@ -34,7 +34,7 @@ jobs:
           deps=$(mktemp -d "$RUNNER_TEMP/zctr.XXXXXXXX")
           (
             cd "$deps"
-            apt-get download busybox-static crun libyajl2
+            apt-get download busybox-static
             for deb in ./*.deb; do dpkg-deb --extract "$deb" .; done
           )
           multiarch=$(gcc -dumpmachine)
@@ -46,5 +46,4 @@ jobs:
           LD_LIBRARY_PATH: ${{ steps.deps.outputs.lib_dir }}
         run: |
           uname -m
-          crun --version
           setpriv --no-new-privs mise run test-runtime

@@ -89,6 +89,7 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
         return 0;
     }
     if (eq(cmd, "__map") and params.len == 0) return @import("users.zig").mapper(init);
+    if (eq(cmd, "__exec")) return engine.execInternal(init, params);
     if (eq(cmd, "__runtime") or eq(cmd, "__watch")) {
         const internal = try arena.alloc(Bytes, params.len + 1);
         internal[0] = cmd;

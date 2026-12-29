@@ -8,6 +8,7 @@ const files = @import("files.zig");
 const Options = @import("options.zig");
 const unpacked = @import("unpacked.zig");
 const output = @import("logs.zig");
+const libcrun = @import("crun.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const mem = std.mem;
@@ -241,7 +242,7 @@ pub fn readPid(io: Io, dir: Dir) !?linux.pid_t {
 
 const State = struct { id: Bytes, pid: linux.pid_t, bundle: Bytes, status: Bytes };
 
-// A killed runtime can leave PID 1 alive. crun retains its state directory
+// A killed runtime can leave PID 1 alive. libcrun retains its state directory
 // in that case and checks the process start time when reporting its state.
 pub fn state(io: Io, arena: mem.Allocator, path: Bytes) !?State {
     const id = std.fs.path.basename(path);
@@ -251,20 +252,14 @@ pub fn state(io: Io, arena: mem.Allocator, path: Bytes) !?State {
         error.FileNotFound => return null,
         else => return err,
     };
-    const args = try crun(arena, path);
-    const result = try std.process.run(arena, io, .{
-        .argv = &(args ++ [_]Bytes{ "state", id }),
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(4096),
-    });
-    if (!result.term.success()) {
-        Dir.accessAbsolute(io, status, .{}) catch |err| switch (err) {
+    const raw = (libcrun.stateJson(arena, path, id) catch |err| {
+        Dir.accessAbsolute(io, status, .{}) catch |e| switch (e) {
             error.FileNotFound => return null,
-            else => return err,
+            else => return e,
         };
-        return error.ContainerStateUnavailable;
-    }
-    const current = try std.json.parseFromSliceLeaky(State, arena, result.stdout, .{ .ignore_unknown_fields = true });
+        return err;
+    }) orelse return null;
+    const current = try std.json.parseFromSliceLeaky(State, arena, raw, .{ .ignore_unknown_fields = true });
     if (!mem.eql(u8, current.id, id) or !mem.eql(u8, current.bundle, path)) return error.ContainerIdentityMismatch;
     if (mem.eql(u8, current.status, "stopped")) return liveThreadGroup(io, arena, status, id, path);
     return current;
@@ -658,11 +653,9 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
     return 0;
 }
 
-// Keep --root last among root options. Older crun versions also interpret
-// the value of --rootless as a state directory.
-pub fn crun(arena: mem.Allocator, path: Bytes) ![5]Bytes {
-    const root = try std.fs.path.join(arena, &.{ path, "state" });
-    return .{ "crun", "--rootless=true", "--root", root, "--cgroup-manager=disabled" };
+// libcrun keeps state files under <bundle>/state.
+pub fn stateRoot(arena: mem.Allocator, path: Bytes) !Bytes {
+    return std.fs.path.join(arena, &.{ path, "state" });
 }
 
 // crun writes --pid-file after starting the workload. Even a short-lived

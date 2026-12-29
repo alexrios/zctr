@@ -4,9 +4,25 @@
     .fingerprint = 0x9a0f467f363d4726,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .crun = .{
+            .url = "https://github.com/containers/crun/releases/download/1.32/crun-1.32.tar.gz",
+            .hash = "N-V-__8AAHcMhAAo9PT3tpcwRGvqkIO_rxzOYwGnuo8c0oRE",
+        },
+        .json_c = .{
+            .url = "https://github.com/json-c/json-c/archive/refs/tags/json-c-0.19-20260627.tar.gz",
+            .hash = "N-V-__8AAKe5IABdRANMF8tktSm9_XYDvzvl4SAhaIwbANjc",
+        },
         .libarchive = .{
             .url = "https://github.com/libarchive/libarchive/releases/download/v3.8.12/libarchive-3.8.12.tar.gz",
             .hash = "N-V-__8AAEjRuAEBi6PEzd_5RdFgtvBagVUrRHJwyXEUXs4P",
+        },
+        .libcap = .{
+            .url = "https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.78.tar.xz",
+            .hash = "N-V-__8AAIGJDAA8ZcoRTWI2HIdr3RV_bdshUgBLJ9wHnWul",
+        },
+        .libseccomp = .{
+            .url = "https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz",
+            .hash = "N-V-__8AAN6qMwDB5TRG5xQ2JwVWgV24n4IcBO1SwLHoOHDH",
         },
         .libyaml = .{
             .url = "https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz",

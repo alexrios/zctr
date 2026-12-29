@@ -27,7 +27,7 @@ fn details(init: std.process.Init, name: Bytes) !?Bytes {
 }
 
 fn info(init: std.process.Init, json: bool) !u8 {
-    const runtime = try details(init, "crun");
+    const runtime: Bytes = try init.arena.allocator().print("libcrun {s} (static)", .{@import("crun.zig").version});
     const network = try details(init, "pasta");
     const group = try @import("cgroups.zig").delegated(init);
     const data = try files.base(init, .data);
@@ -49,7 +49,7 @@ fn info(init: std.process.Init, json: bool) !u8 {
         .cache = cache,
         .runtime = run_dir,
     });
-    return files.stdout(init, "zctr {s} linux/{s}\nUID\t{d} (rootless)\nRuntime\t{s}\nNetwork\t{s}\nDelegated cgroups\t{}\nNoNewPrivs\t{}\nData\t{s}\nCache\t{s}\nRuntime files\t{s}\n", .{ version, arch, linux.getuid(), runtime orelse "crun unavailable", network orelse "pasta unavailable", group != null, nnp, data, cache, run_dir });
+    return files.stdout(init, "zctr {s} linux/{s}\nUID\t{d} (rootless)\nRuntime\t{s}\nNetwork\t{s}\nDelegated cgroups\t{}\nNoNewPrivs\t{}\nData\t{s}\nCache\t{s}\nRuntime files\t{s}\n", .{ version, arch, linux.getuid(), runtime, network orelse "pasta unavailable", group != null, nnp, data, cache, run_dir });
 }
 
 const Usage = struct {

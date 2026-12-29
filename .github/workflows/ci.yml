@@ -49,7 +49,7 @@ jobs:
           deps=$(mktemp -d "$RUNNER_TEMP/zctr.XXXXXXXX")
           (
             cd "$deps"
-            apt-get download busybox-static crun libyajl2 passt
+            apt-get download busybox-static passt
             for deb in ./*.deb; do dpkg-deb --extract "$deb" .; done
           )
           multiarch=$(gcc -dumpmachine)

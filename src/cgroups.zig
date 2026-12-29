@@ -195,7 +195,10 @@ pub fn delegated(init: std.process.Init) !?Bytes {
     const arena = init.arena.allocator();
     const io = init.io;
     var buf: [16384]u8 = undefined;
-    const data = try read(io, .cwd(), "/proc/self/cgroup", &buf);
+    const data = read(io, .cwd(), "/proc/self/cgroup", &buf) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.FileNotFound => return null,
+        else => return err,
+    };
     const path = mem.cutPrefix(u8, mem.trim(u8, data, "\n"), "0::") orelse return null;
     const parent = std.fs.path.dirname(path) orelse return null;
     if (eq(parent, "/")) return null;

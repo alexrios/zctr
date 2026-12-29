@@ -23,14 +23,14 @@ zctr run --rm alpine cat /etc/alpine-release
 ```
 
 Prebuilt static Linux binaries (`amd64` and `arm64`, linked against `musl` with
-`libarchive`, `libyaml`, `zlib` and `zstd` bundled) are published on
+`libcrun`, `libarchive`, `libyaml`, `zlib` and `zstd` bundled) are published on
 [GitHub Releases](https://github.com/alexrios/zctr/releases). To build from
 source instead, run `mise trust && mise install && mise run build`.
 
-Requires an unprivileged Linux account, user namespaces, OverlayFS, `crun` and
+Requires an unprivileged Linux account, user namespaces, OverlayFS and
 `pasta` (from `passt`). Multi-user images need subordinate IDs in `/etc/subuid`
-and `/etc/subgid` plus `/usr/bin/newuidmap` and `/usr/bin/newgidmap`. No shared
-libraries are required on the host.
+and `/etc/subgid` plus `/usr/bin/newuidmap` and `/usr/bin/newgidmap`. No `crun`
+binary or shared libraries are required on the host.
 
 ## Still to cover
 

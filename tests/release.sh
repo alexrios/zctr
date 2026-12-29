@@ -118,4 +118,12 @@ fi
 test "$("$z" images -q)" = "$digest"
 printf 'name: package\nservices:\n  probe:\n    image: local/package:check\n' > compose.yaml
 test "$("$z" compose config --services)" = probe
-echo "Native $goarch static package, image round trip (tar/gzip/zstd) and Compose parsing passed"
+mkdir -p "$work/empty-path"
+info_json=$(env PATH="$work/empty-path" "$z" system info --json)
+python3 - "$info_json" <<'PY'
+import json, sys
+info = json.loads(sys.argv[1])
+assert isinstance(info.get("crun"), str) and info["crun"].startswith("libcrun "), info
+print(f"Embedded runtime: {info['crun']}")
+PY
+echo "Native $goarch static package, image round trip (tar/gzip/zstd), Compose parsing and embedded libcrun passed"

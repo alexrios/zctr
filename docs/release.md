@@ -8,9 +8,9 @@ the [compatibility matrix](../ROADMAP.md).
 
 Use a disposable checkout, a regular account and the [host prerequisites](install.md).
 The offline suite (`mise run test`) requires Python 3.11 or newer, Bash,
-`util-linux` `unshare`, a static `busybox`, `crun`, `pasta` (from `passt`)
+`util-linux` `unshare`, a static `busybox`, `pasta` (from `passt`)
 with writable `/dev/net/tun` and unprivileged user, mount and network
-namespaces (`libarchive`, `libyaml`, `zlib` and `zstd` are statically
+namespaces (`libcrun`, `libarchive`, `libyaml`, `zlib` and `zstd` are statically
 compiled into `zctr` via `build.zig`). Installing the `zstd` CLI enables
 the zstd layer fixture. Side-by-side external parity checks in `mise run test`
 also exercise **Buildah 1.33.7** (`tests/buildah_parity.py`, skipped when

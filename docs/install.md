@@ -8,15 +8,15 @@ with disposable data before relying on the engine for a service.
 | Workload | Prerequisites |
 | --- | --- |
 | CLI and packaged binary | Linux x86_64 or aarch64 and a writable user home. Release and default builds produce a single static `musl` executable with no host shared-library dependencies. |
-| Containers | [crun](https://github.com/containers/crun) on `PATH` with seccomp, unprivileged user and mount namespaces, pidfds, `close_range` and `openat2`. |
+| Containers | Built in (`libcrun` 1.32 is statically linked into `zctr`); requires seccomp, unprivileged user and mount namespaces, pidfds, `close_range` and `openat2`. |
 | OCI images | OverlayFS with `userxattr` and whiteout support, and a local filesystem with user extended attributes. Public HTTPS registries require CA certificates. (`libarchive`, `zlib` and `zstd` are statically linked into `zctr`.) |
 | Default network | `pasta` from [passt](https://passt.top/) on `PATH`, network namespaces and access to `/dev/net/tun`. Use `--network=none` for offline runs. |
 | Multiple identities | Subordinate ranges in `/etc/subuid` and `/etc/subgid` matching the account name in `/etc/passwd` (or the numeric UID when absent from `/etc/passwd`), executable `/usr/bin/newuidmap` and `/usr/bin/newgidmap`, and a session without `NoNewPrivs`. `--userns=keep-id` also requires `UID < subuid_count` and `0 < GID < subgid_count`. |
 | Resource limits, pause and stats | A delegated cgroup v2 subtree with the requested controllers. |
 | Compose | Built in (`libyaml` is statically linked into `zctr`). See [supported fields](compose.md#supported-fields). |
 
-The developer workstation used Linux 7.1.5, ext4, crun 1.14.1 and passt
-20240220; `build.zig` compiles pinned `libarchive` 3.8.12, `libyaml` 0.2.7,
+The developer workstation used Linux 7.1.5, ext4 and passt
+20240220; `build.zig` compiles pinned `libcrun` 1.32, `libarchive` 3.8.12, `libyaml` 0.2.7,
 `zlib` 1.4 and `zstd` 1.6.0 into the static `musl` binary. An older kernel or
 different distribution may lack specific features. zctr does not change host
 policy. `zctr` ships as a single executable; internal helpers such as the

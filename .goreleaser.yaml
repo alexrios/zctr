@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 # GoReleaser config for zctr. Runs on tag push (see .github/workflows/release.yml).
-# Zig cross-compiles static musl binaries (bundling libarchive, libyaml, zlib and zstd)
-# for linux/amd64 and linux/arm64.
+# Zig cross-compiles static musl binaries (bundling libcrun, libocispec, json-c,
+# libcap, libseccomp, libarchive, libyaml, zlib and zstd) for linux/amd64 and linux/arm64.
 version: 2
 
 project_name: zctr
@@ -100,9 +100,9 @@ homebrew_casks:
         sha256 :no_check
       end
     caveats: |
-      zctr ships as a single static binary. Running containers still requires
-      unprivileged Linux namespaces, OverlayFS, crun, and pasta (from passt)
-      on PATH.
+      zctr ships as a single static binary with libcrun linked in. Running
+      containers still requires unprivileged Linux namespaces, OverlayFS, and
+      pasta (from passt) on PATH for user-mode networking.
     commit_author:
       name: Alex Rios
       email: alex.rios1337@gmail.com

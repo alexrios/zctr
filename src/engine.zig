@@ -19,6 +19,7 @@ const attach = @import("attach.zig");
 const health = @import("health.zig");
 const events = @import("events.zig");
 const Terminal = @import("terminal.zig");
+const libcrun = @import("crun.zig");
 const Bytes = []const u8;
 const eq = Options.eq;
 
@@ -176,6 +177,12 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
         if (cgroup == null and def.spec.limits.requested()) return error.CgroupDelegationUnavailable;
         const storage = if (def.info.auto_remove and !def.info.build_step) null else try runtime.storage(id);
         if (args.len < 3) return error.InvalidBundle;
+        // Keep inherited gate/layer fds alive if libcrun clones /proc/self/exe before entering namespaces.
+        for (args[2..]) |raw| {
+            const fd = std.fmt.parseInt(linux.fd_t, raw, 10) catch continue;
+            if (fd >= 3) _ = linux.fcntl(fd, linux.F.SETFD, 0);
+        }
+        try libcrun.ensureCloned();
         try users.enter(init, def.spec);
         if (eq(def.spec.network, "pasta")) try network.enter(io, try std.fmt.parseInt(linux.fd_t, args[2], 10));
         if (def.spec.rootfs == null) try overlay.enter(io, arena, args[3..], storage, def.spec);
@@ -183,11 +190,14 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
         var spec = def.spec;
         if (detached) spec.tty = false;
         try oci.write(init, spec, cgroup);
-        var base = try Runtime.crun(arena, path);
-        if (cgroup != null) base[4] = "--cgroup-manager=cgroupfs";
-        const command = [_]Bytes{ "--bundle", path, "--pid-file", try arena.print("{s}/pid", .{path}), id };
-        const log = [_]Bytes{ "--log", try arena.print("{s}/crun.log", .{path}) };
-        return std.process.replace(io, .{ .argv = if (detached) &(base ++ log ++ [_]Bytes{ "run", "--detach" } ++ command) else &(base ++ [_]Bytes{"run"} ++ command) });
+        return libcrun.run(arena, .{
+            .id = id,
+            .bundle_path = path,
+            .pid_file = try arena.print("{s}/pid", .{path}),
+            .log_path = if (detached) try arena.print("{s}/crun.log", .{path}) else null,
+            .detach = detached,
+            .cgroupfs = cgroup != null,
+        });
     }
     if (detached and linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
@@ -569,6 +579,39 @@ pub fn execUser(init: std.process.Init, dir: Dir) !users.User {
     return saved.process.user;
 }
 
+pub fn execInternal(init: std.process.Init, args: []const Bytes) !u8 {
+    if (args.len < 4 or args.len > 5) return error.InvalidBundle;
+    const bundle_path = args[0];
+    const id = args[1];
+    const cgroupfs = eq(args[2], "cgroupfs");
+    if (!cgroupfs and !eq(args[2], "disabled")) return error.InvalidBundle;
+    const fd = try std.fmt.parseInt(linux.fd_t, args[3], 10);
+    if (fd < 3) return error.ProcessConfigUnavailable;
+    const detach = args.len == 5 and eq(args[4], "detach");
+    if (args.len == 5 and !detach) return error.InvalidBundle;
+    var runtime = try Runtime.open(init);
+    defer runtime.close();
+    try runtime.checkBundle(bundle_path);
+    const proc_file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer proc_file.close(init.io);
+    const arena = init.arena.allocator();
+    const len = try proc_file.length(init.io);
+    if (len == 0 or len > 4 * 1024 * 1024) return error.ProcessConfigUnavailable;
+    const json_buf = try arena.alloc(u8, len);
+    const n = try proc_file.readPositionalAll(init.io, json_buf, 0);
+    if (n != len) return error.ProcessConfigUnavailable;
+    // Keep the memfd alive if libcrun clones /proc/self/exe before exec.
+    if (linux.errno(linux.fcntl(fd, linux.F.SETFD, 0)) != .SUCCESS) return error.ProcessConfigUnavailable;
+    try libcrun.ensureCloned();
+    return libcrun.execJson(arena, .{
+        .id = id,
+        .bundle_path = bundle_path,
+        .process_json = json_buf,
+        .detach = detach,
+        .cgroupfs = cgroupfs,
+    });
+}
+
 pub fn spawnExec(init: std.process.Init, path: Bytes, dir: Dir, id: Bytes, spec: Options.Spec, user: users.User, detached: bool, pty: ?Terminal.Pty, quiet: bool) !std.process.Child {
     const arena = init.arena.allocator();
     const proc = try oci.process(arena, spec, user);
@@ -577,13 +620,17 @@ pub fn spawnExec(init: std.process.Init, path: Bytes, dir: Dir, id: Bytes, spec:
     const process_file: Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
     defer process_file.close(init.io);
     try process_file.writePositionalAll(init.io, try std.json.Stringify.valueAlloc(arena, proc, .{ .emit_null_optional_fields = false }), 0);
+    const cgroup_mode: Bytes = if (try cg.recorded(init, dir, id) != null) "cgroupfs" else "disabled";
     var argv: std.ArrayList(Bytes) = .empty;
-    var base = try Runtime.crun(arena, path);
-    if (try cg.recorded(init, dir, id) != null) base[4] = "--cgroup-manager=cgroupfs";
-    try argv.appendSlice(arena, &base);
-    try argv.append(arena, "exec");
-    if (detached) try argv.append(arena, "-d");
-    try argv.appendSlice(arena, &.{ "--process", try arena.print("/proc/self/fd/{d}", .{fd}), id });
+    try argv.appendSlice(arena, &.{
+        "/proc/self/exe",
+        "__exec",
+        path,
+        id,
+        cgroup_mode,
+        try arena.print("{d}", .{fd}),
+    });
+    if (detached) try argv.append(arena, "detach");
     return std.process.spawn(init.io, .{
         .argv = argv.items,
         .inherit_files = &.{process_file},
