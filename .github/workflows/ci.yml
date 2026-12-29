@@ -87,6 +87,10 @@ jobs:
             export XDG_RUNTIME_DIR
           fi
           if [ -w /sys/fs/cgroup/zctr-ci/shell/cgroup.procs ]; then
-            echo "$$" > /sys/fs/cgroup/zctr-ci/shell/cgroup.procs
+            if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              echo "$$" | sudo tee /sys/fs/cgroup/zctr-ci/shell/cgroup.procs >/dev/null
+            else
+              echo "$$" > /sys/fs/cgroup/zctr-ci/shell/cgroup.procs
+            fi
           fi
           setpriv --no-new-privs mise run test
