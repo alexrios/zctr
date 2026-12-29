@@ -48,7 +48,7 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
     cli.trace("started", 0, null);
     if (cli.quiet) try init.environ_map.put("ZCTR_QUIET", "1");
     if (eq(cmd, "completion")) return help.completion(init, params);
-    if (eq(cmd, "version") or eq(cmd, "system") or eq(cmd, "generate") or eq(cmd, "__unit")) return @import("system.zig").run(init, cmd, params);
+    if (eq(cmd, "version") or eq(cmd, "info") or eq(cmd, "system") or eq(cmd, "generate") or eq(cmd, "__unit")) return @import("system.zig").run(init, cmd, params);
     if (eq(cmd, "api")) return @import("api.zig").run(init, params);
     if (eq(cmd, "__health") and params.len == 1) return @import("health.zig").monitor(init, params[0]);
     if (eq(cmd, "healthcheck")) return @import("health.zig").run(init, params);
@@ -128,8 +128,33 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
             return runtime.logs(view.target.?, view);
         }
         if (eq(cmd, "rm")) {
-            if (params.len > 2 or (params.len == 2 and !eq(params[0], "-f") and !eq(params[0], "--force"))) return error.Usage;
-            return runtime.control(target, .{ .remove = params.len == 2 });
+            var force = false;
+            var remove_vols = false;
+            var after_sep = false;
+            var targets: std.ArrayList(Bytes) = .empty;
+            for (params) |p| {
+                if (!after_sep and eq(p, "--")) {
+                    after_sep = true;
+                } else if (!after_sep and (eq(p, "-f") or eq(p, "--force"))) {
+                    force = true;
+                } else if (!after_sep and (eq(p, "-v") or eq(p, "--volumes"))) {
+                    remove_vols = true;
+                } else if (!after_sep and (eq(p, "-fv") or eq(p, "-vf"))) {
+                    force = true;
+                    remove_vols = true;
+                } else if (!after_sep and std.mem.startsWith(u8, p, "-")) {
+                    return error.Usage;
+                } else {
+                    if (targets.items.len >= 128) return error.Usage;
+                    try targets.append(arena, p);
+                }
+            }
+            if (targets.items.len == 0) return error.Usage;
+            var rc: u8 = 0;
+            for (targets.items) |t| {
+                rc = try runtime.control(t, .{ .remove = .{ .force = force, .volumes = remove_vols } });
+            }
+            return rc;
         }
         const time: ?Bytes = switch (params.len) {
             1 => null,

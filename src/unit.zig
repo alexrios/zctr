@@ -20,4 +20,5 @@ test {
     _ = @import("options.zig");
     _ = @import("layer.zig");
     _ = @import("image.zig");
+    _ = @import("network.zig");
 }

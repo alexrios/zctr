@@ -268,7 +268,7 @@ fn orphans(self: *Compose) !void {
         if (self.project.services.contains(name)) continue;
         if (self.flags.remove_orphans) {
             _ = try self.runtime.control(item.entry.id, .{ .stop = null });
-            _ = try self.runtime.control(item.entry.id, .{ .remove = false });
+            _ = try self.runtime.control(item.entry.id, .{ .remove = .{ .force = false } });
         } else std.debug.print("zctr: orphan service {s} retained (use --remove-orphans)\n", .{name});
     }
 }
@@ -391,7 +391,7 @@ fn up(self: *Compose) !void {
     errdefer {
         while (count != 0) {
             count -= 1;
-            _ = r.control(created[count], .{ .remove = true }) catch |err| {
+            _ = r.control(created[count], .{ .remove = .{ .force = true } }) catch |err| {
                 std.debug.print("zctr: failed to roll back {s}: {s}\n", .{ created[count], @errorName(err) });
             };
         }
@@ -410,7 +410,7 @@ fn up(self: *Compose) !void {
             }
             for (service.needs) |dep| try self.waitFor(dep.service, dep.condition);
             _ = try r.control(old.entry.id, .{ .stop = null });
-            _ = try r.control(old.entry.id, .{ .remove = false });
+            _ = try r.control(old.entry.id, .{ .remove = .{ .force = false } });
         }
         try self.project.stageResources(service);
         var id: Bytes = undefined;
@@ -449,7 +449,7 @@ fn stop(self: *Compose, remove: bool) !void {
         const item = self.existing.get(name) orelse continue;
         const entry = try self.runtime.lookup(item.entry.id);
         if (entry.active) try self.runtime.stop(entry, entry.info.stop_timeout);
-        if (remove) _ = try self.runtime.control(entry.id, .{ .remove = false });
+        if (remove) _ = try self.runtime.control(entry.id, .{ .remove = .{ .force = false } });
     }
 }
 

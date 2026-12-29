@@ -72,7 +72,7 @@ pub fn prepare(store: *image.Store, img: image.Image, bundle: Bytes, definition:
     var count: usize = 0;
     errdefer for (roots[0..count]) |dir| dir.close(io);
 
-    var remaining: usize = 1024 * 1024 * 1024;
+    var remaining: usize = image.max_uncompressed;
     var hidden = false;
     var file_whiteouts = false;
     var i = img.layers.len;
@@ -118,7 +118,7 @@ pub fn verify(store: *image.Store, img: image.Image) !void {
         .open_options = .{ .follow_symlinks = false },
     });
     defer cache.close(store.io);
-    var remaining: usize = 1024 * 1024 * 1024;
+    var remaining: usize = image.max_uncompressed;
     for (img.layers, img.diff_ids) |desc, id| {
         const entry = try ensure(store, cache, desc, id, remaining);
         remaining -= entry.info.size;

@@ -231,7 +231,7 @@ pub fn createWhiteout(io: Io, parent: Dir, name: Bytes) !void {
 
 fn apply(io: Io, root: Dir, tar: Io.File, owners: Io.File, pass: enum { entries, opaque_dirs, deletions }) !bool {
     var whiteouts = false;
-    var it = try Archive.open(tar, false, 1024 * 1024 * 1024);
+    var it = try Archive.open(tar, false, @import("image.zig").max_uncompressed);
     defer it.close();
     while (try it.next()) |entry| {
         if (std.fs.path.isAbsolute(entry.name)) return error.UnsafeLayerPath;

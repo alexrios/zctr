@@ -65,7 +65,7 @@ pub const Bundle = struct {
     pub fn close(self: Bundle, runtime: *Runtime, keep: bool) void {
         self.live.close(runtime.init.io);
         self.dir.close(runtime.init.io);
-        if (!keep) runtime.remove(self.id, self.info) catch |err| {
+        if (!keep) runtime.remove(self.id, self.info, false) catch |err| {
             std.debug.print("zctr: cleaning {s}: {s}\n", .{ self.id, @errorName(err) });
         };
     }
@@ -402,7 +402,7 @@ fn candidates(self: *Runtime, target: ?Bytes) ![]Entry {
         const list_out = if (entry.info.auto_remove and !entry.active and !status_created) &expired else &entries;
         try list_out.append(self.arena, entry);
     }
-    for (expired.items) |entry| try self.erase(entry.id, entry.info);
+    for (expired.items) |entry| try self.erase(entry.id, entry.info, false);
     return entries.items;
 }
 
@@ -418,7 +418,7 @@ pub fn lookupLocked(self: *Runtime, target: Bytes) !Entry {
             else
                 false;
             if (!entry.info.auto_remove or entry.active or status_created) return entry;
-            try self.erase(entry.id, entry.info);
+            try self.erase(entry.id, entry.info, false);
         }
     }
     var match: ?Entry = null;
@@ -530,10 +530,10 @@ pub fn logs(self: *Runtime, target: Bytes, view: output.View) !u8 {
 }
 
 pub fn removeCommitted(self: *Runtime, id: Bytes, info: Info) !void {
-    try self.remove(id, info);
+    try self.remove(id, info, false);
 }
 
-fn remove(self: *Runtime, id: Bytes, info: Info) !void {
+fn remove(self: *Runtime, id: Bytes, info: Info, remove_volumes: bool) !void {
     const lock = try self.guard();
     defer lock.close(self.init.io);
     const dir = self.dir.openDir(self.init.io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -542,7 +542,7 @@ fn remove(self: *Runtime, id: Bytes, info: Info) !void {
     };
     defer dir.close(self.init.io);
     if (try self.active(dir, id)) return error.ContainerRunning;
-    try self.erase(id, info);
+    try self.erase(id, info, remove_volumes);
 }
 
 // Wait for the launcher to observe the pid file before removing a short
@@ -554,10 +554,10 @@ pub fn finishTemporary(self: *Runtime, id: Bytes, info: Info) !void {
     const lock = try self.guard();
     defer lock.close(io);
     const path = try std.fs.path.join(self.arena, &.{ self.path, id });
-    if (!try hasWorkload(io, self.arena, path)) try self.erase(id, info);
+    if (!try hasWorkload(io, self.arena, path)) try self.erase(id, info, false);
 }
 
-fn erase(self: *Runtime, id: Bytes, info: Info) !void {
+fn erase(self: *Runtime, id: Bytes, info: Info, remove_volumes: bool) !void {
     const io = self.init.io;
     const dir = try self.dir.openDir(io, id, .{ .follow_symlinks = false });
     defer dir.close(io);
@@ -576,7 +576,7 @@ fn erase(self: *Runtime, id: Bytes, info: Info) !void {
         var child = try std.process.spawn(io, .{ .argv = &.{ "/proc/self/exe", "__clean", id, stage }, .stdin = .ignore, .stdout = .ignore });
         if (!(try child.wait(self.init.io)).success()) return error.WritableLayerCleanupFailed;
     } else |err| if (err != error.FileNotFound) return err;
-    const mounts = if (info.auto_remove) blk: {
+    const mounts = if (info.auto_remove or remove_volumes) blk: {
         const def = self.definition(id) catch |err| switch (err) {
             error.FileNotFound => break :blk @as([]const volumes.Mount, &.{}),
             else => return err,
@@ -620,12 +620,20 @@ const ContainerRow = struct {
 };
 
 pub fn list(self: *Runtime, view: Listing) !u8 {
+    const ListRow = struct {
+        row: ContainerRow,
+        labels: []const Bytes,
+
+        fn less(v: Listing, a: @This(), b: @This()) bool {
+            return ContainerRow.less(v, a.row, b.row);
+        }
+    };
     const entries = blk: {
         const lock = try self.guard();
         defer lock.close(self.init.io);
         break :blk try self.scan();
     };
-    var rows: std.ArrayList(ContainerRow) = .empty;
+    var rows: std.ArrayList(ListRow) = .empty;
     for (entries) |entry| {
         if ((!view.all and !entry.active) or !view.matches(.id, entry.id) or
             !view.matches(.name, entry.info.name orelse "") or !view.matches(.image, entry.info.image orelse "--rootfs")) continue;
@@ -633,30 +641,51 @@ pub fn list(self: *Runtime, view: Listing) !u8 {
         const paused = entry.active and if (self.dir.access(self.init.io, try self.arena.print("{s}/paused", .{entry.id}), .{})) |_| true else |_| false;
         const label = @import("control.zig").stateName(entry, status, paused);
         if (!view.matches(.status, label)) continue;
-        if (view.hasLabelFilter()) {
+        var labels: []const Bytes = &.{};
+        if (view.needsLabels()) {
             const def = self.definition(entry.id) catch |err| switch (err) {
-                error.FileNotFound => continue,
+                error.FileNotFound => if (view.hasLabelFilter()) continue else null,
                 else => return err,
             };
-            if (!view.matchesLabels(def.spec.labels)) continue;
+            if (def) |d| labels = d.spec.labels;
+            if (view.hasLabelFilter() and !view.matchesLabels(labels)) continue;
         }
         try rows.append(self.arena, .{
-            .id = entry.id,
-            .name = entry.info.name,
-            .image = entry.info.image,
-            .status = label,
-            .pid = entry.pid,
-            .exit_code = status.exit_code,
-            .created_at_ms = entry.info.created_at_ms,
+            .row = .{
+                .id = entry.id,
+                .name = entry.info.name,
+                .image = entry.info.image,
+                .status = label,
+                .pid = entry.pid,
+                .exit_code = status.exit_code,
+                .created_at_ms = entry.info.created_at_ms,
+            },
+            .labels = labels,
         });
     }
-    mem.sortUnstable(ContainerRow, rows.items, view, ContainerRow.less);
-    if (view.format == .json) return files.json(self.init, rows.items);
+    mem.sortUnstable(ListRow, rows.items, view, ListRow.less);
+    if (view.format == .json) {
+        const json_rows = try self.arena.alloc(ContainerRow, rows.items.len);
+        for (rows.items, 0..) |item, idx| json_rows[idx] = item.row;
+        return files.json(self.init, json_rows);
+    }
     var table = Io.Writer.Allocating.init(self.arena);
     if (view.format == .table) try table.writer.writeAll("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tPID\n");
-    for (rows.items) |row| {
+    for (rows.items) |item| {
+        const row = item.row;
         if (view.format == .quiet) {
             try table.writer.print("{s}\n", .{row.id});
+            continue;
+        }
+        if (view.format == .template) {
+            try view.renderContainer(&table.writer, .{
+                .id = row.id,
+                .name = row.name,
+                .image = row.image,
+                .status = row.status,
+                .labels = item.labels,
+            });
+            try table.writer.writeByte('\n');
             continue;
         }
         // Preserve the original table's exited label for a manual stop.
@@ -695,7 +724,7 @@ pub fn started(self: *Runtime, bundle: Bundle, child: std.process.Child) !bool {
     }
 }
 
-pub const Action = union(enum) { stop: ?u16, remove: bool };
+pub const Action = union(enum) { stop: ?u16, remove: struct { force: bool, volumes: bool = false } };
 
 pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
     const entry = blk: {
@@ -706,11 +735,15 @@ pub fn control(self: *Runtime, target: Bytes, action: Action) !u8 {
     if (entry.active) {
         const timeout = switch (action) {
             .stop => |seconds| seconds orelse entry.info.stop_timeout,
-            .remove => |force| if (force) @as(u16, 0) else return error.ContainerRunning,
+            .remove => |rm| if (rm.force) @as(u16, 0) else return error.ContainerRunning,
         };
         try self.stop(entry, timeout);
     }
-    if (action == .remove or entry.info.auto_remove) try self.remove(entry.id, entry.info);
+    const rm_vols = switch (action) {
+        .remove => |rm| rm.volumes,
+        .stop => false,
+    };
+    if (action == .remove or entry.info.auto_remove) try self.remove(entry.id, entry.info, rm_vols);
     try Io.File.stdout().writeStreamingAll(self.init.io, try self.arena.print("{s}\n", .{entry.id}));
     return 0;
 }

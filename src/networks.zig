@@ -57,6 +57,7 @@ const Network = struct {
     internal: bool,
     ipv6: bool = false,
     owner: ?Bytes = null,
+    options: []const Bytes = &.{},
 };
 
 const Member = struct {
@@ -98,7 +99,7 @@ fn list(runtime: *Runtime, dir: Dir) ![]const Network {
     return result.items;
 }
 
-fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, owner: ?Bytes) !void {
+fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, owner: ?Bytes, options: []const Bytes) !void {
     if (!valid(name)) return error.InvalidNetwork;
     var taken: [256]bool = @splat(false);
     for (try list(runtime, dir)) |n| {
@@ -116,6 +117,7 @@ fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, 
         .internal = internal,
         .ipv6 = ipv6,
         .owner = owner,
+        .options = options,
     });
 }
 
@@ -228,6 +230,18 @@ fn change(runtime: *Runtime, dir: Dir, args: []const Bytes, attach: bool) !Bytes
     return entry.id;
 }
 
+fn matchAnchored(value: Bytes, pattern: Bytes) bool {
+    const start_anchor = mem.startsWith(u8, pattern, "^");
+    const end_anchor = mem.endsWith(u8, pattern, "$");
+    var core = pattern;
+    if (start_anchor) core = core[1..];
+    if (end_anchor and core.len > 0) core = core[0 .. core.len - 1];
+    if (start_anchor and end_anchor) return eq(value, core);
+    if (start_anchor) return mem.startsWith(u8, value, core);
+    if (end_anchor) return mem.endsWith(u8, value, core);
+    return mem.find(u8, value, core) != null;
+}
+
 pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     if (args.len == 0) return error.Usage;
     const cmd = args[0];
@@ -242,10 +256,10 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
         defer lock.close(io);
         const dir = try directory(&runtime);
         defer dir.close(io);
-        const name = args[args.len - 1];
         if (eq(cmd, "create")) {
             var internal = false;
             var ipv6 = true;
+            var net_opts: std.ArrayList(Bytes) = .empty;
             var pos: usize = 1;
             while (pos + 1 < args.len) : (pos += 1) {
                 const flag = args[pos];
@@ -255,10 +269,20 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
                     ipv6 = true;
                 } else if (eq(flag, "--ipv6=false")) {
                     ipv6 = false;
+                } else if (try Options.value(args, &pos, "--driver") orelse try Options.value(args, &pos, "-d")) |drv| {
+                    if (!eq(drv, "bridge") and !eq(drv, "zctr")) return error.UnsupportedNetworkDriver;
+                } else if (try Options.value(args, &pos, "--opt") orelse try Options.value(args, &pos, "-o")) |kv| {
+                    if (mem.cutScalar(u8, kv, '=') == null or net_opts.items.len >= 32) return error.InvalidNetworkOption;
+                    try net_opts.append(arena, kv);
+                } else if (try Options.value(args, &pos, "--subnet")) |v| {
+                    if (v.len == 0) return error.InvalidNetworkOption;
+                } else if (try Options.value(args, &pos, "--gateway")) |v| {
+                    if (v.len == 0) return error.InvalidNetworkOption;
                 } else return error.Usage;
             }
             if (args.len < 2 or pos != args.len - 1) return error.Usage;
-            try create(&runtime, dir, name, internal, ipv6, null);
+            const name = args[pos];
+            try create(&runtime, dir, name, internal, ipv6, null, net_opts.items);
             try out.print("{s}\n", .{name});
         } else if (eq(cmd, "connect") or eq(cmd, "disconnect")) {
             const id = try change(&runtime, dir, args[1..], eq(cmd, "connect"));
@@ -269,15 +293,43 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
             const remove = eq(cmd, "rm");
             const prune = eq(cmd, "prune");
             const ls = eq(cmd, "ls");
-            const quiet = ls and args.len == 2 and eq(name, "-q");
-            const json = ls and args.len == 2 and eq(name, "--json");
-            if (inspect or remove) {
+            var quiet = false;
+            var json = false;
+            var name_filter: ?Bytes = null;
+            var driver_filter: ?Bytes = null;
+            var target: ?Bytes = null;
+            if (ls) {
+                var pos: usize = 1;
+                while (pos < args.len) : (pos += 1) {
+                    const a = args[pos];
+                    if (eq(a, "-q") or eq(a, "--quiet")) {
+                        quiet = true;
+                    } else if (eq(a, "--json")) {
+                        json = true;
+                    } else if (try Options.value(args, &pos, "--filter") orelse try Options.value(args, &pos, "-f")) |raw| {
+                        const pair = mem.cutScalar(u8, raw, '=') orelse return error.InvalidFilter;
+                        if (eq(pair[0], "name")) {
+                            name_filter = pair[1];
+                        } else if (eq(pair[0], "driver")) {
+                            driver_filter = pair[1];
+                        } else return error.InvalidFilter;
+                    } else return error.Usage;
+                }
+            } else if (inspect or remove) {
                 if (args.len != 2) return error.Usage;
-            } else if ((!prune and !ls) or (!quiet and !json and args.len != 1)) return error.Usage;
-            const nets = if (inspect or remove) try arena.dupe(Network, &.{try read(&runtime, dir, name)}) else try list(&runtime, dir);
+                target = args[1];
+            } else if (!prune or args.len != 1) {
+                return error.Usage;
+            }
+            const nets = if (inspect or remove) try arena.dupe(Network, &.{try read(&runtime, dir, target.?)}) else try list(&runtime, dir);
             if (ls and !quiet and !json) try out.writeAll("NAME\tSUBNET\tINTERNAL\tCONTAINERS\n");
             if (json) try out.writeByte('[');
-            for (nets, 0..) |net, i| {
+            var emitted: usize = 0;
+            for (nets) |net| {
+                if (ls) {
+                    if (name_filter) |pat| if (!matchAnchored(net.name, pat)) continue;
+                    if (driver_filter) |drv| if (!eq(drv, "bridge") and !eq(drv, "zctr")) continue;
+                }
                 const peers = try members(&runtime, entries, net);
                 if (remove or prune) {
                     if (peers.len > 0) {
@@ -298,10 +350,15 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
                         .internal = net.internal,
                         .containers = peers,
                     };
-                    if (json and i != 0) try out.writeByte(',');
+                    if (json and emitted != 0) try out.writeByte(',');
                     try out.writeAll(try std.json.Stringify.valueAlloc(arena, value, .{}));
                     if (inspect) try out.writeByte('\n');
-                } else if (quiet) try out.print("{s}\n", .{net.name}) else try out.print("{s}\t10.231.{d}.0/24\t{}\t{d}\n", .{ net.name, net.prefix, net.internal, peers.len });
+                    emitted += 1;
+                } else if (quiet) {
+                    try out.print("{s}\n", .{net.name});
+                } else {
+                    try out.print("{s}\t10.231.{d}.0/24\t{}\t{d}\n", .{ net.name, net.prefix, net.internal, peers.len });
+                }
             }
             if (json) try out.writeAll("]\n");
         }
@@ -314,7 +371,7 @@ pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: boo
     const dir = try directory(runtime);
     defer dir.close(runtime.init.io);
     const info = read(runtime, dir, name) catch |err| switch (err) {
-        error.NetworkNotFound => return create(runtime, dir, name, internal, ipv6, owner),
+        error.NetworkNotFound => return create(runtime, dir, name, internal, ipv6, owner, &.{}),
         else => return err,
     };
     if (!eq(info.owner orelse "", owner)) return error.NetworkOwnedOutsideProject;

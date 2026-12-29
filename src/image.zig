@@ -5,7 +5,8 @@ const Dir = std.Io.Dir;
 const Bytes = []const u8;
 
 pub const max_json = 4 * 1024 * 1024;
-pub const max_compressed = 512 * 1024 * 1024;
+pub const max_compressed: usize = 2 * 1024 * 1024 * 1024;
+pub const max_uncompressed: usize = 4 * 1024 * 1024 * 1024;
 pub const arch = switch (@import("builtin").cpu.arch) {
     .x86_64 => "amd64",
     .aarch64 => "arm64",
@@ -526,7 +527,7 @@ pub const Store = struct {
             if (schema == .docker and (try src.compression()) == .zstd) {
                 const tmp = try self.temporary();
                 defer tmp.close(self.io);
-                _ = try @import("layer.zig").decode(self, src, tmp, 1024 * 1024 * 1024);
+                _ = try @import("layer.zig").decode(self, src, tmp, max_uncompressed);
                 dst.* = try self.putFile("application/vnd.docker.image.rootfs.diff.tar", tmp, max_compressed);
             } else {
                 dst.* = src;
@@ -572,7 +573,7 @@ pub const Store = struct {
         const layers = doc.layers orelse return error.MissingLayers;
         if (!eq(cfg.rootfs.type, "layers") or cfg.rootfs.diff_ids.len != layers.len) return error.InvalidRootfs;
         if (layers.len > 128) return error.TooManyLayers;
-        var budget: usize = max_compressed;
+        var budget: usize = max_uncompressed;
         for (layers, cfg.rootfs.diff_ids) |layer, diff_id| {
             _ = try layer.compression();
             try Content.validate(layer.digest);

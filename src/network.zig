@@ -19,25 +19,47 @@ pub const Port = struct {
     pub fn parse(io: Io, raw: Bytes) !Port {
         const parts = mem.cutScalar(u8, raw, '/');
         const pair = if (parts) |p| p[0] else raw;
-        const proto = if (parts) |p| p[1] else "tcp";
+        const proto_raw = if (parts) |p| p[1] else "tcp";
+        const protocol: @TypeOf(@as(Port, undefined).protocol) = if (std.ascii.eqlIgnoreCase(proto_raw, "tcp"))
+            .tcp
+        else if (std.ascii.eqlIgnoreCase(proto_raw, "udp"))
+            .udp
+        else
+            return error.InvalidProtocol;
         var result = Port{
             .host_ip = "127.0.0.1",
             .host_port = 0,
             .container_port = 0,
-            .protocol = std.meta.stringToEnum(@TypeOf(@as(Port, undefined).protocol), proto) orelse return error.InvalidProtocol,
+            .protocol = protocol,
         };
         const sep = mem.cutScalarLast(u8, pair, ':');
         result.container_port = try number(if (sep) |p| p[1] else pair);
         if (result.container_port == 0) return error.InvalidPort;
         if (sep) |p| {
-            const prefix = mem.cutScalarLast(u8, p[0], ':');
-            const host = if (prefix) |a| a[1] else p[0];
-            if (host.len != 0) result.host_port = try number(host);
-            if (prefix) |a| {
-                const ip = a[0];
-                if (ip.len != 0) result.host_ip = if (ip[0] == '[' and ip[ip.len - 1] == ']') ip[1 .. ip.len - 1] else ip;
+            const left = p[0];
+            if (left.len >= 2 and left[0] == '[' and left[left.len - 1] == ']') {
+                result.host_ip = left[1 .. left.len - 1];
+                result.host_port = 0;
+            } else if (mem.cutScalarLast(u8, left, ':')) |a| {
+                if (a[1].len != 0) result.host_port = try number(a[1]);
+                if (a[0].len != 0) {
+                    const ip = a[0];
+                    result.host_ip = if (ip.len >= 2 and ip[0] == '[' and ip[ip.len - 1] == ']')
+                        ip[1 .. ip.len - 1]
+                    else
+                        ip;
+                }
+            } else if (left.len != 0) {
+                if (mem.findNone(u8, left, "0123456789") == null) {
+                    result.host_port = try number(left);
+                } else {
+                    result.host_ip = left;
+                    result.host_port = 0;
+                }
             }
         }
+        std.debug.assert(result.container_port > 0);
+        std.debug.assert(result.host_ip.len > 0);
         const address = Io.net.IpAddress.parse(result.host_ip, result.host_port) catch return error.InvalidPublishAddress;
         if (result.host_port == 0) {
             if (result.protocol == .udp) {
@@ -289,4 +311,34 @@ pub fn pasta(init: std.process.Init, args: []const Bytes) !u8 {
         _ = child.wait(init.io) catch {};
     }
     return 0;
+}
+
+test "Port.parse supports explicit host IP ephemeral ports and uppercase protocols" {
+    const io = std.testing.io;
+    const p1 = try Port.parse(io, "127.0.0.1:6443/tcp");
+    try std.testing.expectEqualStrings("127.0.0.1", p1.host_ip);
+    try std.testing.expect(p1.host_port > 0);
+    try std.testing.expectEqual(@as(u16, 6443), p1.container_port);
+    try std.testing.expect(p1.protocol == .tcp);
+
+    const p2 = try Port.parse(io, "127.0.0.1:42457:6443/TCP");
+    try std.testing.expectEqualStrings("127.0.0.1", p2.host_ip);
+    try std.testing.expectEqual(@as(u16, 42457), p2.host_port);
+    try std.testing.expectEqual(@as(u16, 6443), p2.container_port);
+    try std.testing.expect(p2.protocol == .tcp);
+
+    const p3 = try Port.parse(io, "[::1]:6443/UDP");
+    try std.testing.expectEqualStrings("::1", p3.host_ip);
+    try std.testing.expect(p3.host_port > 0);
+    try std.testing.expectEqual(@as(u16, 6443), p3.container_port);
+    try std.testing.expect(p3.protocol == .udp);
+
+    const p4 = try Port.parse(io, "127.0.0.1::6443/tcp");
+    try std.testing.expectEqualStrings("127.0.0.1", p4.host_ip);
+    try std.testing.expect(p4.host_port > 0);
+    try std.testing.expectEqual(@as(u16, 6443), p4.container_port);
+
+    try std.testing.expectError(error.InvalidProtocol, Port.parse(io, "80/sctp"));
+    try std.testing.expectError(error.InvalidPort, Port.parse(io, "127.0.0.1:0/tcp"));
+    try std.testing.expectError(error.InvalidPublishAddress, Port.parse(io, "not-an-ip:6443/tcp"));
 }

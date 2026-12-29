@@ -20,9 +20,29 @@ const config_mime = "application/vnd.oci.image.config.v1+json";
 const layer_mime = "application/vnd.oci.image.layer.v1.tar";
 const manifest_mime = "application/vnd.oci.image.manifest.v1+json";
 const layout = "{\"imageLayoutVersion\":\"1.0.0\"}\n";
-const max_tar = 1100 * 1024 * 1024;
+const max_tar: u64 = 4 * 1024 * 1024 * 1024;
 const Format = enum { oci, docker, @"oci-dir" };
 const Docker = struct { Config: Bytes, RepoTags: ?[]const Bytes = null, Layers: []const Bytes };
+
+pub fn dockerRepoTag(arena: mem.Allocator, canonical: Bytes) !Bytes {
+    std.debug.assert(canonical.len > 0);
+    var out = canonical;
+    if (mem.cutPrefix(u8, out, "registry-1.docker.io/")) |rest| {
+        out = rest;
+        if (mem.cutPrefix(u8, out, "library/")) |lib_rest| out = lib_rest;
+    }
+    std.debug.assert(out.len > 0);
+    return arena.dupe(u8, out);
+}
+
+fn splitRepoTag(raw: Bytes) struct { repo: Bytes, tag: Bytes } {
+    if (mem.cutScalarLast(u8, raw, ':')) |pair| {
+        if (mem.findScalar(u8, pair[1], '/') == null and pair[1].len > 0) {
+            return .{ .repo = pair[0], .tag = pair[1] };
+        }
+    }
+    return .{ .repo = raw, .tag = "latest" };
+}
 
 pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     const save = eq(cmd, "save");
@@ -74,7 +94,7 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
         defer file.close(io);
         if (importing) {
             const desc = try store.putFile(try media(file, io), file, image.max_compressed);
-            const diff = try layer.decode(&store, desc, null, 1024 * 1024 * 1024);
+            const diff = try layer.decode(&store, desc, null, image.max_uncompressed);
             const target = platform orelse image.Platform{};
             const img = try store.assemble(.{
                 .os = "linux",
@@ -172,7 +192,7 @@ const Output = struct {
             const cfg = try arena.print("{s}.json", .{img.config_digest[7..]});
             try out.file(cfg, config_file);
             const names = try arena.alloc(Bytes, img.layers.len);
-            var remaining: usize = 1024 * 1024 * 1024;
+            var remaining: usize = image.max_uncompressed;
             for (img.layers, img.diff_ids, names) |desc, diff, *path| {
                 path.* = try arena.print("{s}/layer.tar", .{diff[7..]});
                 if ((try seen.getOrPut(diff)).found_existing) continue;
@@ -183,8 +203,16 @@ const Output = struct {
                 remaining -= data.size;
                 try out.file(path.*, tar);
             }
-            const contents = [_]Docker{.{ .Config = cfg, .Layers = names, .RepoTags = &.{name} }};
-            return out.bytes("manifest.json", try std.json.Stringify.valueAlloc(arena, contents, .{}));
+            const repo_tag = try dockerRepoTag(arena, name);
+            const contents = [_]Docker{.{ .Config = cfg, .Layers = names, .RepoTags = &.{repo_tag} }};
+            try out.bytes("manifest.json", try std.json.Stringify.valueAlloc(arena, contents, .{}));
+            const rt = splitRepoTag(repo_tag);
+            const top_id = if (img.diff_ids.len > 0) img.diff_ids[img.diff_ids.len - 1][7..] else img.config_digest[7..];
+            var tag_obj = std.json.ObjectMap.empty;
+            try tag_obj.put(arena, rt.tag, .{ .string = top_id });
+            var repos_obj = std.json.ObjectMap.empty;
+            try repos_obj.put(arena, rt.repo, .{ .object = tag_obj });
+            return out.bytes("repositories", try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = repos_obj }, .{}));
         }
         if (out.dir) |d| try d.createDirPath(out.io, "blobs/sha256");
         try out.bytes("oci-layout", layout);
@@ -363,7 +391,7 @@ const Input = struct {
     dir: ?Dir = null,
     tag_filter: ?Bytes = null,
     objects: std.StringHashMapUnmanaged(Descriptor) = .empty,
-    remaining: usize = max_tar,
+    remaining: u64 = max_tar,
 
     fn safe(path: Bytes) !Bytes {
         var name = path;
