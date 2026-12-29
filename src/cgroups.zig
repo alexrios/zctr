@@ -205,6 +205,33 @@ fn counter(data: Bytes, key: Bytes) !u64 {
 
 const root = "/sys/fs/cgroup";
 
+pub fn isV2(io: Io) bool {
+    Dir.accessAbsolute(io, root ++ "/cgroup.controllers", .{}) catch return false;
+    return true;
+}
+
+pub fn delegatedControllers(init: std.process.Init, parent: Bytes) ![]const Bytes {
+    const dir = Dir.cwd().openDir(init.io, parent, .{ .follow_symlinks = false }) catch return &.{};
+    defer dir.close(init.io);
+    var buf: [4096]u8 = undefined;
+    const raw = read(init.io, dir, "cgroup.controllers", &buf) catch return &.{};
+    const arena = init.arena.allocator();
+    var list: std.ArrayList(Bytes) = .empty;
+    var it = mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |name| {
+        if (list.items.len >= 64) break;
+        try list.append(arena, try arena.dupe(u8, name));
+    }
+    return list.items;
+}
+
+pub fn hasController(list: []const Bytes, name: Bytes) bool {
+    for (list) |item| {
+        if (eq(item, name)) return true;
+    }
+    return false;
+}
+
 pub fn delegated(init: std.process.Init) !?Bytes {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -249,7 +276,7 @@ pub const Group = struct {
         var buf: [8192]u8 = undefined;
         const available = try read(io, dir, "cgroup.controllers", &buf);
         var controls = Io.Writer.Allocating.init(arena);
-        inline for (.{ "cpu", "memory", "pids", "cpuset" }) |name| {
+        inline for (.{ "cpu", "memory", "pids", "cpuset", "io" }) |name| {
             var it = mem.tokenizeScalar(u8, available, ' ');
             const exists = while (it.next()) |item| {
                 if (eq(item, name)) break true;
@@ -259,7 +286,7 @@ pub const Group = struct {
             } else if (eq(name, "cpuset") and (limits.cpuset != null or limits.cpuset_mems != null)) return error.CpuSetControllerNotDelegated else if (eq(name, "cpu") and (limits.cpu_shares != null or limits.cpu_quota != null)) return error.CpuControllerNotDelegated else if (eq(name, "memory") and limits.memory != null) return error.MemoryControllerNotDelegated else if (eq(name, "pids") and limits.pids != null) return error.PidsControllerNotDelegated;
         }
         if (controls.written().len > 0) try write(io, dir, "cgroup.subtree_control", mem.trimEnd(u8, controls.written(), " "));
-        try dir.createDir(io, "payload", .fromMode(0o700));
+        try dir.createDir(io, "payload", .fromMode(0o755));
         errdefer dir.deleteDir(io, "payload") catch {};
         const child = try dir.openDir(io, "payload", .{ .follow_symlinks = false });
         defer child.close(io);
@@ -269,7 +296,11 @@ pub const Group = struct {
     }
 
     pub fn close(self: Group) void {
-        self.dir.deleteDir(self.io, "payload") catch {};
+        var buf: [512]u8 = undefined;
+        const events = read(self.io, self.dir, "cgroup.events", &buf) catch "";
+        if (events.len > 0 and (counter(events, "populated") catch 1) == 0) {
+            prunePayload(self.io, self.dir) catch {};
+        }
         self.dir.close(self.io);
         Dir.cwd().deleteDir(self.io, self.path) catch {};
     }
@@ -296,6 +327,92 @@ pub fn cleanup(init: std.process.Init, bundle: Dir, id: Bytes) !void {
     try cleanupAt(init, bundle, id, null);
 }
 
+const max_cgroup_dirs: usize = 4096;
+const max_cgroup_depth: u16 = 64;
+
+const CgroupWalkItem = struct {
+    rel: Bytes,
+    depth: u16,
+};
+
+fn listPayloadSubdirs(arena: mem.Allocator, io: Io, payload_dir: Dir) ![]const Bytes {
+    var queue: std.ArrayList(CgroupWalkItem) = .empty;
+    var subdirs: std.ArrayList(Bytes) = .empty;
+    try queue.append(arena, .{ .rel = ".", .depth = 0 });
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const current = queue.items[head];
+        std.debug.assert(current.depth <= max_cgroup_depth);
+        if (current.depth >= max_cgroup_depth) return error.CgroupTooDeep;
+        const dir = payload_dir.openDir(io, current.rel, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            if (subdirs.items.len >= max_cgroup_dirs) return error.TooManyCgroups;
+            const child_rel = if (eq(current.rel, "."))
+                try arena.dupe(u8, entry.name)
+            else
+                try arena.print("{s}/{s}", .{ current.rel, entry.name });
+            try subdirs.append(arena, child_rel);
+            try queue.append(arena, .{ .rel = child_rel, .depth = current.depth + 1 });
+        }
+    }
+    return subdirs.items;
+}
+
+fn prunePayload(io: Io, parent_dir: Dir) !void {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const payload_dir = parent_dir.openDir(io, "payload", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer payload_dir.close(io);
+    const subdirs = try listPayloadSubdirs(arena, io, payload_dir);
+    var idx: usize = subdirs.len;
+    while (idx > 0) {
+        idx -= 1;
+        payload_dir.deleteDir(io, subdirs[idx]) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+    parent_dir.deleteDir(io, "payload") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
+fn collectPayloadPids(arena: mem.Allocator, io: Io, payload_dir: Dir) ![]const i32 {
+    const subdirs = try listPayloadSubdirs(arena, io, payload_dir);
+    var pids: std.ArrayList(i32) = .empty;
+    var index: usize = 0;
+    const total = subdirs.len + 1;
+    while (index < total) : (index += 1) {
+        const rel: Bytes = if (index == 0) "." else subdirs[index - 1];
+        const procs_path = if (eq(rel, ".")) "cgroup.procs" else try arena.print("{s}/cgroup.procs", .{rel});
+        const procfile = payload_dir.openFile(io, procs_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer procfile.close(io);
+        var reader = procfile.readerStreaming(io, &.{});
+        const data = reader.interface.allocRemaining(arena, .limited(4 * 1024 * 1024)) catch continue;
+        var lines = mem.tokenizeScalar(u8, data, '\n');
+        while (lines.next()) |raw| {
+            const pid = std.fmt.parseInt(i32, raw, 10) catch continue;
+            if (pid > 0) try pids.append(arena, pid);
+        }
+    }
+    std.debug.assert(total >= 1);
+    return pids.items;
+}
+
 fn cleanupAt(init: std.process.Init, bundle: Dir, id: Bytes, expected: ?Bytes) !void {
     if (!Runtime.validId(id)) return error.InvalidCgroup;
     const saved = try recorded(init, bundle, id);
@@ -311,7 +428,7 @@ fn cleanupAt(init: std.process.Init, bundle: Dir, id: Bytes, expected: ?Bytes) !
         try files.checkPrivate(dir);
         var buf: [512]u8 = undefined;
         if (try counter(try read(io, dir, "cgroup.events", &buf), "populated") != 0) return error.CgroupBusy;
-        dir.deleteDir(io, "payload") catch |err| if (err != error.FileNotFound) return error.CgroupBusy;
+        prunePayload(io, dir) catch return error.CgroupBusy;
         try Dir.cwd().deleteDir(io, path);
     } else |err| if (err != error.FileNotFound) return err;
     if (saved != null) try bundle.deleteFile(io, "cgroup");
@@ -354,18 +471,13 @@ pub fn show(init: std.process.Init, args: []const Bytes, top: bool) !u8 {
     const entry = try runtime.lookup(target orelse return error.Usage);
     if (!entry.active or entry.pid == null) return error.ContainerNotRunning;
     const path = try groupPath(&runtime, entry.id);
-    const dir = try Dir.cwd().openDir(io, try arena.print("{s}/payload", .{path}), .{ .follow_symlinks = false });
+    const dir = try Dir.cwd().openDir(io, try arena.print("{s}/payload", .{path}), .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    const procfile = try dir.openFile(io, "cgroup.procs", .{});
-    defer procfile.close(io);
-    var reader = procfile.readerStreaming(io, &.{});
-    const pids = try reader.interface.allocRemaining(arena, .limited(4 * 1024 * 1024));
-    var lines = mem.tokenizeScalar(u8, pids, '\n');
+    const pid_list = try collectPayloadPids(arena, io, dir);
     var found = false;
     const Process = struct { pid: i32, command: Bytes };
     var processes: std.ArrayList(Process) = .empty;
-    while (lines.next()) |raw| {
-        const pid = try std.fmt.parseInt(i32, raw, 10);
+    for (pid_list) |pid| {
         if (pid == entry.pid.?) found = true;
         if (!top) continue;
         var comm: [256]u8 = undefined;

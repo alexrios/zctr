@@ -47,6 +47,11 @@ pub const Spec = struct {
     user: Bytes = "",
     groups: []const Bytes = &.{},
     userns: enum { auto, single, private, @"keep-id" } = .auto,
+    privileged: bool = false,
+    seccomp_unconfined: bool = false,
+    cgroupns: enum { host, private } = .host,
+    sysctls: []const Bytes = &.{},
+    devices: []const Bytes = &.{},
     keep_uid: u32 = 0,
     keep_gid: u32 = 0,
     uid_count: u32 = 0,
@@ -177,6 +182,84 @@ pub fn parse(init: std.process.Init, args: []const Bytes, mode: Mode) !Options {
     return configured(init, args, mode, .{});
 }
 
+const max_sysctls: usize = 64;
+const max_devices: usize = 32;
+
+fn validateSysctl(raw: Bytes) !struct { key: Bytes, val: Bytes } {
+    std.debug.assert(max_sysctls > 0);
+    const pair = std.mem.cutScalar(u8, raw, '=') orelse return error.InvalidSysctl;
+    const key = pair[0];
+    const val = pair[1];
+    if (key.len == 0 or key.len > 128 or val.len > 256) return error.InvalidSysctl;
+    if (std.mem.findAny(u8, val, "\x00\r\n") != null) return error.InvalidSysctl;
+    if (key[0] == '.' or key[key.len - 1] == '.' or std.mem.find(u8, key, "..") != null) {
+        return error.InvalidSysctl;
+    }
+    for (key) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') {
+            return error.InvalidSysctl;
+        }
+    }
+    const allowed_prefixes = [_]Bytes{
+        "net.",
+        "fs.mqueue.",
+        "kernel.shm",
+        "kernel.sem",
+        "kernel.msg",
+    };
+    const ok = for (allowed_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, key, prefix)) break true;
+    } else false;
+    if (!ok) return error.InvalidSysctl;
+    std.debug.assert(key.len > 0);
+    return .{ .key = key, .val = val };
+}
+
+fn parseDevice(arena: std.mem.Allocator, raw: Bytes) !Bytes {
+    std.debug.assert(max_devices > 0);
+    var parts = std.mem.splitScalar(u8, raw, ':');
+    const host = parts.next() orelse return error.UnsupportedDevice;
+    const dest_raw = parts.next();
+    const perm_raw = parts.next();
+    if (parts.next() != null) return error.UnsupportedDevice;
+    const dest = if (dest_raw) |d| (if (d.len > 0) d else host) else host;
+    if (perm_raw) |perm| {
+        if (perm.len == 0 or std.mem.findNone(u8, perm, "rwm") != null) {
+            return error.UnsupportedDevice;
+        }
+    }
+    const allowed = [_]Bytes{
+        "/dev/fuse",
+        "/dev/net/tun",
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/tty",
+    };
+    const ok = for (allowed) |item| {
+        if (eq(host, item)) break true;
+    } else false;
+    if (!ok) return error.UnsupportedDevice;
+    if (!std.mem.startsWith(u8, dest, "/dev/")) return error.UnsupportedDevice;
+    files.absolute(dest) catch return error.UnsupportedDevice;
+    if (eq(dest, "/dev") or eq(dest, "/dev/pts") or eq(dest, "/dev/shm")) {
+        return error.UnsupportedDevice;
+    }
+    if (std.mem.startsWith(u8, dest, "/dev/pts/") or std.mem.startsWith(u8, dest, "/dev/shm/")) {
+        return error.UnsupportedDevice;
+    }
+    std.debug.assert(dest[0] == '/');
+    return arena.print("{s}:{s}", .{ host, dest });
+}
+
+fn putSysctl(arena: std.mem.Allocator, map: *std.StringArrayHashMapUnmanaged(Bytes), raw: Bytes) !void {
+    const kv = try validateSysctl(raw);
+    if (!map.contains(kv.key) and map.count() >= max_sysctls) return error.TooManySysctls;
+    try map.put(arena, kv.key, kv.val);
+}
+
 pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: Config) !Options {
     const arena = init.arena.allocator();
     var opt: Options = .{ .workdir = cfg.workdir, .policy = cfg.pull, .default_env = cfg.env };
@@ -195,6 +278,9 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     var caps_drop: List = .empty;
     var labels: List = .empty;
     var extra_hosts: List = .empty;
+    var sysctl_map = std.StringArrayHashMapUnmanaged(Bytes).empty;
+    var devices: List = .empty;
+    var cgroupns_explicit = false;
     while (pos < args.len) : (pos += 1) {
         const arg = args[pos];
         if (eq(arg, "--")) {
@@ -227,7 +313,29 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
         } else if (try value(args, &pos, "--user") orelse try value(args, &pos, "-u")) |v| {
             if (v.len == 0) return error.InvalidUser;
             opt.user = v;
+        } else if (eq(arg, "--privileged")) {
+            opt.spec.privileged = true;
         } else if (mode == .exec) {
+            return error.Usage;
+        } else if (try value(args, &pos, "--security-opt")) |v| {
+            if (eq(v, "seccomp=unconfined")) {
+                opt.spec.seccomp_unconfined = true;
+            } else if (!eq(v, "apparmor=unconfined") and !eq(v, "label=disable")) {
+                return error.InvalidSecurityOpt;
+            }
+        } else if (try value(args, &pos, "--cgroupns")) |v| {
+            opt.spec.cgroupns = std.meta.stringToEnum(@TypeOf(opt.spec.cgroupns), v) orelse return error.InvalidCgroupNamespace;
+            cgroupns_explicit = true;
+        } else if (try value(args, &pos, "--sysctl")) |v| {
+            try putSysctl(arena, &sysctl_map, v);
+        } else if (try value(args, &pos, "--device")) |v| {
+            if (devices.items.len >= max_devices) return error.TooManyDevices;
+            try devices.append(arena, try parseDevice(arena, v));
+        } else if (eq(arg, "--init=false")) {
+            continue;
+        } else if (eq(arg, "--init") or eq(arg, "--init=true")) {
+            return error.InitUnsupported;
+        } else if (std.mem.startsWith(u8, arg, "--init=")) {
             return error.Usage;
         } else if (try opt.spec.limits.parse(arena, args, &pos)) {
             continue;
@@ -271,7 +379,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             opt.stop_signal = try signal(v);
         } else if (try value(args, &pos, "--stop-timeout")) |v| {
             opt.spec.stop_timeout = std.fmt.parseInt(u16, v, 10) catch return error.InvalidStopTimeout;
-        } else if (try value(args, &pos, "--network")) |v| {
+        } else if (try value(args, &pos, "--network") orelse try value(args, &pos, "--net")) |v| {
             if (eq(v, "pasta") or eq(v, "none") or eq(v, "host")) {
                 if (endpoints.items.len > 0 or network != null) return error.IncompatibleNetworkMode;
                 network = v;
@@ -326,6 +434,17 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
         if (!opt.detached and mode == .run) return error.LogOptionsRequireDetach;
         try config.validate();
     }
+    if (opt.spec.privileged) {
+        if (opt.spec.userns == .single) return error.PrivilegedRequiresPrivateUserns;
+        if (opt.spec.userns == .auto) opt.spec.userns = .private;
+        if (!cgroupns_explicit) opt.spec.cgroupns = .private;
+    }
+    const sysctl_out = try arena.alloc(Bytes, sysctl_map.count());
+    for (sysctl_map.keys(), sysctl_map.values(), sysctl_out) |k, v, *slot| {
+        slot.* = try arena.print("{s}={s}", .{ k, v });
+    }
+    opt.spec.sysctls = sysctl_out;
+    opt.spec.devices = devices.items;
     opt.target = args[pos];
     opt.command = args[pos + 1 ..];
     opt.spec.groups = groups.items;
@@ -481,4 +600,27 @@ test "signal parses standard names, aliases, real-time offsets, and rejects inva
     for (invalid) |bad| {
         try std.testing.expectError(error.InvalidSignal, signal(bad));
     }
+}
+
+test "validateSysctl and parseDevice accept safe rootless values and reject unsafe ones" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const ok = try validateSysctl("net.ipv6.conf.all.forwarding=1");
+    try std.testing.expectEqualStrings("net.ipv6.conf.all.forwarding", ok.key);
+    try std.testing.expectEqualStrings("1", ok.val);
+    _ = try validateSysctl("fs.mqueue.msg_max=10");
+    _ = try validateSysctl("kernel.shmmax=65536");
+    _ = try validateSysctl("kernel.sem=250 32000 32 128");
+    _ = try validateSysctl("kernel.msgmnb=16384");
+    try std.testing.expectError(error.InvalidSysctl, validateSysctl("kernel.core_pattern=/tmp/x"));
+    try std.testing.expectError(error.InvalidSysctl, validateSysctl("net..bad=1"));
+    try std.testing.expectError(error.InvalidSysctl, validateSysctl("noequals"));
+
+    try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse"));
+    try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse:/dev/fuse:rwm"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/sda"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/etc/fuse"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:x"));
 }

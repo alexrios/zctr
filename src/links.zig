@@ -124,10 +124,12 @@ pub fn update(runtime: *Runtime, entry: Runtime.Entry, def: Runtime.Definition) 
     const pid = entry.pid orelse return error.ContainerStarting;
     _ = try start(runtime.init, dir, pid, def.bundle);
     // The bind mount pins this inode, so switch its contents in place.
-    const file = try dir.openFile(io, "resolv.conf", .{ .mode = .write_only, .follow_symlinks = false });
-    defer file.close(io);
-    try file.writePositionalAll(io, local_dns, 0);
-    try file.setLength(io, local_dns.len);
+    if (!def.spec.privileged or !networks.outbound(def.spec.networks)) {
+        const file = try dir.openFile(io, "resolv.conf", .{ .mode = .write_only, .follow_symlinks = false });
+        defer file.close(io);
+        try file.writePositionalAll(io, local_dns, 0);
+        try file.setLength(io, local_dns.len);
+    }
 }
 
 const State = struct {

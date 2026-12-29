@@ -188,8 +188,12 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
         if (def.spec.rootfs == null) try overlay.enter(io, arena, args[3..], storage, def.spec);
         // The supervisor supplies an existing PTY through inherited stdio.
         var spec = def.spec;
+        const console_pty: ?Bytes = if (detached and spec.tty)
+            Dir.cwd().realPathFileAlloc(io, "/proc/self/fd/1", arena) catch null
+        else
+            null;
         if (detached) spec.tty = false;
-        try oci.write(init, spec, cgroup);
+        try oci.writeConsole(init, spec, cgroup, console_pty);
         return libcrun.run(arena, .{
             .id = id,
             .bundle_path = path,
@@ -552,6 +556,7 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     spec.cwd = opt.workdir orelse spec.cwd;
     spec.tty = opt.spec.tty;
     spec.interactive = opt.spec.interactive;
+    if (opt.spec.privileged) spec.privileged = true;
     if (opt.detached and spec.tty) return error.DetachedExecTtyUnsupported;
     const dir = try runtime.dir.openDir(init.io, entry.id, .{ .follow_symlinks = false });
     defer dir.close(init.io);

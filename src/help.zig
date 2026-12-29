@@ -31,9 +31,9 @@ const commands = [_]Entry{
     cmd("run", "[OPTIONS] IMAGE [COMMAND [ARG...]]", "Create and start a container. Use --rootfs DIR COMMAND for a local root."),
     cmd("create", "[OPTIONS] IMAGE [COMMAND [ARG...]]", "Create a reusable definition without starting it."),
     cmd("start", "[-a|--attach] CONTAINER", "Start a saved definition and optionally wait in the foreground."),
-    cmd("exec", "[-itd] [-e NAME=VALUE] [--env-file FILE] [-w DIR] [--user USER] CONTAINER COMMAND [ARG...]", "Execute a command in a running container."),
+    cmd("exec", "[-itd] [--privileged] [-e NAME=VALUE] [--env-file FILE] [-w DIR] [--user USER] CONTAINER COMMAND [ARG...]", "Execute a command in a running container."),
     cmd("attach", "CONTAINER", "Connect to the main session. Use Ctrl-P Ctrl-Q to detach."),
-    cmd("ps", "[-a|--all] " ++ list, "List containers. Filter by id, name, image, label or status. Sort by these fields or created."),
+    cmd("ps", "[-a|--all] [-q|--json|--format FORMAT] [--filter KEY=VALUE] [--sort FIELD]", "List containers. Filter by id, name, image, label or status. Sort by these fields or created."),
     cmd("inspect", "CONTAINER", "Print a container definition and current state as JSON without environment values."),
     cmd("rename", "CONTAINER NAME", "Change the container name."),
     cmd("logs", "[-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--stream STREAM] [--json] CONTAINER", "Read captured output. Times may be UTC, Unix timestamps or relative durations."),
@@ -72,7 +72,8 @@ const commands = [_]Entry{
     cmd("gc", "[--dry-run]", "Collect unreferenced layers and blobs."),
     cmd("build", "-t IMAGE [-f FILE] [--format oci|docker] [--platform PLATFORM] [--build-arg NAME[=VALUE]] [--secret SPEC] [--ssh SPEC] [--cache-from SPEC] [--cache-to SPEC] [--target STAGE] [--no-cache] [--pull[=POLICY]] [--network none|pasta] [-q] CONTEXT", "Build an OCI or Docker image from a local Containerfile or Dockerfile."),
     cmd("events", "[--container NAME] [--since TIME] [--until TIME] [--json]", "Read the local event history."),
-    cmd("version", "[--json]", "Show the release, target, Zig version and build mode."),
+    cmd("version", "[--json|--short]", "Show the release, target, Zig version and build mode."),
+    cmd("info", "[--json] [-f|--format FORMAT]", "Show host capabilities, dependencies and storage paths."),
     group("container", "Manage container definitions and processes.", &.{
         alias("run", "run"),       alias("create", "create"),   alias("start", "start"),     alias("ls", "ps"),
         alias("exec", "exec"),     alias("attach", "attach"),   alias("inspect", "inspect"), alias("rename", "rename"),
@@ -126,7 +127,7 @@ const commands = [_]Entry{
         cmd("run", "CONTAINER", "Run a configured probe. A failing probe returns 1."),
     }),
     group("system", "Inspect the local engine and clean up storage.", &.{
-        cmd("info", "[--json]", "Show host capabilities, dependencies and storage paths."),
+        cmd("info", "[--json] [-f|--format FORMAT]", "Show host capabilities, dependencies and storage paths."),
         cmd("df", "[--json]", "Measure space used in the engine directories."),
         cmd("prune", "[--dry-run|--volumes]", "Collect unreachable images and optionally unreferenced volumes."),
     }),
@@ -182,6 +183,9 @@ const runtime =
     \\  --network pasta|none|host|NAME, --network-alias NAME
     \\  --add-host HOST:IP, --host-gateway
     \\  -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
+    \\  --privileged, --security-opt OPT    Run rootless system container (userns=private)
+    \\  --cgroupns private|host, --init=false Configure cgroup namespace and init flag
+    \\  --sysctl KEY=VALUE, --device PATH   Set namespaced sysctl or bind safe device
     \\  --read-only, --tmpfs PATH[:OPTIONS], --shm-size SIZE, --cap-add CAP, --cap-drop CAP
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro], --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]
     \\  --memory SIZE, --memory-swap SIZE, --cpus COUNT, --cpu-shares SHARES

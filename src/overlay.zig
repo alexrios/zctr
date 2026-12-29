@@ -90,6 +90,13 @@ pub fn enter(io: Io, arena: std.mem.Allocator, args: []const []const u8, storage
         const mount = try root.openDir(io, name, .{ .follow_symlinks = false });
         mount.close(io);
     }
+    if (spec.privileged) {
+        root.createDir(io, "sys", .fromMode(0o755)) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+        };
+        const sys_mount = try root.openDir(io, "sys", .{ .follow_symlinks = false });
+        sys_mount.close(io);
+    }
 }
 
 // Older kernels can accept userxattr yet expose whiteouts as empty files.
