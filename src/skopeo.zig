@@ -214,8 +214,10 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
     var cert_chain_file: ?Bytes = null;
     var ca_roots_file: ?Bytes = null;
     var cert_identity: ?Bytes = null;
+    var cert_identity_prefix: ?Bytes = null;
     var cert_oidc_issuer: ?Bytes = null;
     var gpg_key: ?Bytes = null;
+    var gpg_homedir: ?Bytes = null;
     var gpg_keyring: ?Bytes = null;
     var gpg_id: ?Bytes = null;
     var target: ?Bytes = null;
@@ -237,10 +239,14 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
             ca_roots_file = v;
         } else if (try Options.value(args, &i, "--cert-identity")) |v| {
             cert_identity = v;
+        } else if (try Options.value(args, &i, "--cert-identity-prefix")) |v| {
+            cert_identity_prefix = v;
         } else if (try Options.value(args, &i, "--cert-oidc-issuer")) |v| {
             cert_oidc_issuer = v;
         } else if (try Options.value(args, &i, "--gpg-key")) |v| {
             gpg_key = v;
+        } else if (try Options.value(args, &i, "--gpg-homedir")) |v| {
+            gpg_homedir = v;
         } else if (try Options.value(args, &i, "--gpg-keyring")) |v| {
             gpg_keyring = v;
         } else if (try Options.value(args, &i, "--gpg-id")) |v| {
@@ -264,16 +270,30 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
     if (signing) {
         if (mem.startsWith(u8, ref.selector, "sha256:")) return error.TagRequired;
         const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(ref.host), ref.repository, ref.selector });
-        if (fulcio_url) |furl| {
+        const env_tok = if (init.environ_map.get("SIGSTORE_ID_TOKEN")) |v| mem.trim(u8, v, " \t\r\n") else "";
+        if (key_path != null and cert_file != null) {
+            if (fulcio_url != null or gpg_key != null) return error.Usage;
+            const pem = try files.readRegular(init, .cwd(), key_path.?, 65536);
+            const kp = try trust.parsePrivateKey(arena, pem);
+            const cert_pem = try files.readRegular(init, .cwd(), cert_file.?, 256 * 1024);
+            const chain_pem = if (cert_chain_file) |ccf| try files.readRegular(init, .cwd(), ccf, 512 * 1024) else "";
+            const att_digest = try trust.publishCertAttachment(init, &client, kp, cert_pem, chain_pem, claimed, digest);
+            return files.stdout(init, "{s}\n", .{att_digest});
+        }
+        if (fulcio_url != null or oidc_token != null or oidc_token_file != null or (key_path == null and gpg_key == null and env_tok.len > 0)) {
+            const furl = fulcio_url orelse "https://fulcio.sigstore.dev";
             const tok = if (oidc_token) |t| t else if (oidc_token_file) |tf|
                 mem.trim(u8, try files.readRegular(init, .cwd(), tf, 65536), " \t\r\n")
+            else if (env_tok.len > 0)
+                env_tok
             else
                 return error.MissingOidcToken;
+            if (tok.len == 0) return error.MissingOidcToken;
             const att_digest = try trust.publishKeylessAttachment(init, &client, furl, tok, claimed, digest);
             return files.stdout(init, "{s}\n", .{att_digest});
         }
         if (gpg_key) |gk| {
-            const att_digest = try trust.publishGpgAttachment(init, &client, gk, claimed, digest);
+            const att_digest = try trust.publishGpgAttachment(init, &client, gk, gpg_homedir, claimed, digest);
             return files.stdout(init, "{s}\n", .{att_digest});
         }
         const key_file = key_path orelse return error.Usage;
@@ -282,11 +302,19 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
         const att_digest = try trust.publishAttachment(&client, kp, claimed, digest);
         return files.stdout(init, "{s}\n", .{att_digest});
     }
-    if (cert_identity != null or cert_oidc_issuer != null or cert_file != null) {
-        if (cert_file == null and (cert_identity == null or cert_oidc_issuer == null)) return error.Usage;
+    if (cert_identity != null and cert_identity_prefix != null) return error.Usage;
+    const want_id: ?@import("trust_x509.zig").Identity = if (cert_identity) |ci| blk: {
+        if (ci.len == 0) return error.Usage;
+        break :blk .{ .exact = ci };
+    } else if (cert_identity_prefix) |cp| blk: {
+        if (cp.len == 0) return error.Usage;
+        break :blk .{ .prefix = cp };
+    } else null;
+    if (want_id != null or cert_oidc_issuer != null or cert_file != null) {
+        if (cert_file == null and (want_id == null or cert_oidc_issuer == null)) return error.Usage;
         const cert_pem = if (cert_file) |cf| try files.readRegular(init, .cwd(), cf, 256 * 1024) else null;
         const chain_pem = if (cert_chain_file) |ccf| try files.readRegular(init, .cwd(), ccf, 512 * 1024) else null;
-        try trust.verifyFulcioAttachment(init, &client, digest, cert_pem, chain_pem, ca_roots_file, cert_identity, cert_oidc_issuer, .{}, ref);
+        try trust.verifyFulcioAttachment(init, &client, digest, cert_pem, chain_pem, ca_roots_file, null, want_id, cert_oidc_issuer, .{}, ref);
         return files.stdout(init, "{s}\n", .{digest});
     }
     if (gpg_keyring) |kr| {
@@ -307,6 +335,7 @@ const CopyOptions = struct {
     platform: ?image.Platform = null,
     sign_key: ?Bytes = null,
     sign_by: ?Bytes = null,
+    gpg_homedir: ?Bytes = null,
     remove_signatures: bool = false,
     policy: ?Bytes = null,
 };
@@ -338,6 +367,8 @@ pub fn copyCmd(init: std.process.Init, args: []const Bytes) !u8 {
             opt.sign_key = v;
         } else if (try Options.value(args, &i, "--sign-by")) |v| {
             opt.sign_by = v;
+        } else if (try Options.value(args, &i, "--gpg-homedir")) |v| {
+            opt.gpg_homedir = v;
         } else if (try Options.value(args, &i, "--policy")) |v| {
             opt.policy = v;
         } else if (!mem.startsWith(u8, a, "-") and src_raw == null) {
@@ -606,7 +637,7 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
                 var client = registry.Client.init(init, dst_ref, cfg);
                 defer client.http.deinit();
                 const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(dst_ref.host), dst_ref.repository, dst_ref.selector });
-                _ = try trust.publishGpgAttachment(init, &client, gpg_id, claimed, digest);
+                _ = try trust.publishGpgAttachment(init, &client, gpg_id, opt.gpg_homedir, claimed, digest);
             } else if (opt.sign_key) |key_file| {
                 if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
                 const pem = try files.readRegular(init, .cwd(), key_file, 65536);
@@ -945,6 +976,8 @@ pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
             opt.sign_key = v;
         } else if (try Options.value(args, &i, "--sign-by")) |v| {
             opt.sign_by = v;
+        } else if (try Options.value(args, &i, "--gpg-homedir")) |v| {
+            opt.gpg_homedir = v;
         } else if (try Options.value(args, &i, "--policy")) |v| {
             opt.policy = v;
         } else if (!mem.startsWith(u8, a, "-") and src_arg == null) {

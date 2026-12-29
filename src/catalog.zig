@@ -13,7 +13,8 @@ const Bytes = []const u8;
 
 const Listing = @import("listing.zig");
 
-pub const Action = union(enum) { images: Listing, rmi: Bytes, gc: bool };
+pub const Rmi = struct { names: []const Bytes, force: bool = false };
+pub const Action = union(enum) { images: Listing, rmi: Rmi, gc: bool };
 
 pub fn run(init: std.process.Init, action: Action) !u8 {
     var output = Io.Writer.Allocating.init(init.arena.allocator());
@@ -34,9 +35,16 @@ pub fn execute(init: std.process.Init, action: Action, out: *Io.Writer) !void {
             if (view.format == .table) try out.writeAll("REFERENCE\tDIGEST\tLAYERS\tSTORED BYTES\n");
             if (cache) |*store| try list(store, out, view) else if (view.format == .json) try out.writeAll("[]\n");
         },
-        .rmi => |name| {
-            if (cache) |*store| try remove(store, name) else return error.ImageNotCached;
-            try out.print("Removed reference {s}\n", .{name});
+        .rmi => |req| {
+            const store = if (cache) |*s| s else return error.ImageNotCached;
+            for (req.names) |name| {
+                if (req.force and mem.startsWith(u8, name, "sha256:")) {
+                    try removeDigestAll(store, name, out);
+                } else {
+                    try remove(store, name);
+                    try out.print("Removed reference {s}\n", .{name});
+                }
+            }
         },
         .gc => |dry_run| {
             const result = if (cache) |*store| try collect(store, dry_run, out) else Summary{};
@@ -260,6 +268,29 @@ fn removalKey(store: *Store, input: Bytes) !Bytes {
     const ref = try Reference.parse(store.arena, input);
     const hash = Content.hash(try ref.canonical(store.arena));
     return store.arena.dupe(u8, hash[7..]);
+}
+
+fn removeDigestAll(store: *Store, digest: Bytes, out: *Io.Writer) !void {
+    const io = store.io;
+    try Content.validate(digest);
+    const refs = try subdir(io, store.dir, "refs") orelse return error.ImageNotCached;
+    defer refs.close(io);
+    const names = try subdir(io, store.dir, "names");
+    defer if (names) |dir| dir.close(io);
+    var matched: usize = 0;
+    for (try records(store, .exclusive)) |rec| {
+        if (!mem.eql(u8, digest, rec.digest)) continue;
+        refs.deleteFile(io, rec.key) catch |err| {
+            if (err != error.FileNotFound) return err;
+            continue;
+        };
+        if (names) |dir| dir.deleteFile(io, rec.key) catch |err| {
+            if (err != error.FileNotFound) return err;
+        };
+        matched += 1;
+        try out.print("Removed reference {s}\n", .{rec.name});
+    }
+    if (matched == 0) return error.ImageNotCached;
 }
 
 fn remove(store: *Store, input: Bytes) !void {

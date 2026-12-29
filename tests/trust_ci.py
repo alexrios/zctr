@@ -259,6 +259,15 @@ def exercise(root):
         jwt = make_fake_jwt()
         z(env, "image", "sign", "--fulcio-url", furl, "--oidc-token", jwt, f"docker://{keyless_ref}")
         z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity", CERT_ID, "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{keyless_ref}")
+        z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity-prefix", "https://github.com/alexrios/zctr/", "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{keyless_ref}")
+        z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity-prefix", "https://github.com/other/", "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{keyless_ref}", status=125)
+        # SIGSTORE_ID_TOKEN env fallback
+        env_tok = dict(env, SIGSTORE_ID_TOKEN=jwt)
+        env_tok_ref = f"{host}/ci/keyless-env:v1"
+        z(env, "tag", base_tag, env_tok_ref)
+        z(env, "push", env_tok_ref)
+        z(env_tok, "image", "sign", "--fulcio-url", furl, f"docker://{env_tok_ref}")
+        z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity", CERT_ID, "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{env_tok_ref}")
         # Negative: wrong identity, wrong issuer, wrong CA
         z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity", "https://evil.example/id", "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{keyless_ref}", status=125)
         z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity", CERT_ID, "--cert-oidc-issuer", "https://evil.example", f"docker://{keyless_ref}", status=125)
@@ -274,6 +283,45 @@ def exercise(root):
         cd1.mkdir(mode=0o700, parents=True, exist_ok=True)
         (cd1 / "registries.json").write_text(json.dumps([{"host": host, "http": True}]))
         z(cold1, "pull", "--policy", str(pol_fulcio), keyless_ref)
+
+        # Inline base64 caData + subjectURIPrefix in policy.json
+        ca_b64 = base64.b64encode(ca_crt.read_bytes()).decode()
+        pol_prefix = root / "pol-fulcio-prefix.json"
+        pol_prefix.write_text(json.dumps({
+            "default": [{"type": "reject"}],
+            "transports": {"docker": {host: [{"type": "sigstoreSigned", "fulcio": {"caData": ca_b64, "oidcIssuer": OIDC_ISSUER, "subjectURIPrefix": "https://github.com/alexrios/"}}]}},
+        }))
+        cold1b = make_env(root, "cold-fulcio-prefix")
+        cd1b = Path(cold1b["XDG_CONFIG_HOME"]) / "zctr"
+        cd1b.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (cd1b / "registries.json").write_text(json.dumps([{"host": host, "http": True}]))
+        z(cold1b, "pull", "--policy", str(pol_prefix), keyless_ref)
+
+        # Static X.509 certificate signing (--key KEY --cert CERT)
+        key_prefix = root / "static-sig"
+        z(env, "image", "keygen", "-o", str(key_prefix))
+        static_ref = f"{host}/ci/static-x509:v1"
+        z(env, "tag", base_tag, static_ref)
+        z(env, "push", static_ref)
+        static_csr = root / "static.csr"
+        static_ext = root / "static.ext"
+        static_crt = root / "static.crt"
+        dummy_k = root / "dummy.key"
+        subprocess.run([
+            "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-subj", "/CN=static-leaf", "-keyout", str(dummy_k), "-out", str(static_csr),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        static_ext.write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            f"subjectAltName=URI:{CERT_ID}\n1.3.6.1.4.1.57264.1.8=ASN1:UTF8String:{OIDC_ISSUER}\n"
+        )
+        subprocess.run([
+            "openssl", "x509", "-req", "-in", str(static_csr), "-force_pubkey", f"{key_prefix}.pub",
+            "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+            "-days", "1", "-extfile", str(static_ext), "-out", str(static_crt),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        z(env, "image", "sign", "--key", f"{key_prefix}.key", "--cert", str(static_crt), "--cert-chain", str(ca_crt), f"docker://{static_ref}")
+        z(env, "image", "verify", "--ca-roots", str(ca_crt), "--cert-identity", CERT_ID, "--cert-oidc-issuer", OIDC_ISSUER, f"docker://{static_ref}")
 
         # 2. GPG signing & isolated-keyring verification
         if shutil.which("gpg"):
@@ -310,6 +358,11 @@ def exercise(root):
             z(gpg_env, "copy", "--sign-by", fpr, base_tag, f"docker://{gpg_ref}")
             z(env, "image", "verify", "--gpg-keyring", str(pub_asc), "--gpg-id", fpr, f"docker://{gpg_ref}")
             z(env, "image", "verify", "--gpg-keyring", str(other_asc), f"docker://{gpg_ref}", status=125)
+            gpg_hd_ref = f"{host}/ci/gpg-hd:v1"
+            z(env, "tag", base_tag, gpg_hd_ref)
+            z(env, "push", gpg_hd_ref)
+            z(env, "image", "sign", "--gpg-key", fpr, "--gpg-homedir", str(gnupg), f"docker://{gpg_hd_ref}")
+            z(env, "image", "verify", "--gpg-keyring", str(pub_asc), "--gpg-id", fpr[-16:].lower(), f"docker://{gpg_hd_ref}")
 
             pol_gpg = root / "pol-gpg.json"
             pol_gpg.write_text(json.dumps({
@@ -325,6 +378,8 @@ def exercise(root):
         # 3. docker CLI compatibility shim via argv[0] symlink & generate docker-shim
         shim_path = root / "docker"
         shim_path.symlink_to(binary)
+        short_v, _ = z(env, "-v", exe=str(shim_path))
+        assert short_v.startswith("zctr "), short_v
         ver_json, _ = z(env, "version", "--format", "{{json .}}", exe=str(shim_path))
         assert json.loads(ver_json)["os"] == "linux", ver_json
         info_json, _ = z(env, "info", "--format", "{{json .}}", exe=str(shim_path))
@@ -335,7 +390,14 @@ def exercise(root):
         ctx = root / "ctx"
         ctx.mkdir()
         (ctx / "Dockerfile").write_text(f"FROM {base_tag}\nLABEL via=shim\n")
+        z(env, "build", "--load", "--progress=plain", "--pull=false", "--network=none", "-t", "local/shim-plain:v1", str(ctx), exe=str(shim_path))
         z(env, "buildx", "build", "--load", "--progress=plain", "--network=none", "-t", "local/shim-built:v1", str(ctx), exe=str(shim_path))
+        z(env, "rmi", "-f", "local/shim-plain:v1", "local/shim-built:v1", exe=str(shim_path))
+        # rmi -f with digest removes multiple tags pointing to the same digest
+        z(env, "tag", base_tag, "local/dup-a:v1")
+        z(env, "tag", base_tag, "local/dup-b:v1")
+        dup_dig = json.loads(z(env, "image", "inspect", base_tag)[0])["digest"]
+        z(env, "rmi", "-f", dup_dig, exe=str(shim_path))
         gen_shim, _ = z(env, "generate", "docker-shim")
         assert gen_shim.startswith("#!/bin/sh") and "docker" in gen_shim, gen_shim
     finally:

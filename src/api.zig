@@ -354,7 +354,12 @@ fn routeImage(srv: *ops.Server, arena: mem.Allocator, fd: linux.fd_t, req: http.
         return http.send(arena, fd, 201, "application/json", "", false);
     }
     if (eq(req.method, "DELETE")) {
-        const res = try ops.runCli(arena, srv.init.io, srv.exe, &.{ "--diagnostics=json", "rmi", rest });
+        const force = if (try req.param(arena, "force")) |f| (eq(f, "1") or eq(f, "true")) else false;
+        const argv: []const Bytes = if (force)
+            &.{ "--diagnostics=json", "rmi", "-f", "--", rest }
+        else
+            &.{ "--diagnostics=json", "rmi", "--", rest };
+        const res = try ops.runCli(arena, srv.init.io, srv.exe, argv);
         if (res.code != 0) return ops.sendCliErr(arena, fd, res.stderr);
         return http.sendJson(arena, fd, 200, &[_]struct { Deleted: Bytes }{.{ .Deleted = rest }});
     }

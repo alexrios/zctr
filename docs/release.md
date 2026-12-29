@@ -32,8 +32,9 @@ separate.
   pushing (`mise run ci:run` sandboxed `ci.yml`, `mise run ci:run:full`
   unsandboxed `ci.yml`, or `mise run ci:run:runtime` unsandboxed `runtime.yml`),
   then check Linux CI on x86_64 and aarch64.
-  `.github/workflows/ci.yml` enables unprivileged user namespaces and
-  `/dev/net/tun` on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
+  `.github/workflows/ci.yml` enables unprivileged user namespaces,
+  `/dev/net/tun` and a delegated cgroup v2 subtree (`cpu`, `cpuset`, `io`,
+  `memory`, `pids`) on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
   `ubuntu-24.04-arm` (`aarch64`) runners to execute all 51 `zig build test`
   steps (failing loudly if prerequisites are unavailable on hosted runners).
   Inspect skipped steps and record each host limitation.
@@ -109,8 +110,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.7.0
-  git push origin v0.7.0
+  git tag v0.7.1
+  git push origin v0.7.1
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published

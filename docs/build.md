@@ -168,9 +168,10 @@ zctr builder config --env MODE=prod --workingdir / --cmd '["/bin/busybox","cat",
 zctr commit --format oci --squash --rm "$cid" local/app:amd64
 ```
 
-Limits relative to Buildah: cross-architecture `RUN` via user-mode QEMU,
-remote HTTP/Git `ADD` URLs and automatic tar unpacking in `ADD` are
-intentionally unsupported. Newly auto-created parent directories in
+Limits relative to Buildah: cross-architecture `RUN` (which requires host
+kernel `binfmt_misc` registration; `FROM --platform`, `COPY --link` and
+`manifest` work natively without emulation), remote HTTP/Git `ADD` URLs and
+automatic tar unpacking in `ADD` are intentionally unsupported. Newly auto-created parent directories in
 `COPY --chown` remain root-owned (`0:0`), matching BuildKit/Dockerfile
 behavior unless created beforehand. `RUN --mount` flags are currently
 supported in `zctr build` (`Containerfile`/`Dockerfile`), not `zctr builder run`.

@@ -72,6 +72,26 @@ def exercise(root):
     core = str(min(os.sched_getaffinity(0)))
     cg_rel = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[-1]
     cg_parent = Path("/sys/fs/cgroup" + cg_rel).parent
+    if info["cgroup_delegated"]:
+        ctrls = set((cg_parent / "cgroup.subtree_control").read_text().split())
+        lim_args = []
+        if "memory" in ctrls:
+            lim_args.extend(["--memory=32m"])
+        if "cpu" in ctrls:
+            lim_args.extend(["--cpus=0.5"])
+        if "pids" in ctrls:
+            lim_args.extend(["--pids-limit=64"])
+        if lim_args:
+            lcid = start(*lim_args, "ops", bb, "sleep", "30")
+            lpid = inspect(lcid)["pid"]
+            lleaf = Path("/sys/fs/cgroup" + Path(f"/proc/{lpid}/cgroup").read_text().strip().split("::", 1)[1])
+            if "memory" in ctrls:
+                assert (lleaf / "memory.max").read_text().strip() == str(32 * 1024 * 1024)
+            if "cpu" in ctrls:
+                assert (lleaf / "cpu.max").read_text().strip() == "50000 100000"
+            if "pids" in ctrls:
+                assert (lleaf / "pids.max").read_text().strip() == "64"
+            remove(lcid)
     has_cpuset = info["cgroup_delegated"] and "cpuset" in (cg_parent / "cgroup.subtree_control").read_text().split()
     if has_cpuset:
         node = (cg_parent / "cpuset.mems.effective").read_text().strip().split(",")[0].split("-")[0]

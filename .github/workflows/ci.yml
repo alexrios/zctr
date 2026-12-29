@@ -35,12 +35,22 @@ jobs:
       - run: mise run test-unit
       - name: Build both targets and exercise the native package
         run: mise run test-release
-      - name: Enable rootless user namespaces on GitHub-hosted Ubuntu 24.04
+      - name: Enable rootless user namespaces and cgroup v2 delegation on GitHub-hosted Ubuntu 24.04
         if: runner.environment == 'github-hosted'
         run: |
           if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
             sudo chmod 0666 /dev/net/tun
+            sudo mkdir -p /sys/fs/cgroup/zctr-ci/shell
+            for c in cpu cpuset io memory pids; do
+              if grep -qw "$c" /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+                echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null || true
+              fi
+              if grep -qw "$c" /sys/fs/cgroup/zctr-ci/cgroup.controllers 2>/dev/null; then
+                echo "+$c" | sudo tee /sys/fs/cgroup/zctr-ci/cgroup.subtree_control >/dev/null || true
+              fi
+            done
+            sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/zctr-ci
             if ! apt-cache show busybox-static passt >/dev/null 2>&1; then
               sudo apt-get update
             fi
@@ -49,6 +59,10 @@ jobs:
         id: kernel
         run: |
           if unshare --user --map-root-user --mount --net true && test -w /dev/net/tun; then
+            if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ ! -w /sys/fs/cgroup/zctr-ci/cgroup.subtree_control ]; then
+              echo "::error::GitHub-hosted runner lacks delegated /sys/fs/cgroup/zctr-ci/cgroup.subtree_control"
+              exit 1
+            fi
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             echo "::error::GitHub-hosted runner lacks user, mount and network namespaces or a writable /dev/net/tun"
@@ -71,5 +85,8 @@ jobs:
           if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
             XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/xdg-run.XXXXXXXX")
             export XDG_RUNTIME_DIR
+          fi
+          if [ -w /sys/fs/cgroup/zctr-ci/shell/cgroup.procs ]; then
+            echo "$$" > /sys/fs/cgroup/zctr-ci/shell/cgroup.procs
           fi
           setpriv --no-new-privs mise run test
