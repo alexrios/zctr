@@ -129,7 +129,9 @@ for example through administrator-configured lingering
 pre-login activation, fresh `/run/user/$UID` creation by `systemd-logind`
 and OverlayFS recovery across a power cycle requires a physical host
 reboot. An `unless-stopped` unit skips a container previously stopped
-through the CLI. Use `zctr start` to resume it.
+through the CLI. Use `zctr start` to resume it. For on-demand Docker Engine
+API access via systemd socket activation, use `zctr generate systemd-socket`
+(see [Engine API](api.md#systemd-socket-activation)).
 
 ## History and storage
 

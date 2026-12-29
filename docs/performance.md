@@ -147,3 +147,20 @@ same workstation, total PSS fell from `49.91` to `19.34 MiB` across 50
 idle containers and from `2.835` to `1.991 MiB` for a single idle
 container after dropping startup text pages and skipping unnamed scan
 lookups on `create`.
+
+## On-demand Docker API vs Docker 29.8.1
+
+Measured on local Linux 7.1.5 x86_64 (`ReleaseSafe`, 15 warm samples,
+`python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 1 --samples 15`,
+raw data in [results.json](../benchmarks/case-1-docker-api/results.json))
+against the local `dockerd 29.8.1` daemon. Idle `zctr api serve` RSS measured
+after warm checks was `2,364 KiB`. The `run --rm` row compares the native
+`zctr` CLI directly (with `--pull=never --userns=single`) against `docker run`
+using an imported BusyBox image.
+
+| Operation | `zctr` median (ms) | `docker 29.8.1` median (ms) | Ratio |
+| --- | ---: | ---: | ---: |
+| `GET /_ping` | 0.072 | 0.146 | 2.03× faster |
+| `GET /version` | 0.063 | 10.349 | 164.27× faster |
+| `docker -H ... version` | 28.015 | 51.857 | 1.85× faster |
+| CLI `run --rm --network=none /bin/busybox true` | 40.143 | 180.448 | 4.50× faster |

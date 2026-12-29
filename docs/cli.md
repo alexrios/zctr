@@ -12,6 +12,7 @@ the image, root filesystem or exec target. Later arguments, including
 | --- | --- |
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
 | [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` (`--version`) |
+| [Engine API](api.md) | `api serve`, `generate systemd-socket` |
 | [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
@@ -107,13 +108,15 @@ Use `--json` (or `--format=json` on `ps`, `images` and `volume ls`) for a
 JSON array and `-q` (`--quiet`) for IDs, image digests or names (`-aq` or
 `-qa` combines `--all` and `--quiet` on `ps`). Repeat `-f` or `--filter`
 (up to 32 filters) to require all matches. Names and image references use
-case-sensitive substring matching. IDs and digests use prefixes. Other
-values use exact matches. Sorts are ascending by default; prefix a field
+case-sensitive substring matching. IDs and digests use prefixes.
+`label=KEY` matches label presence and `label=KEY=VALUE` matches exact pairs
+(set with `-l` / `--label` on `run` and `create`; bare `KEY` stores `""`).
+Other values use exact matches. Sorts are ascending by default; prefix a field
 with `-` to reverse it. `network ls` accepts `-q` and `--json`.
 
 | List | Filters | Sort fields |
 | --- | --- | --- |
-| `ps` | `id`, `name`, `image`, `status` | `id`, `name`, `image`, `status`, `created` |
+| `ps` | `id`, `name`, `image`, `label`, `status` | `id`, `name`, `image`, `status`, `created` |
 | `images` | `name`, `digest` | `name`, `digest`, `size`, `layers` |
 | `volume ls` | `name`, `dangling=true` or `false` | `name`, `references` |
 

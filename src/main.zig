@@ -49,6 +49,7 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
     if (cli.quiet) try init.environ_map.put("ZCTR_QUIET", "1");
     if (eq(cmd, "completion")) return help.completion(init, params);
     if (eq(cmd, "version") or eq(cmd, "system") or eq(cmd, "generate") or eq(cmd, "__unit")) return @import("system.zig").run(init, cmd, params);
+    if (eq(cmd, "api")) return @import("api.zig").run(init, params);
     if (eq(cmd, "__health") and params.len == 1) return @import("health.zig").monitor(init, params[0]);
     if (eq(cmd, "healthcheck")) return @import("health.zig").run(init, params);
     if (eq(cmd, "events")) return @import("events.zig").run(init, params);
