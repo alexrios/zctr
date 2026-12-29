@@ -119,6 +119,30 @@ pub fn reply(self: *Server, io: Io) void {
     send(self.local, request.client, packet[0..size]);
 }
 
+const Match = struct { prefix: u8, index: u8, ipv6: bool };
+
+fn buildReply(packet: []u8, q: Query, matched: ?Match, local: bool, has_upstream: bool) usize {
+    packet[2] = 0x84 | (packet[2] & 1);
+    // RFC 4074: return NOERROR (NODATA) when the name exists for another RR family.
+    packet[3] = if (matched != null) 0 else if (local or !has_upstream) 3 else 2;
+    @memset(packet[6..12], 0);
+    var end = q.end;
+    if (matched) |m| {
+        if (q.kind == 1) {
+            packet[7] = 1;
+            packet[end..][0..12].* = .{ 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4 };
+            packet[end + 12 ..][0..4].* = .{ 10, 231, m.prefix, m.index };
+            end += 16;
+        } else if (q.kind == 28 and m.ipv6) {
+            packet[7] = 1;
+            packet[end..][0..12].* = .{ 0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 1, 0, 16 };
+            packet[end + 12 ..][0..16].* = .{ 0xfd, 0x7a, 0x63, 0x74, 0x72, 0x00, 0, m.prefix, 0, 0, 0, 0, 0, 0, 0, m.index };
+            end += 28;
+        }
+    }
+    return end;
+}
+
 pub fn serve(self: *Server, io: Io, devices: anytype) void {
     var client: Address = undefined;
     var len: linux.socklen_t = @sizeOf(Address);
@@ -127,7 +151,7 @@ pub fn serve(self: *Server, io: Io, devices: anytype) void {
     if (size > packet.len or @as([4]u8, @bitCast(client.addr))[0] != 127) return;
     var buf: [255]u8 = undefined;
     const q = question(packet[0..size], &buf) orelse return;
-    var answer: ?[4]u8 = null;
+    var matched: ?Match = null;
     var local = mem.findScalar(u8, q.name, '.') == null;
     for (devices) |dev| {
         var name = q.name;
@@ -139,21 +163,12 @@ pub fn serve(self: *Server, io: Io, devices: anytype) void {
             }
         }
         if (lookup(io, dev.dir, name) catch null) |index| {
-            answer = .{ 10, 231, dev.ep.prefix, index };
+            matched = .{ .prefix = dev.ep.prefix, .index = index, .ipv6 = dev.ep.ipv6 };
             break;
         }
     }
-    if (answer == null and !local and self.forward(io, client, packet[0..size])) return;
-    packet[2] = 0x84 | (packet[2] & 1);
-    packet[3] = if (answer != null) 0 else if (local or self.upstream < 0) 3 else 2;
-    @memset(packet[6..12], 0);
-    var end = q.end;
-    if (answer != null and q.kind == 1) {
-        packet[7] = 1;
-        packet[end..][0..12].* = .{ 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4 };
-        packet[end + 12 ..][0..4].* = answer.?;
-        end += 16;
-    }
+    if (matched == null and !local and self.forward(io, client, packet[0..size])) return;
+    const end = buildReply(&packet, q, matched, local, self.upstream >= 0);
     send(self.local, client, packet[0..end]);
 }
 
@@ -164,4 +179,24 @@ test "parse simple DNS questions and reject malformed lengths and compression" {
     packet[12] = 0xc0;
     try std.testing.expect(question(&packet, &name) == null);
     for (0..packet.len) |len| try std.testing.expect(question(packet[0..len], &name) == null);
+}
+
+test "DNS AAAA and RFC 4074 NODATA replies for dual-stack and IPv4-only networks" {
+    var name: [255]u8 = undefined;
+    var pkt: [64]u8 = @splat(0);
+    const hdr = [_]u8{ 0, 99, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', 'p', 'p', 0, 0, 28, 0, 1 };
+    @memcpy(pkt[0..hdr.len], &hdr);
+    const q = question(pkt[0..hdr.len], &name).?;
+    const n_v6 = buildReply(&pkt, q, .{ .prefix = 3, .index = 5, .ipv6 = true }, true, false);
+    try std.testing.expectEqual(hdr.len + 28, n_v6);
+    try std.testing.expectEqual(@as(u8, 0), pkt[3]); // NOERROR
+    try std.testing.expectEqual(@as(u8, 1), pkt[7]); // ANCOUNT=1
+    try std.testing.expectEqual(@as(u8, 0xfd), pkt[hdr.len + 12]);
+    try std.testing.expectEqual(@as(u8, 3), pkt[hdr.len + 19]);
+    try std.testing.expectEqual(@as(u8, 5), pkt[hdr.len + 27]);
+
+    const n_nodata = buildReply(&pkt, q, .{ .prefix = 3, .index = 5, .ipv6 = false }, true, false);
+    try std.testing.expectEqual(hdr.len, n_nodata);
+    try std.testing.expectEqual(@as(u8, 0), pkt[3]); // NOERROR (NODATA, not NXDOMAIN)
+    try std.testing.expectEqual(@as(u8, 0), pkt[7]); // ANCOUNT=0
 }

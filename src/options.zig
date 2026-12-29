@@ -74,9 +74,36 @@ pub const Spec = struct {
     caps_drop: []const Bytes = &.{},
     labels: []const Bytes = &.{},
     shm_size: ?Bytes = null,
+    extra_hosts: []const Bytes = &.{},
     build_mounts: []const @import("buildmounts.zig").Spec = &.{},
     compose_mounts: []const @import("buildmounts.zig").Spec = &.{},
 };
+
+pub fn validHostName(host: Bytes) bool {
+    if (host.len == 0 or host.len > 253) return false;
+    if (host[0] == '.' or host[0] == '-' or host[host.len - 1] == '.' or host[host.len - 1] == '-') return false;
+    for (host) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+pub fn parseAddHost(raw: Bytes) !Bytes {
+    const pair = std.mem.cutScalar(u8, raw, ':') orelse return error.InvalidAddHost;
+    if (!validHostName(pair[0]) or pair[1].len == 0) return error.InvalidAddHost;
+    if (!eq(pair[1], "host-gateway")) {
+        _ = std.Io.net.IpAddress.parse(pair[1], 0) catch return error.InvalidAddHost;
+    }
+    return raw;
+}
+
+pub fn usesHostGateway(extra_hosts: []const Bytes) bool {
+    for (extra_hosts) |entry| {
+        const pair = std.mem.cutScalar(u8, entry, ':') orelse continue;
+        if (eq(pair[1], "host-gateway")) return true;
+    }
+    return false;
+}
 
 pub fn signal(name: Bytes) !u8 {
     const short = std.mem.cutPrefix(u8, name, "SIG") orelse name;
@@ -123,6 +150,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     var caps_add: List = .empty;
     var caps_drop: List = .empty;
     var labels: List = .empty;
+    var extra_hosts: List = .empty;
     while (pos < args.len) : (pos += 1) {
         const arg = args[pos];
         if (eq(arg, "--")) {
@@ -186,6 +214,11 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             try caps_drop.append(arena, v);
         } else if (try value(args, &pos, "--label") orelse try value(args, &pos, "-l")) |v| {
             try labels.append(arena, v);
+        } else if (try value(args, &pos, "--add-host")) |v| {
+            try extra_hosts.append(arena, try parseAddHost(v));
+        } else if (eq(arg, "--host-gateway")) {
+            try extra_hosts.append(arena, "host.docker.internal:host-gateway");
+            try extra_hosts.append(arena, "host.containers.internal:host-gateway");
         } else if (try opt.health.parse(arena, args, &pos)) {
             continue;
         } else if (try value(args, &pos, "--restart")) |v| {
@@ -255,6 +288,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     opt.spec.caps_add = caps_add.items;
     opt.spec.caps_drop = caps_drop.items;
     opt.spec.labels = labels.items;
+    opt.spec.extra_hosts = extra_hosts.items;
     try opt.spec.limits.validate();
     opt.spec.ulimits = ulimits.items;
     opt.spec.mounts = mounts.items;

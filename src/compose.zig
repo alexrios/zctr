@@ -327,7 +327,7 @@ fn resources(self: *Compose) !void {
     const r = self.runtime;
     const lock = try r.guard();
     defer lock.close(r.init.io);
-    for (self.project.networks.values()) |net| try networks.projectCreate(r, net.name, self.project.owner, net.internal);
+    for (self.project.networks.values()) |net| try networks.projectCreate(r, net.name, self.project.owner, net.internal, net.ipv6);
     for (self.project.volumes.values()) |name| try volumes.projectCreate(r.init, name, self.project.owner);
 }
 

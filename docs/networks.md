@@ -17,49 +17,74 @@ zctr network rm app
 
 The default mode uses `pasta` for
 [default networking and port publishing](usage.md#networking). A named
-network adds private IPv4 connectivity and service discovery. An
-internal-only container has no `pasta` connection or published ports. A
-container attached to both an internal and an external named network keeps
-outbound `pasta` access. Stop a container before changing whether it has
+network adds private dual-stack IPv4 and ULA IPv6 connectivity plus service
+discovery. An internal-only container has no `pasta` connection or published
+ports. A container attached to both an internal and an external named network
+keeps outbound `pasta` access. Stop a container before changing whether it has
 outbound access (`StopToChangeOutboundAccess`). Explicit `host` and `none`
 modes and `--rootfs` containers cannot join a named network.
 
-- `network create [--internal] NAME` assigns one `/24` subnet from
-  `10.231.1.0/24` through `10.231.254.0/24` (up to **254** named networks,
-  `NetworkLimit`). Avoid overlapping host routes. Each network supports up to
-  **253** container endpoints (`.2` through `.254`, `NetworkFull`).
+- `network create [--internal] [--ipv6[=true|false]] NAME` assigns one `/24`
+  IPv4 subnet from `10.231.1.0/24` through `10.231.254.0/24` and, by default
+  (`--ipv6=true`; note Compose `enable_ipv6` defaults to `false`), a matching
+  ULA IPv6 `/64` subnet `fd7a:6374:7200:<prefix>::/64` (lowercase unpadded hex
+  `<prefix>`, up to **254** named networks, `NetworkLimit`). Pass
+  `--ipv6=false` for an IPv4-only network. Avoid overlapping host routes. Each
+  network supports up to **253** container endpoints (`.2` through `.254`,
+  `NetworkFull`).
 - Repeat `--network NAME` up to **eight** times per container (`NetworkLimit`).
   Each `--network` accepts up to **16** `--network-alias` names
   (`InvalidNetworkAlias`). `network connect [--alias NAME] NETWORK CONTAINER`
   (up to 16 `--alias` flags) and `network disconnect NETWORK CONTAINER` update
   the saved definition and, when running, hot-update the namespace helper if
   the kernel permits `setns` via `pidfd`.
-- `network ls [-q|--json]` (also honoring global `-q|--quiet`) lists named
-  networks. `network inspect NAME` shows member IDs, names, aliases, IPv4
-  addresses and active state as JSON. Stopped containers keep their address
-  reservations; `network rm NAME` (`NetworkInUse`) and `network prune` skip
-  networks with saved or running members.
-- The local UDP resolver on `127.0.0.11:53` answers `A` queries
-  (case-insensitive) for active container/Compose service names, network
-  aliases, **32-character full container IDs** and **12-character short IDs**.
+- `network ls [-q|--json]` (also honoring global `-q|--quiet`, except combined
+  with `--json`) lists named networks; both `network ls --json` and
+  `network inspect NAME` show `ipv6`, `ipv6_subnet` (or `null`), and member
+  IDs, names, aliases, IPv4/IPv6 addresses and active state as JSON. Stopped
+  containers keep their address reservations; `network rm NAME` (`NetworkInUse`)
+  and `network prune` skip networks with saved or running members.
+- The local UDP resolver on `127.0.0.11:53` answers `A` and (when IPv6 is
+  enabled) `AAAA` queries (case-insensitive) for active container/Compose
+  service names, network aliases, **32-character full container IDs** and
+  **12-character short IDs**. Queries for a known name whose requested record
+  family is absent (for example `AAAA` on an `--ipv6=false` network) return
+  RFC 4074 `NOERROR` with zero answers (`NODATA`) instead of `NXDOMAIN`.
   Query `name.network` to disambiguate across multiple networks. Qualified
   external queries are forwarded to `pasta` (`169.254.1.1:53`) when outbound
   access is enabled; internal-only networks return `NXDOMAIN`. Internal DNS
-  supports UDP `A` queries only (no TCP or `SRV` records), and outbound IPv6
-  through `pasta` is independent of the IPv4-only peer links.
+  supports UDP `A`/`AAAA` queries only (no TCP or `SRV` records).
+
+## Host gateway and `/etc/hosts`
+
+By default, `pasta` runs with `--no-map-gw`, preventing containers from
+reaching host loopback services through the default gateway IP. Pass
+`--add-host HOST:IP` (repeatable; `IP` may be an IPv4/IPv6 literal or
+`host-gateway`) or `--host-gateway` (maps both `host.docker.internal` and
+`host.containers.internal` to `host-gateway`) to opt in. Only when
+`host-gateway` is requested does `zctr` omit `--no-map-gw` and resolve the
+gateway IP from `/proc/net/route` inside the container namespace (or
+`127.0.0.1` under `--network=host`; fails with `HostGatewayUnavailable` on
+`--network=none` or internal-only networks). For non-`--rootfs` image runs,
+`zctr` generates a private `hosts` file and bind-mounts it read-only at
+`/etc/hosts` whenever custom entries are set or `--network` is not `none`
+(`--add-host`/`--host-gateway` are ignored on `--rootfs` runs).
 
 ## How packets travel
 
 Each participant keeps a separate network namespace. A per-container helper
 joins the private user and network namespaces through a pinned `pidfd`,
 creates a non-persistent [Linux TUN](https://docs.kernel.org/networking/tuntap.html)
-interface (`zctr<prefix>`) per membership, and exchanges IPv4 packets over
-Unix datagram sockets (`<slot>.sock`) and flock-locked `<slot>.member` files
-under `$XDG_RUNTIME_DIR/zctr` (or `/tmp/zctr-runtime-<UID>` mode `0700` when
-`XDG_RUNTIME_DIR` is unset), dropping packets outside the endpoint's `/24`
-address. There is no shared network daemon, host bridge, firewall rule or
-persistent interface. The helper watches its owner and releases interfaces
-and locks on exit.
+interface (`zctr<prefix>`) per membership, assigns IPv4 (and, when enabled,
+IPv6 `/64` after clearing namespace `disable_ipv6` and `accept_dad`), and
+exchanges IPv4/IPv6 packets (up to `65536` bytes) over Unix datagram sockets
+(`<slot>.sock`) and flock-locked `<slot>.member` files under
+`$XDG_RUNTIME_DIR/zctr/links/<network-key>/` (or `/tmp/zctr-runtime-<UID>`
+mode `0700` when `XDG_RUNTIME_DIR` is unset), dropping spoofed or
+out-of-subnet packets.
+There is no shared network daemon, host bridge, firewall rule or persistent
+interface. The helper watches its owner and releases interfaces and locks on
+exit.
 
 This requires user namespaces, [setns via pidfd](https://man7.org/linux/man-pages/man2/setns.2.html),
 an accessible `/dev/net/tun`, and a common private runtime directory. Named

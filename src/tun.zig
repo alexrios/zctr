@@ -31,7 +31,26 @@ fn up(fd: linux.fd_t, req: *linux.ifreq) !void {
     try ioctl(fd, linux.SIOCSIFFLAGS, req);
 }
 
+fn writeSysctl(path: [*:0]const u8, val: Bytes) void {
+    const fd = std.posix.openat(linux.AT.FDCWD, mem.span(path), .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0) catch return;
+    defer _ = linux.close(fd);
+    _ = linux.write(fd, val.ptr, val.len);
+}
+
+const In6Ifreq = extern struct {
+    addr: [16]u8,
+    prefixlen: u32,
+    ifindex: c_int,
+};
+
+const SIOCGIFINDEX: u32 = 0x8933;
+
 fn create(ep: Endpoint) !linux.fd_t {
+    if (ep.ipv6) {
+        writeSysctl("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0");
+        writeSysctl("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
+        writeSysctl("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
+    }
     const dev = std.posix.openat(linux.AT.FDCWD, "/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0) catch return error.TunDeviceUnavailable;
     errdefer _ = linux.close(dev);
     const sock = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
@@ -50,6 +69,22 @@ fn create(ep: Endpoint) !linux.fd_t {
     req.ifru.netmask = address(.{ 255, 255, 255, 0 });
     try ioctl(ctl, linux.SIOCSIFNETMASK, &req);
     try up(ctl, &req);
+    if (ep.ipv6) {
+        var idx_req = std.mem.zeroes(linux.ifreq);
+        @memcpy(&idx_req.ifrn.name, &req.ifrn.name);
+        try ioctl(ctl, SIOCGIFINDEX, &idx_req);
+        const s6 = linux.socket(linux.AF.INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(s6) == .SUCCESS) {
+            const ctl6: linux.fd_t = @intCast(s6);
+            defer _ = linux.close(ctl6);
+            var req6 = In6Ifreq{
+                .addr = ep.ip6(),
+                .prefixlen = 64,
+                .ifindex = idx_req.ifru.ivalue,
+            };
+            _ = linux.ioctl(ctl6, linux.SIOCSIFADDR, @intFromPtr(&req6));
+        }
+    }
     return dev;
 }
 
@@ -103,21 +138,43 @@ pub fn close(self: Device, io: Io) void {
     self.dir.close(io);
 }
 
-// A point-to-point interface has no broadcast domain or ARP. Never forward
+// A point-to-point interface has no broadcast domain or ARP/NDP. Never forward
 // traffic for another subnet, or an address the local endpoint does not own.
 pub fn transfer(self: Device, from_tun: bool) void {
-    var packet: [2048]u8 = undefined;
+    var packet: [65536]u8 = undefined;
     const n = if (from_tun) linux.read(self.tun, &packet, packet.len) else linux.recvfrom(self.socket, &packet, packet.len, linux.MSG.TRUNC, null, null);
-    if (n < 20 or n > packet.len or packet[0] >> 4 != 4 or mem.readInt(u16, packet[2..4], .big) != n) return;
-    const own = self.ep.ip();
-    const src = packet[12..16];
-    const dest = packet[16..20];
-    if (from_tun) {
-        if (!mem.eql(u8, src, &own) or !mem.eql(u8, dest[0..3], own[0..3]) or dest[3] < 2 or dest[3] == 255) return;
-        const addr = peer(self.dir, dest[3]);
-        _ = linux.sendto(self.socket, &packet, n, linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
-    } else {
-        if (!mem.eql(u8, dest, &own) or !mem.eql(u8, src[0..3], own[0..3]) or src[3] < 2 or src[3] == 255) return;
-        _ = linux.write(self.tun, &packet, n);
+    if (n < 20 or n > packet.len) return;
+    switch (packet[0] >> 4) {
+        4 => {
+            if (mem.readInt(u16, packet[2..4], .big) != n) return;
+            const own = self.ep.ip();
+            const src = packet[12..16];
+            const dest = packet[16..20];
+            if (from_tun) {
+                if (!mem.eql(u8, src, &own) or !mem.eql(u8, dest[0..3], own[0..3]) or dest[3] < 2 or dest[3] == 255) return;
+                const addr = peer(self.dir, dest[3]);
+                _ = linux.sendto(self.socket, &packet, n, linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+            } else {
+                if (!mem.eql(u8, dest, &own) or !mem.eql(u8, src[0..3], own[0..3]) or src[3] < 2 or src[3] == 255) return;
+                _ = linux.write(self.tun, &packet, n);
+            }
+        },
+        6 => {
+            if (!self.ep.ipv6 or n < 40) return;
+            const payload_len = @as(usize, mem.readInt(u16, packet[4..6], .big));
+            if (40 + payload_len != n) return;
+            const own6 = self.ep.ip6();
+            const src6 = packet[8..24];
+            const dest6 = packet[24..40];
+            if (from_tun) {
+                if (!mem.eql(u8, src6, &own6) or !mem.eql(u8, dest6[0..15], own6[0..15]) or dest6[15] < 2 or dest6[15] == 255) return;
+                const addr = peer(self.dir, dest6[15]);
+                _ = linux.sendto(self.socket, &packet, n, linux.MSG.NOSIGNAL, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+            } else {
+                if (!mem.eql(u8, dest6, &own6) or !mem.eql(u8, src6[0..15], own6[0..15]) or src6[15] < 2 or src6[15] == 255) return;
+                _ = linux.write(self.tun, &packet, n);
+            }
+        },
+        else => return,
     }
 }

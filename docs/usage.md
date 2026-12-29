@@ -159,9 +159,9 @@ scopes:
    serialize under `$XDG_DATA_HOME/zctr/containers`.
 4. **Named networks**: each attached container runs its own `zctr __links`
    helper locking `$XDG_RUNTIME_DIR/zctr/containers/<id>/links.lock` (there is
-   no shared network daemon) and holds a non-blocking exclusive IPv4 slot
+   no shared network daemon) and holds a non-blocking exclusive endpoint slot
    lease on `$XDG_RUNTIME_DIR/zctr/links/<network-key>/<slot>.member`
-   alongside `<slot>.sock`, while persistent network definitions and IPv4
+   alongside `<slot>.sock`, while persistent network definitions and address
    reservations serialize under `$XDG_DATA_HOME/zctr/containers`.
 5. **Compose, health and events**: Compose locks
    `$XDG_DATA_HOME/zctr/projects/<owner>` exclusively, event history locks
@@ -204,9 +204,12 @@ zctr rm -f web
 Repeat `-p` or `--publish [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]` up
 to 128 mappings (`TooManyPorts`). `ADDRESS` defaults to `127.0.0.1`; omitting
 `HOST_PORT` (such as `127.0.0.1::80` or `:80`) or setting `0` selects an
-ephemeral host port reported by `zctr port`. Specify a non-loopback address
-only when external access is intended. For private IPv4 `/24` networks,
-aliases and internal DNS (`127.0.0.11`), see [Named networks](networks.md).
+ephemeral host port reported by `zctr port`. Specify a non-loopback address only when external access is intended. Pass
+`--add-host HOST:IP` (repeatable, supporting IPv4/IPv6 literals or
+`host-gateway`; ignored on `--rootfs` runs) or `--host-gateway` to add
+`/etc/hosts` entries and opt into `pasta` host-gateway access (`--no-map-gw`
+stays enabled by default). For private dual-stack IPv4/IPv6 networks, aliases
+and internal DNS (`127.0.0.11`), see [Named networks](networks.md).
 
 ## Mounts and volumes
 

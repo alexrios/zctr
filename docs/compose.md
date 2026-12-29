@@ -91,8 +91,8 @@ on a resource name.
 - Multi-file deep merge across repeated `-f` files: maps merge recursively,
   scalars override, `environment`/`labels`/`build.args` normalize list or map
   forms, list directives (`ports`, `volumes`, `cap_add`, `cap_drop`,
-  `group_add`, `profiles`, `configs`, `secrets`, `expose`, `tmpfs`, `env_file`)
-  concatenate deduplicated, and `command`/`entrypoint` replace.
+  `group_add`, `profiles`, `configs`, `secrets`, `expose`, `tmpfs`, `env_file`,
+  `extra_hosts`) concatenate deduplicated, and `command`/`entrypoint` replace.
 - Top-level `include:` accepts string paths or `{ path, project_directory, env_file }`
   objects (bounded depth `<= 8`, canonical-path cycle detection), merged before
   the root file so root overrides win. `project_directory` resolves
@@ -146,12 +146,14 @@ on a resource name.
 - `volumes` in short syntax or maps with `type`, `source`, `target` and
   `read_only`. Declare named volumes at the top level. Bind sources must
   exist. Use `./` for relative paths.
-- Short `ports` syntax, `network_mode: none` or explicit `host`,
-  `networks` lists and network mappings with `aliases`. Services without
-  an explicit mode or network join the project's default network. Service
-  names resolve on shared [networks](networks.md). `internal: true`
-  restricts a network to peers. A service needs an outbound network to
-  publish ports.
+- Short `ports` syntax, `extra_hosts` (`HOST:IP`, `HOST=IP` list or mapping,
+  supporting `host-gateway`), `network_mode: none` or explicit `host`,
+  `networks` lists and network mappings with `aliases`. Top-level networks
+  accept `internal` and `enable_ipv6` (default `false` in Compose; `true`
+  enables dual-stack ULA IPv6). Services without an explicit mode or network
+  join the project's default network. Service names resolve on shared
+  [networks](networks.md). `internal: true` restricts a network to peers. A
+  service needs an outbound network to publish ports.
 - `depends_on` as a list or mapping with `condition` set to `service_started`,
   `service_healthy` or `service_completed_successfully`. Startup order is
   computed before creation. Cycles and missing dependencies fail.

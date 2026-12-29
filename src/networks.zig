@@ -19,9 +19,14 @@ pub const Endpoint = struct {
     prefix: u8 = 0,
     address: u8 = 0,
     internal: bool = false,
+    ipv6: bool = false,
 
     pub fn ip(self: Endpoint) [4]u8 {
         return .{ 10, 231, self.prefix, self.address };
+    }
+
+    pub fn ip6(self: Endpoint) [16]u8 {
+        return .{ 0xfd, 0x7a, 0x63, 0x74, 0x72, 0x00, 0, self.prefix, 0, 0, 0, 0, 0, 0, 0, self.address };
     }
 
     pub fn alias(self: *Endpoint, arena: mem.Allocator, value: Bytes) !void {
@@ -50,6 +55,7 @@ const Network = struct {
     prefix: u8,
     created_at_ms: i64,
     internal: bool,
+    ipv6: bool = false,
     owner: ?Bytes = null,
 };
 
@@ -57,6 +63,7 @@ const Member = struct {
     id: Bytes,
     name: ?Bytes,
     ip: Bytes,
+    ipv6: ?Bytes = null,
     aliases: []const Bytes,
     active: bool,
 };
@@ -91,7 +98,7 @@ fn list(runtime: *Runtime, dir: Dir) ![]const Network {
     return result.items;
 }
 
-fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, owner: ?Bytes) !void {
+fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, owner: ?Bytes) !void {
     if (!valid(name)) return error.InvalidNetwork;
     var taken: [256]bool = @splat(false);
     for (try list(runtime, dir)) |n| {
@@ -107,6 +114,7 @@ fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, owner: ?Byte
         .prefix = @intCast(prefix),
         .created_at_ms = files.now(runtime.init.io),
         .internal = internal,
+        .ipv6 = ipv6,
         .owner = owner,
     });
 }
@@ -136,6 +144,7 @@ fn reserve(runtime: *Runtime, dir: Dir, id: Bytes, endpoint: *Endpoint) !void {
     endpoint.prefix = net.prefix;
     endpoint.key = net.key;
     endpoint.internal = net.internal;
+    endpoint.ipv6 = net.ipv6;
 }
 
 pub fn allocate(runtime: *Runtime, id: Bytes, spec: *Options.Spec) !void {
@@ -165,7 +174,14 @@ fn members(runtime: *Runtime, entries: []Runtime.Entry, net: Network) ![]const M
         };
         for (def.spec.networks) |e| {
             if (!eq(e.key, net.key)) continue;
-            try found.append(runtime.arena, .{ .id = entry.id, .name = entry.info.name, .ip = try runtime.arena.print("10.231.{d}.{d}", .{ e.prefix, e.address }), .aliases = e.aliases, .active = entry.active and entry.pid != null });
+            try found.append(runtime.arena, .{
+                .id = entry.id,
+                .name = entry.info.name,
+                .ip = try runtime.arena.print("10.231.{d}.{d}", .{ e.prefix, e.address }),
+                .ipv6 = if (e.ipv6) try runtime.arena.print("fd7a:6374:7200:{x}::{x}", .{ e.prefix, e.address }) else null,
+                .aliases = e.aliases,
+                .active = entry.active and entry.pid != null,
+            });
         }
     }
     return found.items;
@@ -228,9 +244,21 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
         defer dir.close(io);
         const name = args[args.len - 1];
         if (eq(cmd, "create")) {
-            const internal = args.len == 3 and eq(args[1], "--internal");
-            if (args.len != 2 and !internal) return error.Usage;
-            try create(&runtime, dir, name, internal, null);
+            var internal = false;
+            var ipv6 = true;
+            var pos: usize = 1;
+            while (pos + 1 < args.len) : (pos += 1) {
+                const flag = args[pos];
+                if (eq(flag, "--internal")) {
+                    internal = true;
+                } else if (eq(flag, "--ipv6") or eq(flag, "--ipv6=true")) {
+                    ipv6 = true;
+                } else if (eq(flag, "--ipv6=false")) {
+                    ipv6 = false;
+                } else return error.Usage;
+            }
+            if (args.len < 2 or pos != args.len - 1) return error.Usage;
+            try create(&runtime, dir, name, internal, ipv6, null);
             try out.print("{s}\n", .{name});
         } else if (eq(cmd, "connect") or eq(cmd, "disconnect")) {
             const id = try change(&runtime, dir, args[1..], eq(cmd, "connect"));
@@ -260,7 +288,16 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
                     try links.cleanup(init, net.key);
                     try out.print("{s}\n", .{net.name});
                 } else if (inspect or json) {
-                    const value = .{ .name = net.name, .id = net.key, .created_at_ms = net.created_at_ms, .subnet = try arena.print("10.231.{d}.0/24", .{net.prefix}), .internal = net.internal, .containers = peers };
+                    const value = .{
+                        .name = net.name,
+                        .id = net.key,
+                        .created_at_ms = net.created_at_ms,
+                        .subnet = try arena.print("10.231.{d}.0/24", .{net.prefix}),
+                        .ipv6 = net.ipv6,
+                        .ipv6_subnet = if (net.ipv6) try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) else null,
+                        .internal = net.internal,
+                        .containers = peers,
+                    };
                     if (json and i != 0) try out.writeByte(',');
                     try out.writeAll(try std.json.Stringify.valueAlloc(arena, value, .{}));
                     if (inspect) try out.writeByte('\n');
@@ -273,15 +310,15 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     return 0;
 }
 
-pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: bool) !void {
+pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: bool, ipv6: bool) !void {
     const dir = try directory(runtime);
     defer dir.close(runtime.init.io);
     const info = read(runtime, dir, name) catch |err| switch (err) {
-        error.NetworkNotFound => return create(runtime, dir, name, internal, owner),
+        error.NetworkNotFound => return create(runtime, dir, name, internal, ipv6, owner),
         else => return err,
     };
     if (!eq(info.owner orelse "", owner)) return error.NetworkOwnedOutsideProject;
-    if (info.internal != internal) return error.RecreateProjectNetwork;
+    if (info.internal != internal or info.ipv6 != ipv6) return error.RecreateProjectNetwork;
 }
 
 pub fn projectRemove(runtime: *Runtime, owner: Bytes) !void {

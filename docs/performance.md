@@ -193,3 +193,19 @@ with a profiled service, a `configs` file mount, and an environment-backed
 | --- | ---: | ---: | ---: | ---: |
 | `compose config -q` (multi-file + profiles + config/secret) | 15 | 0.728 | 34.846 | 47.87× faster |
 | `compose up -d` + `compose down` | 7 | 107.796 | 436.671 | 4.05× faster |
+
+## Dual-stack networking and host-gateway vs Docker 29.8.1
+
+Measured with `zctr 0.5.0-dev` on local Linux 7.1.5 x86_64 (`ReleaseSafe`,
+`python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 4 --samples 15`,
+raw data in [results.json](../benchmarks/case-4-networking/results.json)) against
+`Docker 29.8.1` (`run_host_gateway_http` capped at `min(samples, 7)` rounds).
+Two separate operations are measured: creating and removing an internal named
+network (`zctr` enables dual-stack ULA IPv6 by default), and running BusyBox
+`wget` on the default outbound network against a host HTTP listener via
+`--add-host host.docker.internal:host-gateway`.
+
+| Operation | Samples | `zctr` median (ms) | `docker` median (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `network create --internal` + `network rm` | 15 | 3.019 | 137.805 | 45.65× faster |
+| `run --rm --add-host host.docker.internal:host-gateway` HTTP | 7 | 74.338 | 248.098 | 3.34× faster |

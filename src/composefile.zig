@@ -56,7 +56,7 @@ pub const Service = struct {
     watch: []const WatchRule = &.{},
 };
 
-pub const Network = struct { name: Bytes, internal: bool = false };
+pub const Network = struct { name: Bytes, internal: bool = false, ipv6: bool = false };
 
 pub const LoadOpts = struct {
     files: []const Bytes = &.{},
@@ -342,9 +342,10 @@ pub fn loadMulti(init: std.process.Init, opts: LoadOpts) !Project {
     if (keys.get("networks")) |declared| {
         const nets = try map(declared);
         for (nets.keys(), nets.values()) |key, v| {
-            const settings = if (v == .null) Map.empty else try fields("network", v, "internal");
+            const settings = if (v == .null) Map.empty else try fields("network", v, "internal enable_ipv6");
             const internal = if (settings.get("internal")) |flag| try boolean(flag) else false;
-            try self.networks.put(arena, key, .{ .name = try self.scoped(key), .internal = internal });
+            const ipv6 = if (settings.get("enable_ipv6")) |flag| try boolean(flag) else false;
+            try self.networks.put(arena, key, .{ .name = try self.scoped(key), .internal = internal, .ipv6 = ipv6 });
         }
     }
     try self.loadResources(keys.get("configs"), false);
@@ -691,7 +692,7 @@ fn parseService(self: *Project, name: Bytes, v: Value) !Service {
     const settings = try fields("service", v, "image build pull_policy container_name command entrypoint environment env_file working_dir hostname user group_add " ++
         "ports volumes networks network_mode depends_on healthcheck restart read_only cap_add cap_drop " ++
         "mem_limit memswap_limit cpus cpu_shares cpuset pids_limit ulimits stop_signal stop_grace_period tty stdin_open tmpfs " ++
-        "profiles configs secrets labels expose init platform shm_size develop x-develop");
+        "profiles configs secrets labels expose init platform shm_size extra_hosts develop x-develop");
     const arena = self.arena;
     const container = if (settings.get("container_name")) |n| try string(n) else try arena.print("{s}-{s}-1", .{ self.name, name });
     const tag = if (settings.get("image")) |val| try string(val) else if (settings.contains("build")) try std.ascii.allocLowerString(arena, try arena.print("local/{s}-{s}:latest", .{ self.name, name })) else return error.ServiceImageRequired;
@@ -756,6 +757,20 @@ fn parseService(self: *Project, name: Bytes, v: Value) !Service {
     }
     if (settings.get("environment")) |val| try self.appendVariables(&args, val, "--env");
     if (settings.get("labels")) |val| try self.appendLabels(&args, val);
+    if (settings.get("extra_hosts")) |eh| {
+        if (eh == .object) {
+            for (eh.object.keys(), eh.object.values()) |hk, hv| {
+                const entry = try arena.print("{s}:{s}", .{ hk, try string(hv) });
+                try args.appendSlice(arena, &.{ "--add-host", try Options.parseAddHost(entry) });
+            }
+        } else {
+            for (try array(eh)) |item| {
+                const raw = try string(item);
+                const norm = if (mem.cutScalar(u8, raw, ':')) |_| raw else if (mem.cutScalar(u8, raw, '=')) |kv| try arena.print("{s}:{s}", .{ kv[0], kv[1] }) else return error.InvalidAddHost;
+                try args.appendSlice(arena, &.{ "--add-host", try Options.parseAddHost(norm) });
+            }
+        }
+    }
     if (settings.get("ports")) |ports| for (try array(ports)) |port| try args.appendSlice(arena, &.{ "--publish", try string(port) });
     if (settings.get("volumes")) |vols| for (try array(vols)) |mount| try args.appendSlice(arena, &.{ "--volume", try self.volume(mount) });
     if (settings.get("tmpfs")) |temp| {
