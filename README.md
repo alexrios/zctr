@@ -13,6 +13,11 @@ persistent OverlayFS writes, volumes, interactive terminals, `pasta` (from
 It also runs multi-service projects from a Compose file.
 
 ```sh
+# Debian/Ubuntu (.deb with bundled AppArmor userns profile, starting with v0.8.0)
+ARCH=$(dpkg --print-architecture)
+curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v0.8.0/zctr_0.8.0_linux_${ARCH}.deb"
+sudo apt install "./zctr_0.8.0_linux_${ARCH}.deb"
+
 # Homebrew on Linux (x86_64 and aarch64 static binary)
 brew install alexrios/tap/zctr
 
@@ -25,7 +30,10 @@ zctr run --rm alpine cat /etc/alpine-release
 Prebuilt static Linux binaries (`amd64` and `arm64`, linked against `musl` with
 `libcrun`, `libocispec`, `json-c`, `libcap`, `libseccomp`, `BLAKE3`,
 `libarchive`, `libyaml`, `zlib` and `zstd` bundled — see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) are published on
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and native `.deb` packages
+(starting with `v0.8.0`, bundling shell completions, docs and the Ubuntu
+AppArmor `userns` profile — see
+[Install and upgrade](docs/install.md#debian-and-ubuntu-deb)) are published on
 [GitHub Releases](https://github.com/alexrios/zctr/releases). To build from
 source instead, run `mise trust && mise install && mise run build`.
 

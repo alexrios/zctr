@@ -35,6 +35,72 @@ jobs:
       - run: mise run test-unit
       - name: Build both targets and exercise the native package
         run: mise run test-release
+      - name: Verify native .deb install, AppArmor userns profile and purge
+        if: runner.environment == 'github-hosted'
+        run: |
+          if ! command -v sudo >/dev/null 2>&1 || ! sudo -n true 2>/dev/null; then
+            echo "::error::GitHub-hosted runner lacks passwordless sudo for .deb verification"
+            exit 1
+          fi
+          case "$(uname -m)" in
+            x86_64) deb_arch=amd64 ;;
+            aarch64) deb_arch=arm64 ;;
+            *) echo "::error::Unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          restrict_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unavailable)
+          echo "kernel.apparmor_restrict_unprivileged_userns=$restrict_userns"
+          version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' dist/metadata.json)
+          deb="dist/zctr_${version}_linux_${deb_arch}.deb"
+          test -f "$deb"
+          sudo dpkg -i "$deb"
+          for f in \
+            /usr/bin/zctr \
+            /etc/apparmor.d/zctr \
+            /etc/apparmor.d/local/zctr \
+            /usr/share/bash-completion/completions/zctr \
+            /usr/share/zsh/vendor-completions/_zctr \
+            /usr/share/fish/vendor_completions.d/zctr.fish \
+            /usr/share/doc/zctr/docs/install.md; do
+            test -e "$f"
+          done
+          aa_is_enabled=0
+          if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
+            aa_is_enabled=1
+            sudo aa-status | grep -Eq '^[[:space:]]+zctr$'
+          fi
+          if ! apt-cache show busybox-static >/dev/null 2>&1; then
+            sudo apt-get update
+          fi
+          work=$(mktemp -d "$RUNNER_TEMP/zctr-deb.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/pkg" "$work/rfs"/{bin,proc,dev,tmp} "$work/xdg"/{config,cache,data,runtime}
+          chmod 0700 "$work/xdg"/{config,cache,data,runtime}
+          (
+            cd "$work/pkg"
+            apt-get download busybox-static
+            for pkg in ./*.deb; do dpkg-deb --extract "$pkg" .; done
+          )
+          if [ -x "$work/pkg/usr/bin/busybox" ]; then
+            cp "$work/pkg/usr/bin/busybox" "$work/rfs/bin/busybox"
+          else
+            cp "$work/pkg/bin/busybox" "$work/rfs/bin/busybox"
+          fi
+          out=$(XDG_CONFIG_HOME="$work/xdg/config" \
+            XDG_CACHE_HOME="$work/xdg/cache" \
+            XDG_DATA_HOME="$work/xdg/data" \
+            XDG_RUNTIME_DIR="$work/xdg/runtime" \
+            /usr/bin/zctr run --rm --network=none --userns=single --rootfs "$work/rfs" /bin/busybox echo deb-apparmor-ok)
+          test "$out" = "deb-apparmor-ok"
+          sudo dpkg --purge zctr
+          for f in /usr/bin/zctr /etc/apparmor.d/zctr /etc/apparmor.d/local/zctr; do
+            test ! -e "$f"
+          done
+          if [ "$aa_is_enabled" -eq 1 ]; then
+            if sudo aa-status | grep -Eq '^[[:space:]]+zctr$'; then
+              echo "::error::AppArmor profile zctr remained loaded after dpkg --purge"
+              exit 1
+            fi
+          fi
       - name: Enable rootless user namespaces and cgroup v2 delegation on GitHub-hosted Ubuntu 24.04
         if: runner.environment == 'github-hosted'
         run: |
