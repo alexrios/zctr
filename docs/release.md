@@ -9,8 +9,9 @@ the [compatibility matrix](../ROADMAP.md).
 Use a disposable checkout, a regular account and the [host prerequisites](install.md).
 The offline suite (`mise run test`) requires Python 3.11 or newer, Bash,
 `util-linux` `unshare`, a static `busybox`, `crun`, `pasta` (from `passt`)
-with writable `/dev/net/tun`, `libarchive.so.13`, `libyaml-0.so.2` and
-unprivileged user, mount and network namespaces. Installing `zstd` enables
+with writable `/dev/net/tun` and unprivileged user, mount and network
+namespaces (`libarchive`, `libyaml`, `zlib` and `zstd` are statically
+compiled into `zctr` via `build.zig`). Installing the `zstd` CLI enables
 the zstd layer fixture. Side-by-side external parity checks in `mise run test`
 also exercise **Buildah 1.33.7** (`tests/buildah_parity.py`, skipped when
 `buildah` is absent or `NoNewPrivs` is active) and **Skopeo 1.13.3**
@@ -19,13 +20,20 @@ unprivileged package copy when `ZCTR_FETCH_SKOPEO=1` is set). All offline
 suites run in disposable XDG directories; live public-registry tests are
 separate.
 
-- [ ] Review the version in `src/system.zig`, the pinned Zig version, license,
-  compatibility notes, CLI help and upgrade procedure.
-- [ ] Run `mise run check` and `mise run test-unit`. Check Linux CI on x86_64
-  and aarch64. Inspect skipped steps and record each host limitation.
+- [ ] Review the default fallback version in `build.zig`, `build.zig.zon`
+  dependency hashes, the pinned Zig, GoReleaser, `arbitre` and `shellcheck`
+  versions in `mise.toml`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, compatibility
+  notes, CLI help and upgrade procedure.
+- [ ] Run `mise run check` (which checks Zig formatting and lints GitHub
+  Actions workflows + inline shell scripts via [`arbitre`](https://github.com/jdx/arbitre)
+  using [`.github/arbitre.yaml`](../.github/arbitre.yaml)) and
+  `mise run test-unit`. Exercise the GitHub Actions workflows locally before
+  pushing (`mise run ci:run`, `mise run ci:run:full` or
+  `mise run ci:run:runtime`), then check Linux CI on x86_64 and aarch64.
+  Inspect skipped steps and record each host limitation.
   The [manual native runtime workflow](https://github.com/alexrios/zctr/actions/workflows/runtime.yml)
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
-  user namespaces. It builds against the runner's C library.
+  user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
   without pasta. Run `mise run test` for the full 20-step offline suite,
   covering concurrency, log rotation, interrupted transfers, runtime-loss
@@ -55,42 +63,65 @@ separate.
 - [ ] Inspect test process lifetimes, mount points, volume references and
   cgroup cleanup. Compare [benchmarks](performance.md) on the same host.
 
-## Packaging
+## Packaging and publishing (GoReleaser + Homebrew tap)
 
-- [ ] Run `mise run release` to build `zctr-linux-x86_64.tar.gz`,
-  `zctr-linux-aarch64.tar.gz` and `SHA256SUMS` under `zig-out/release`, and
-  `mise run test-release` to run the native package smoke test on each
-  available architecture (covering image `import`, `save`, `load` and Compose
-  parsing). Track container execution separately from package checks.
-- [ ] Export the same revision twice into empty directories, use independent
-  Zig caches and compare both tarballs byte for byte. The build script fixes
-  the CPU baseline, glibc target, archive ordering, timestamps and ownership.
-- [ ] Check `sha256sum --check SHA256SUMS` inside each output directory.
-  Verify that the tarballs contain the executable, license and documentation.
-  `SHA256SUMS` verifies archive integrity only; publisher authenticity
-  requires an external signature distributed out-of-band. Review a fresh
-  install and an upgrade using disposable data.
-- [ ] Review the exact revision, checksums, limitations and source availability
-  before distribution. Packaging and CI leave the binaries local to the build.
+Releases are built with [GoReleaser](https://goreleaser.com/) using its native
+`zig` builder (`.goreleaser.yaml`) and published by
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) whenever a
+`v*` tag is pushed.
 
-For a reproducibility check, start at the repository root with mise installed.
-This example retains the two exports for inspection.
+- [ ] Ensure the `GH_PAT` repository secret is configured on `alexrios/zctr`
+  with write access (`contents: write`) to `alexrios/homebrew-tap`:
+
+  ```sh
+  gh secret set GH_PAT --repo alexrios/zctr
+  ```
+
+- [ ] Run `mise run test-release` and `mise run ci:run:release` locally. This
+  runs `goreleaser check`, `goreleaser release --snapshot --clean`
+  (cross-compiling static `x86_64-linux-musl` and `aarch64-linux-musl` binaries
+  with `-Dversion` injected via `build.zig` options, bundling `LICENSE`,
+  `README.md`, `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`, `docs/` and shell
+  completions, and rendering `dist/homebrew/Casks/zctr.rb`), executes
+  `tests/release.sh` to verify `checksums.txt`, static ELF headers (`ET_EXEC`,
+  no `PT_INTERP` or `PT_DYNAMIC`), image `import`/`save`/`load` (plain, gzip
+  and zstd) and Compose parsing, and rehearses
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml) inside
+  `arbitre run`'s Landlock/seccomp sandbox. On pushed `v*` tags, the workflow
+  disables cache restore, stages the tagged release (`mise run release:stage`)
+  and runs `tests/release.sh` before publishing.
+- [ ] Review the exact commit, `THIRD_PARTY_NOTICES.md`, limitations and
+  changelog before tagging. Tag and push to publish the GitHub Release and
+  update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
+
+  ```sh
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+
+- [ ] After `.github/workflows/release.yml` succeeds, verify the published
+  release assets and `brew install alexrios/tap/zctr` on a clean Linux host.
+
+For a local reproducibility check across two clean checkouts with independent
+Zig caches and different `umask` settings, start at a committed repository
+root with mise installed:
 
 ```sh
 set -euo pipefail
 work=$(mktemp -d)
 for copy in a b; do
-    mkdir "$work/$copy"
-    git archive HEAD | tar -x -C "$work/$copy"
+    git clone --quiet . "$work/$copy"
     (
         cd "$work/$copy"
+        if [ "$copy" = a ]; then umask 002; else umask 022; fi
         export ZIG_GLOBAL_CACHE_DIR="$PWD/zig-cache"
         mise trust
         mise run test-release
     )
 done
-for file in SHA256SUMS zctr-linux-x86_64.tar.gz zctr-linux-aarch64.tar.gz; do
-    cmp "$work/a/zig-out/release/$file" "$work/b/zig-out/release/$file"
+cmp "$work/a/dist/checksums.txt" "$work/b/dist/checksums.txt"
+for archive in "$work/a/dist"/zctr_*_linux_*.tar.gz; do
+    cmp "$archive" "$work/b/dist/$(basename "$archive")"
 done
 printf '%s\n' "$work"
 ```

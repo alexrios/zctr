@@ -9,7 +9,7 @@ const files = @import("files.zig");
 const image = @import("image.zig");
 const Runtime = @import("containers.zig");
 const eq = @import("options.zig").eq;
-const version = "0.1.0-dev";
+const version = @import("build_options").version;
 const arch = @tagName(builtin.cpu.arch);
 
 fn details(init: std.process.Init, name: Bytes) !?Bytes {

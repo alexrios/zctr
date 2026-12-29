@@ -5,12 +5,18 @@ on: workflow_dispatch
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   runtime:
+    name: Runtime (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        exclude: ${{ fromJSON(vars.ARBITRE_EXCLUDE || '[]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -20,8 +26,9 @@ jobs:
       - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           version: 2026.11.6
-          cache: false
+          cache: true
       - name: Verify user namespaces and prepare local runtime tools
+        id: deps
         run: |
           unshare --user --map-root-user --mount --net true
           deps=$(mktemp -d "$RUNNER_TEMP/zctr.XXXXXXXX")
@@ -30,10 +37,13 @@ jobs:
             apt-get download busybox-static crun libyajl2
             for deb in ./*.deb; do dpkg-deb --extract "$deb" .; done
           )
+          multiarch=$(gcc -dumpmachine)
           echo "$deps/usr/bin" >> "$GITHUB_PATH"
           echo "$deps/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$deps/usr/lib/$(gcc -dumpmachine)" >> "$GITHUB_ENV"
+          echo "lib_dir=$deps/usr/lib/$multiarch" >> "$GITHUB_OUTPUT"
       - name: Run rootfs and OCI image workloads
+        env:
+          LD_LIBRARY_PATH: ${{ steps.deps.outputs.lib_dir }}
         run: |
           uname -m
           crun --version

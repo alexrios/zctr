@@ -1,7 +1,7 @@
 # Compose projects
 
 zctr implements a subset of the [Compose Specification](https://compose-spec.github.io/compose-spec/spec.html).
-It reads one local YAML file with libyaml 0.2 (libyaml-0.so.2 on Debian).
+It reads one local YAML file with statically linked LibYAML 0.2.
 Use trusted project files. A project can run build commands, publish ports
 and bind host paths with the current user's permissions.
 

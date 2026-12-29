@@ -35,32 +35,24 @@ const Parser = extern struct {
 comptime {
     if (@sizeOf(Parser) != 480 or @offsetOf(Parser, "at") != 32 or @sizeOf(Event) != 104 or @offsetOf(Event, "start") != 56) @compileError("unsupported libyaml ABI");
 }
-const Api = struct {
-    parser_initialize: *const fn (*Parser) callconv(.c) c_int,
-    parser_delete: *const fn (*Parser) callconv(.c) void,
-    parser_set_input_string: *const fn (*Parser, [*]const u8, usize) callconv(.c) void,
-    parser_parse: *const fn (*Parser, *Event) callconv(.c) c_int,
-    event_delete: *const fn (*Event) callconv(.c) void,
-};
+extern "c" fn yaml_parser_initialize(*Parser) c_int;
+extern "c" fn yaml_parser_delete(*Parser) void;
+extern "c" fn yaml_parser_set_input_string(*Parser, [*]const u8, usize) void;
+extern "c" fn yaml_parser_parse(*Parser, *Event) c_int;
+extern "c" fn yaml_event_delete(*Event) void;
 
 const Token = struct { kind: Kind, text: Bytes = "", null_value: bool = false };
 
 arena: std.mem.Allocator,
-api: Api,
 parser: Parser = undefined,
 remaining: usize = 50000,
 
 pub fn parse(arena: std.mem.Allocator, data: Bytes) !Value {
     if (data.len > 2 * 1024 * 1024) return error.ComposeFileTooLarge;
-    var lib = std.DynLib.open("libyaml-0.so.2") catch return error.LibyamlRequired;
-    defer lib.close();
-    var api: Api = undefined;
-    const info = @typeInfo(Api).@"struct";
-    inline for (info.field_names, info.field_types) |name, T| @field(api, name) = lib.lookup(T, "yaml_" ++ name) orelse return error.LibyamlRequired;
-    var self = Yaml{ .arena = arena, .api = api };
-    if (api.parser_initialize(&self.parser) == 0) return error.YamlInitializationFailed;
-    defer api.parser_delete(&self.parser);
-    api.parser_set_input_string(&self.parser, data.ptr, data.len);
+    var self = Yaml{ .arena = arena };
+    if (yaml_parser_initialize(&self.parser) == 0) return error.YamlInitializationFailed;
+    defer yaml_parser_delete(&self.parser);
+    yaml_parser_set_input_string(&self.parser, data.ptr, data.len);
     try self.require(.stream_start);
     try self.require(.document_start);
     const doc = try self.node(try self.next(), 0);
@@ -77,11 +69,11 @@ fn next(self: *Yaml) !Token {
     if (self.remaining == 0) return error.TooManyYamlEntries;
     self.remaining -= 1;
     var event: Event = undefined;
-    if (self.api.parser_parse(&self.parser, &event) == 0) {
+    if (yaml_parser_parse(&self.parser, &event) == 0) {
         std.debug.print("zctr: invalid YAML at line {d}, column {d}\n", .{ self.parser.at.line + 1, self.parser.at.column + 1 });
         return error.InvalidComposeYaml;
     }
-    defer self.api.event_delete(&event);
+    defer yaml_event_delete(&event);
     if (event.kind == .alias) return error.YamlAliasesUnsupported;
     if (event.kind == .scalar or event.kind == .sequence_start or event.kind == .mapping_start) {
         if (event.data.header.anchor != null or event.data.header.tag != null) return error.YamlAnchorsAndTagsUnsupported;

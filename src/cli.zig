@@ -112,7 +112,6 @@ fn hint(err: anyerror) ?Bytes {
         error.RequiresUnprivilegedUser => "Run as a regular Linux user.",
         error.ImageNotCached => "Pull or build the image in this user's cache first.",
         error.ContainerNotFound => "Use zctr ps -a to check names and IDs.",
-        error.LibyamlRequired => "Compose requires libyaml-0.so.2.",
         error.PastaRequired => "Install pasta from passt or choose --network=none.",
         error.DependencyNeedsHealthCheck => "Define a probe for each service_healthy dependency.",
         error.ServiceUnhealthy => "Inspect the service command, health check and logs.",

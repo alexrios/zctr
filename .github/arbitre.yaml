@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
+profile: default
+strict-exit: true
+
+self-hosted-runner:
+  labels: []
+  providers: []
+
+config-variables:
+  - ARBITRE_EXCLUDE
+
+config-secrets:
+  - GH_PAT
+  - HOMEBREW_TAP_GITHUB_TOKEN
+  - HOMEBREW_TAP_TOKEN
+
+update:
+  cooldown-days: 2
+  freeze: true
+  exclude-prereleases: true

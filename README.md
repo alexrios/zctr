@@ -13,16 +13,20 @@ persistent OverlayFS writes, volumes, interactive terminals, `pasta` (from
 It also runs multi-service projects from a Compose file.
 
 ```sh
-mise trust
-mise install
-mise run build
-./zig-out/bin/zctr run --rm alpine cat /etc/alpine-release
+# Homebrew on Linux (x86_64 and aarch64 static binary)
+brew install alexrios/tap/zctr
+zctr run --rm alpine cat /etc/alpine-release
 ```
 
-Requires an unprivileged Linux account, user namespaces, OverlayFS, `crun`,
-`pasta` (from `passt`) and `libarchive.so.13`. Multi-user images need
-subordinate IDs in `/etc/subuid` and `/etc/subgid` plus `/usr/bin/newuidmap`
-and `/usr/bin/newgidmap`. Compose requires `libyaml-0.so.2`.
+Prebuilt static Linux binaries (`amd64` and `arm64`, linked against `musl` with
+`libarchive`, `libyaml`, `zlib` and `zstd` bundled) are published on
+[GitHub Releases](https://github.com/alexrios/zctr/releases). To build from
+source instead, run `mise trust && mise install && mise run build`.
+
+Requires an unprivileged Linux account, user namespaces, OverlayFS, `crun` and
+`pasta` (from `passt`). Multi-user images need subordinate IDs in `/etc/subuid`
+and `/etc/subgid` plus `/usr/bin/newuidmap` and `/usr/bin/newgidmap`. No shared
+libraries are required on the host.
 
 ## Still to cover
 

@@ -1,0 +1,32 @@
+.{
+    .name = .zctr,
+    .version = "0.1.0",
+    .fingerprint = 0x9a0f467f363d4726,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .libarchive = .{
+            .url = "https://github.com/libarchive/libarchive/releases/download/v3.8.12/libarchive-3.8.12.tar.gz",
+            .hash = "N-V-__8AAEjRuAEBi6PEzd_5RdFgtvBagVUrRHJwyXEUXs4P",
+        },
+        .libyaml = .{
+            .url = "https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz",
+            .hash = "N-V-__8AANfgMABq4IKkqf7UwpgNZ6T6K75sPR8ZuzHZGlQB",
+        },
+        .zlib = .{
+            .url = "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+            .hash = "N-V-__8AAH8jNwDPTrkJ1_Rx__jQMDeVEmuPIIHps-wt3xza",
+        },
+        .zstd = .{
+            .url = "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz",
+            .hash = "N-V-__8AAP_3hwAsMAZNjvhm2_nBqi7XVt0yTHe31DHf_cvO",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+    },
+}

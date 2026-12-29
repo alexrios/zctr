@@ -1,0 +1,108 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# GoReleaser config for zctr. Runs on tag push (see .github/workflows/release.yml).
+# Zig cross-compiles static musl binaries (bundling libarchive, libyaml, zlib and zstd)
+# for linux/amd64 and linux/arm64.
+version: 2
+
+project_name: zctr
+
+release:
+  github:
+    owner: alexrios
+    name: zctr
+
+before:
+  hooks:
+    - zig build completions --prefix zig-out
+
+builds:
+  - id: zctr
+    builder: zig
+    binary: zctr
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    targets:
+      - x86_64-linux-musl
+      - aarch64-linux-musl
+    flags:
+      - -Doptimize=ReleaseSafe
+      - -Dcpu=baseline
+      - -Dstrip=true
+      - -Dversion={{ .Version }}
+
+archives:
+  - id: default
+    ids: [zctr]
+    # Matches the alexrios/homebrew-tap convention: zctr_<version>_<os>_<arch>.tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    builds_info:
+      owner: root
+      group: root
+      mode: 0755
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        info: &file_info
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
+      - src: README.md
+        info: *file_info
+      - src: ROADMAP.md
+        info: *file_info
+      - src: THIRD_PARTY_NOTICES.md
+        info: *file_info
+      - src: docs/*
+        dst: docs
+        info: *file_info
+      - src: zig-out/completions/*
+        dst: completions
+        info: *file_info
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+
+homebrew_casks:
+  - name: zctr
+    repository:
+      owner: alexrios
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    homepage: "https://github.com/alexrios/zctr"
+    description: "Experimental rootless, daemonless OCI container engine for Linux"
+    license: "AGPL-3.0-only"
+    binaries:
+      - zctr
+    completions:
+      bash: completions/zctr.bash
+      zsh: completions/_zctr
+      fish: completions/zctr.fish
+    custom_block: |
+      depends_on :linux
+      on_macos do
+        url "https://github.com/alexrios/zctr/releases"
+        sha256 :no_check
+      end
+    caveats: |
+      zctr ships as a single static binary. Running containers still requires
+      unprivileged Linux namespaces, OverlayFS, crun, and pasta (from passt)
+      on PATH.
+    commit_author:
+      name: Alex Rios
+      email: alex.rios1337@gmail.com

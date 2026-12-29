@@ -1,11 +1,23 @@
 [tools]
 zig = "0.17.1"
+goreleaser = "2.16.0"
+"github:jdx/arbitre" = "3.2.0"
+shellcheck = "0.11.0"
 
 [tasks.build]
 run = "zig build -Doptimize=ReleaseSafe"
 
+[tasks."release:check"]
+run = "goreleaser check"
+
+[tasks."release:snapshot"]
+run = "goreleaser release --snapshot --clean"
+
+[tasks."release:stage"]
+run = "goreleaser release --skip=publish --clean"
+
 [tasks.release]
-run = "bash scripts/release.sh"
+run = "goreleaser release --clean"
 
 [tasks.test-unit]
 run = "zig build test-unit --summary all"
@@ -16,8 +28,63 @@ run = "zig build test --summary all"
 [tasks.test-alpine]
 run = "zig build test-alpine -Doptimize=ReleaseSafe --summary all"
 
+[tasks."ci:check"]
+run = "arbitre --shellcheck=shellcheck"
+
+[tasks."ci:fix"]
+run = "arbitre --fix"
+
+[tasks."ci:list"]
+run = "arbitre run --list"
+
+[tasks."ci:run"]
+run = """
+case "$(uname -m)" in
+  x86_64) excl='[{"runner":"ubuntu-24.04-arm"}]' ;;
+  aarch64|arm64) excl='[{"runner":"ubuntu-24.04"}]' ;;
+  *) excl='[]' ;;
+esac
+zig_cache="${XDG_CACHE_HOME:-$HOME/.cache}/arbitre/zig-cache"
+mkdir -p "$zig_cache"
+ZIG_GLOBAL_CACHE_DIR="$zig_cache" arbitre run ci --timings --var "ARBITRE_EXCLUDE=$excl" --allow-write "$zig_cache" --pass-env ZIG_GLOBAL_CACHE_DIR
+"""
+
+[tasks."ci:run:full"]
+run = """
+case "$(uname -m)" in
+  x86_64) excl='[{"runner":"ubuntu-24.04-arm"}]' ;;
+  aarch64|arm64) excl='[{"runner":"ubuntu-24.04"}]' ;;
+  *) excl='[]' ;;
+esac
+zig_cache="${XDG_CACHE_HOME:-$HOME/.cache}/arbitre/zig-cache"
+mkdir -p "$zig_cache"
+ZIG_GLOBAL_CACHE_DIR="$zig_cache" arbitre run ci --sandbox=off --timings --var "ARBITRE_EXCLUDE=$excl" --pass-env ZIG_GLOBAL_CACHE_DIR
+"""
+
+[tasks."ci:run:release"]
+run = """
+zig_cache="${XDG_CACHE_HOME:-$HOME/.cache}/arbitre/zig-cache"
+mkdir -p "$zig_cache"
+ZIG_GLOBAL_CACHE_DIR="$zig_cache" arbitre run release -e workflow_dispatch --timings --allow-write "$zig_cache" --pass-env ZIG_GLOBAL_CACHE_DIR
+"""
+
+[tasks."ci:run:runtime"]
+run = """
+case "$(uname -m)" in
+  x86_64) excl='[{"runner":"ubuntu-22.04-arm"}]' ;;
+  aarch64|arm64) excl='[{"runner":"ubuntu-22.04"}]' ;;
+  *) excl='[]' ;;
+esac
+zig_cache="${XDG_CACHE_HOME:-$HOME/.cache}/arbitre/zig-cache"
+mkdir -p "$zig_cache"
+ZIG_GLOBAL_CACHE_DIR="$zig_cache" arbitre run runtime -e workflow_dispatch --sandbox=off --timings --var "ARBITRE_EXCLUDE=$excl" --pass-env ZIG_GLOBAL_CACHE_DIR
+"""
+
 [tasks.check]
-run = "zig fmt --check build.zig src"
+run = [
+    "zig fmt --check build.zig build.zig.zon src",
+    "arbitre --shellcheck=shellcheck",
+]
 
 [tasks.test-workloads]
 depends = ["build"]
@@ -40,7 +107,7 @@ depends = ["build"]
 run = "python3 tests/compare_rootless.py zig-out/bin/zctr"
 
 [tasks.test-release]
-depends = ["release"]
+depends = ["release:check", "release:snapshot"]
 run = "bash tests/release.sh"
 
 [tasks.test-runtime]
