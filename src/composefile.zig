@@ -766,7 +766,7 @@ fn parseService(self: *Project, name: Bytes, v: Value) !Service {
         } else {
             for (try array(eh)) |item| {
                 const raw = try string(item);
-                const norm = if (mem.cutScalar(u8, raw, ':')) |_| raw else if (mem.cutScalar(u8, raw, '=')) |kv| try arena.print("{s}:{s}", .{ kv[0], kv[1] }) else return error.InvalidAddHost;
+                const norm = if (mem.cutScalar(u8, raw, '=')) |kv| try arena.print("{s}:{s}", .{ kv[0], kv[1] }) else if (mem.cutScalar(u8, raw, ':')) |_| raw else return error.InvalidAddHost;
                 try args.appendSlice(arena, &.{ "--add-host", try Options.parseAddHost(norm) });
             }
         }

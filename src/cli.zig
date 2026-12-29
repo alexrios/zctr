@@ -85,7 +85,7 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     if (self.quiet) {
         const listing = eq(args[0], "images") or eq(args[0], "ps") or (args.len >= 2 and (eq(args[0], "network") or eq(args[0], "volume")) and eq(args[1], "ls"));
         if (listing) {
-            for (args[1..]) |a| if (eq(a, "-q") or eq(a, "--quiet")) return args;
+            for (args[1..]) |a| if (eq(a, "-q") or eq(a, "--quiet") or eq(a, "--json") or eq(a, "--format=json")) return args;
             argv[raw.len] = "-q";
             args = argv[raw.len - args.len ..];
         }

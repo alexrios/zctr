@@ -93,11 +93,29 @@ fn concatUnique(arena: mem.Allocator, base: Value, over: Value) !Value {
     return .{ .array = out };
 }
 
+fn normalizeHostsMap(arena: mem.Allocator, v: Value) !Map {
+    var out: Map = .empty;
+    switch (v) {
+        .object => |m| return m.clone(arena),
+        .array => |arr| for (arr.items) |item| {
+            if (item != .string) return error.ExpectedComposeString;
+            if (mem.cutScalar(u8, item.string, '=')) |kv| {
+                try out.put(arena, kv[0], .{ .string = kv[1] });
+            } else if (mem.cutScalar(u8, item.string, ':')) |kv| {
+                try out.put(arena, kv[0], .{ .string = kv[1] });
+            } else return error.InvalidAddHost;
+        },
+        .null => return out,
+        else => return error.ExpectedComposeMapping,
+    }
+    return out;
+}
+
 fn isConcatList(k: Bytes) bool {
     return eq(k, "ports") or eq(k, "volumes") or eq(k, "cap_add") or
         eq(k, "cap_drop") or eq(k, "group_add") or eq(k, "profiles") or
         eq(k, "configs") or eq(k, "secrets") or eq(k, "expose") or
-        eq(k, "tmpfs") or eq(k, "env_file") or eq(k, "extra_hosts");
+        eq(k, "tmpfs") or eq(k, "env_file");
 }
 
 fn isKvMap(k: Bytes) bool {
@@ -113,6 +131,13 @@ pub fn mergeServiceMap(arena: mem.Allocator, base: Map, override: Map, is_extend
     for (override.keys(), override.values()) |k, v| {
         if (is_extends and eq(k, "extends")) continue;
         if (out.get(k)) |prev| {
+            if (eq(k, "extra_hosts")) {
+                var m = try normalizeHostsMap(arena, prev);
+                const ov = try normalizeHostsMap(arena, v);
+                for (ov.keys(), ov.values()) |mk, mv| try m.put(arena, mk, mv);
+                try out.put(arena, k, .{ .object = m });
+                continue;
+            }
             if (isKvMap(k)) {
                 var m = try normalizeKvMap(arena, prev);
                 const ov = try normalizeKvMap(arena, v);

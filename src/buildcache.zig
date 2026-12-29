@@ -231,6 +231,9 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     if (json) try out.writer.writeAll("]\n") else if (prune) try out.writer.print("Removed {d} build records and {d} cache mounts\n", .{ count, pruned_mounts }) else if (eq(args[0], "du") and mount_bytes > 0) try out.writer.print("build-mounts\tCACHE\t{d}\t-\n", .{mount_bytes});
     try Io.File.stdout().writeStreamingAll(init.io, out.written());
     if (prune and !json) return @import("catalog.zig").run(init, .{ .gc = false });
-    if (prune) try @import("catalog.zig").execute(init, .{ .gc = false }, &out.writer);
+    if (prune) {
+        var gc_out = Io.Writer.Allocating.init(init.arena.allocator());
+        try @import("catalog.zig").execute(init, .{ .gc = false }, &gc_out.writer);
+    }
     return 0;
 }

@@ -281,6 +281,7 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
             return files.stdout(init, "{s}\n", .{att_digest});
         }
         if (fulcio_url != null or oidc_token != null or oidc_token_file != null or (key_path == null and gpg_key == null and env_tok.len > 0)) {
+            if (oidc_token != null and oidc_token_file != null) return error.Usage;
             const furl = fulcio_url orelse "https://fulcio.sigstore.dev";
             const tok = if (oidc_token) |t| t else if (oidc_token_file) |tf|
                 mem.trim(u8, try files.readRegular(init, .cwd(), tf, 65536), " \t\r\n")
