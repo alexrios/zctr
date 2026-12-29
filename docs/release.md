@@ -110,8 +110,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.7.1
-  git push origin v0.7.1
+  git tag v0.7.2
+  git push origin v0.7.2
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published
