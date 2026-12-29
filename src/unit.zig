@@ -17,4 +17,7 @@ test {
     _ = @import("api_http.zig");
     _ = @import("buildmounts.zig");
     _ = @import("composemerge.zig");
+    _ = @import("options.zig");
+    _ = @import("layer.zig");
+    _ = @import("image.zig");
 }

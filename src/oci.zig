@@ -85,8 +85,8 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
     const user = try users.resolve(init, root, spec);
 
     if (spec.rootfs == null and !eq(spec.cwd, "/")) {
-        const wd = try layer.openPath(io, root, spec.cwd[1..], true);
-        wd.close(io);
+        const wd = try layer.resolveDir(io, arena, root, spec.cwd[1..], true);
+        wd.dir.close(io);
     }
     var mounts: std.ArrayList(Mount) = .empty;
     const shm_opts = try arena.dupe(Bytes, &.{
@@ -110,14 +110,44 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
         if (eq(m.destination, "/tmp")) tmp = true;
     }
     if (!tmp and !spec.build_step) try mounts.append(arena, try temporary(arena, "/tmp:mode=1777,size=64m"));
+    const user_mount_start = mounts.items.len;
+    const volumes = @import("volumes.zig");
+    const Tree = @import("tree.zig");
     for (spec.tmpfs) |raw| {
-        const m = try temporary(arena, raw);
-        for (mounts.items) |other| if (eq(other.destination, m.destination)) return error.DuplicateMount;
-        const dir = try layer.openPath(io, root, m.destination[1..], spec.rootfs == null);
-        dir.close(io);
+        var m = try temporary(arena, raw);
+        const rel = m.destination[1..];
+        const resolved_parent = try layer.resolveDir(
+            io,
+            arena,
+            root,
+            std.fs.path.dirname(rel) orelse "",
+            spec.rootfs == null,
+        );
+        defer resolved_parent.dir.close(io);
+        const name = std.fs.path.basename(rel);
+        const resolved_dest = try volumes.joinResolved(arena, resolved_parent.path, name);
+        try volumes.checkDestination(resolved_dest);
+        for (mounts.items[0..user_mount_start]) |other| {
+            if (eq(other.destination, resolved_dest)) return error.DuplicateMount;
+        }
+        for (mounts.items[user_mount_start..]) |other| {
+            try volumes.distinct(resolved_dest, other.destination);
+        }
+        const current = Tree.stat(resolved_parent.dir, name) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (current) |st| {
+            if (st.mode & 0o170000 != 0o040000) return error.UnsafeMountDestination;
+        } else if (spec.rootfs != null) {
+            return error.MissingMountDestination;
+        } else {
+            try resolved_parent.dir.createDir(io, name, .fromMode(0o755));
+        }
+        m.destination = resolved_dest;
         try mounts.append(arena, m);
     }
-    try @import("volumes.zig").append(init, root, spec, user, &mounts);
+    try volumes.append(init, root, spec, user, &mounts, user_mount_start);
     if (spec.build_mounts.len > 0) try @import("buildmounts.zig").appendOci(init, root, spec, user, &mounts);
     if (spec.compose_mounts.len > 0) try @import("buildmounts.zig").appendList(init, root, spec, user, spec.compose_mounts, &mounts);
 

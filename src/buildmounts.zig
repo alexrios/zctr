@@ -301,15 +301,34 @@ pub fn appendOci(init: std.process.Init, root: Dir, spec: @import("options.zig")
 pub fn appendList(init: std.process.Init, root: Dir, spec: @import("options.zig").Spec, user: users.User, list: []const Spec, mounts: *std.ArrayList(oci.Mount)) !void {
     const io = init.io;
     const arena = init.arena.allocator();
+    const Tree = @import("tree.zig");
+    const volumes = @import("volumes.zig");
     for (list) |m| {
         const clean = mem.trimStart(u8, m.target, "/");
         if (clean.len == 0) return error.ReservedMountPath;
+        const resolved_parent = try layer.resolveDir(
+            io,
+            arena,
+            root,
+            std.fs.path.dirname(clean) orelse "",
+            true,
+        );
+        defer resolved_parent.dir.close(io);
+        const base = std.fs.path.basename(clean);
+        const resolved_target = try volumes.joinResolved(arena, resolved_parent.path, base);
+        const current = Tree.stat(resolved_parent.dir, base) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
         if (m.kind == .tmpfs) {
-            const dir = try layer.openPath(io, root, clean, true);
-            dir.close(io);
+            if (current) |st| {
+                if (st.mode & 0o170000 != 0o040000) return error.UnsafeMountDestination;
+            } else {
+                try resolved_parent.dir.createDir(io, base, .fromMode(0o755));
+            }
             const sz = m.size orelse "64m";
             try mounts.append(arena, .{
-                .destination = m.target,
+                .destination = resolved_target,
                 .type = "tmpfs",
                 .source = "tmpfs",
                 .options = try arena.dupe(Bytes, &.{
@@ -322,18 +341,22 @@ pub fn appendList(init: std.process.Init, root: Dir, spec: @import("options.zig"
             continue;
         }
         if (m.file) {
-            const parent_path = std.fs.path.dirname(clean);
-            const base = std.fs.path.basename(clean);
-            const parent = if (parent_path) |pp| try layer.openPath(io, root, pp, true) else root;
-            defer if (parent_path != null) parent.close(io);
-            const stub = parent.createFile(io, base, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
-                error.IsDir => return error.MountTargetIsDirectory,
-                else => return err,
-            };
-            stub.close(io);
+            if (current) |st| {
+                if (st.mode & 0o170000 == 0o040000) return error.MountTargetIsDirectory;
+                if (st.mode & 0o170000 != 0o100000) return error.UnsafeMountDestination;
+            } else {
+                const stub = try resolved_parent.dir.createFile(io, base, .{
+                    .exclusive = true,
+                    .permissions = .fromMode(0o600),
+                });
+                stub.close(io);
+            }
         } else {
-            const dir = try layer.openPath(io, root, clean, true);
-            dir.close(io);
+            if (current) |st| {
+                if (st.mode & 0o170000 != 0o040000) return error.UnsafeMountDestination;
+            } else {
+                try resolved_parent.dir.createDir(io, base, .fromMode(0o755));
+            }
         }
         const outer_uid = if (m.uid != 0) m.uid else user.uid;
         const outer_gid = if (m.gid != 0) m.gid else user.gid;
@@ -350,7 +373,7 @@ pub fn appendList(init: std.process.Init, root: Dir, spec: @import("options.zig"
         try opts.appendSlice(arena, &.{ "bind", "nosuid", "nodev", "rprivate" });
         if (m.read_only) try opts.append(arena, "ro");
         try mounts.append(arena, .{
-            .destination = m.target,
+            .destination = resolved_target,
             .type = "bind",
             .source = m.source,
             .options = opts.items,

@@ -137,8 +137,20 @@ pub fn resolve(init: std.process.Init, spec: *Options.Spec, defaults: image.Defa
     spec.mounts = mounts.items;
 }
 
-fn distinct(a: Bytes, b: Bytes) !void {
+pub fn distinct(a: Bytes, b: Bytes) !void {
     if (eq(a, b) or beneath(a, b) or beneath(b, a)) return error.OverlappingMounts;
+}
+
+pub fn joinResolved(arena: mem.Allocator, parent: Bytes, name: Bytes) !Bytes {
+    std.debug.assert(parent.len > 0);
+    std.debug.assert(parent[0] == '/');
+    std.debug.assert(name.len > 0);
+    const out = if (eq(parent, "/"))
+        try arena.print("/{s}", .{name})
+    else
+        try arena.print("{s}/{s}", .{ parent, name });
+    try files.absolute(out);
+    return out;
 }
 
 pub fn tmpTarget(raw: Bytes) Bytes {
@@ -215,28 +227,59 @@ fn initialized(init: std.process.Init, target: Dir, m: Mount, spec: Options.Spec
     return data.realPathFileAlloc(io, ".", arena);
 }
 
-pub fn append(init: std.process.Init, root: Dir, spec: Options.Spec, user: users.User, mounts: *std.ArrayList(oci.Mount)) !void {
+pub fn append(
+    init: std.process.Init,
+    root: Dir,
+    spec: Options.Spec,
+    user: users.User,
+    mounts: *std.ArrayList(oci.Mount),
+    user_mount_start: usize,
+) !void {
+    std.debug.assert(user_mount_start <= mounts.items.len);
     const io = init.io;
     const arena = init.arena.allocator();
     for (spec.mounts, 0..) |m, i| {
         try files.absolute(m.destination);
         if (m.kind == .volume and !Runtime.validName(m.source)) return error.InvalidVolumeName;
         const path = m.destination[1..];
-        const parent = try layer.openPath(io, root, std.fs.path.dirname(path) orelse "", spec.rootfs == null);
-        defer parent.close(io);
+        const resolved_parent = try layer.resolveDir(
+            io,
+            arena,
+            root,
+            std.fs.path.dirname(path) orelse "",
+            spec.rootfs == null,
+        );
+        defer resolved_parent.dir.close(io);
         const name = std.fs.path.basename(path);
-        const current = Tree.stat(parent, name) catch |err| switch (err) {
+        const resolved_dest = try joinResolved(arena, resolved_parent.path, name);
+        try checkDestination(resolved_dest);
+        for (mounts.items[0..user_mount_start]) |other| {
+            if (eq(other.destination, resolved_dest)) return error.OverlappingMounts;
+        }
+        for (mounts.items[user_mount_start..]) |other| {
+            try distinct(resolved_dest, other.destination);
+        }
+        const current = Tree.stat(resolved_parent.dir, name) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
         if (current) |st| {
-            if (st.mode & 0o170000 != @as(u16, if (m.file) 0o100000 else 0o040000)) return error.UnsafeMountDestination;
-        } else if (spec.rootfs != null) return error.MissingMountDestination else if (m.file) {
-            const file = try parent.createFile(io, name, .{ .exclusive = true });
+            if (st.mode & 0o170000 != @as(u16, if (m.file) 0o100000 else 0o040000)) {
+                return error.UnsafeMountDestination;
+            }
+        } else if (spec.rootfs != null) {
+            return error.MissingMountDestination;
+        } else if (m.file) {
+            const file = try resolved_parent.dir.createFile(io, name, .{ .exclusive = true });
             file.close(io);
-        } else try parent.createDir(io, name, .fromMode(0o755));
+        } else {
+            try resolved_parent.dir.createDir(io, name, .fromMode(0o755));
+        }
         const source = if (m.kind == .volume) blk: {
-            const target = try parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+            const target = try resolved_parent.dir.openDir(io, name, .{
+                .iterate = true,
+                .follow_symlinks = false,
+            });
             defer target.close(io);
             break :blk try initialized(init, target, m, spec, user, current != null);
         } else blk: {
@@ -254,7 +297,7 @@ pub fn append(init: std.process.Init, root: Dir, spec: Options.Spec, user: users
         if (linux.errno(linux.mount(&z, mountpoint, null, linux.MS.BIND, 0)) != .SUCCESS) return error.BindMountFailed;
         if (!Tree.same(before, try Tree.stat(.cwd(), mountpoint))) return error.BindSourceChanged;
         try mounts.append(arena, .{
-            .destination = m.destination,
+            .destination = resolved_dest,
             .type = "bind",
             .source = try Dir.cwd().realPathFileAlloc(io, mountpoint, arena),
             .options = if (m.read_only) &.{ "bind", "ro", "nodev", "nosuid", "rprivate" } else &.{ "bind", "rw", "nodev", "nosuid", "rprivate" },

@@ -55,6 +55,146 @@ pub fn openPath(io: Io, root: Dir, path: Bytes, create: bool) !Dir {
     return dir;
 }
 
+pub const ResolvedDir = struct {
+    dir: Dir,
+    path: Bytes,
+};
+
+const max_symlink_hops: u32 = 40;
+const max_path_components: usize = 256;
+const max_resolve_steps: u32 = 1024;
+
+comptime {
+    std.debug.assert(max_symlink_hops > 0);
+    std.debug.assert(max_resolve_steps > max_path_components);
+}
+
+fn pushSegments(pending: *[max_path_components]Bytes, pending_len: *usize, raw: Bytes, allow_dotdot: bool) !void {
+    std.debug.assert(pending_len.* <= max_path_components);
+    var parts: [max_path_components]Bytes = undefined;
+    var count: usize = 0;
+    var it = mem.tokenizeScalar(u8, raw, '/');
+    while (it.next()) |part| {
+        if (mem.eql(u8, part, ".")) continue;
+        if (!allow_dotdot and !validName(part)) return error.UnsafeLayerPath;
+        if (allow_dotdot and (part.len == 0 or mem.findScalar(u8, part, 0) != null)) {
+            return error.UnsafeLayerPath;
+        }
+        if (count >= max_path_components) return error.NameTooLong;
+        parts[count] = part;
+        count += 1;
+    }
+    if (pending_len.* + count > max_path_components) return error.NameTooLong;
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        pending[pending_len.*] = parts[i];
+        pending_len.* += 1;
+    }
+}
+
+fn formatResolvedPath(arena: std.mem.Allocator, names: []const Bytes) !Bytes {
+    if (names.len == 0) return "/";
+    var total: usize = 0;
+    for (names) |part| {
+        std.debug.assert(part.len > 0);
+        total += 1 + part.len;
+        if (total >= Dir.max_path_bytes) return error.NameTooLong;
+    }
+    const out = try arena.alloc(u8, total);
+    var pos: usize = 0;
+    for (names) |part| {
+        out[pos] = '/';
+        pos += 1;
+        @memcpy(out[pos .. pos + part.len], part);
+        pos += part.len;
+    }
+    std.debug.assert(pos == total);
+    return out;
+}
+
+/// Resolve a container-relative directory path while keeping every symlink hop
+/// confined beneath `root`. Absolute targets reset to `root`, and `..` clamps
+/// at `root`. Returns both the pinned directory handle and its canonical path.
+pub fn resolveDir(io: Io, arena: std.mem.Allocator, root: Dir, path: Bytes, create: bool) !ResolvedDir {
+    if (std.fs.path.isAbsolute(path)) return error.UnsafeLayerPath;
+    var pending: [max_path_components]Bytes = undefined;
+    var pending_len: usize = 0;
+    try pushSegments(&pending, &pending_len, path, false);
+
+    var dir_stack: [max_path_components + 1]Dir = undefined;
+    var name_stack: [max_path_components]Bytes = undefined;
+    var depth: usize = 0;
+    dir_stack[0] = try root.openDir(io, ".", .{ .iterate = true });
+    var succeeded = false;
+    defer if (!succeeded) {
+        var i = depth + 1;
+        while (i > 0) {
+            i -= 1;
+            dir_stack[i].close(io);
+        }
+    };
+
+    var hops: u32 = 0;
+    var steps: u32 = 0;
+    while (steps < max_resolve_steps) : (steps += 1) {
+        if (pending_len == 0) break;
+        pending_len -= 1;
+        const part = pending[pending_len];
+        if (mem.eql(u8, part, ".")) continue;
+        if (mem.eql(u8, part, "..")) {
+            if (depth > 0) {
+                dir_stack[depth].close(io);
+                depth -= 1;
+            }
+            continue;
+        }
+        if (!validName(part)) return error.UnsafeLayerPath;
+        const current = dir_stack[depth];
+        const existing = current.statFile(io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (!create) return error.FileNotFound;
+                current.createDir(io, part, .fromMode(0o755)) catch |create_err| {
+                    if (create_err != error.PathAlreadyExists) return create_err;
+                };
+                break :blk null;
+            },
+            else => return err,
+        };
+        if (existing) |st| {
+            if (st.kind == .sym_link) {
+                hops += 1;
+                if (hops > max_symlink_hops) return error.SymLinkLoop;
+                var link_buf: [Dir.max_path_bytes]u8 = undefined;
+                const n = try current.readLink(io, part, &link_buf);
+                if (n == 0 or mem.findScalar(u8, link_buf[0..n], 0) != null) return error.UnsafeLayerPath;
+                const target = try arena.dupe(u8, link_buf[0..n]);
+                if (target[0] == '/') {
+                    while (depth > 0) {
+                        dir_stack[depth].close(io);
+                        depth -= 1;
+                    }
+                }
+                try pushSegments(&pending, &pending_len, target, true);
+                continue;
+            }
+            if (st.kind != .directory) return error.NotDir;
+        }
+        if (depth >= max_path_components) return error.NameTooLong;
+        const child = try current.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
+        name_stack[depth] = part;
+        depth += 1;
+        dir_stack[depth] = child;
+    } else return error.SymLinkLoop;
+    if (pending_len != 0) return error.SymLinkLoop;
+
+    const canonical = try formatResolvedPath(arena, name_stack[0..depth]);
+    const leaf = dir_stack[depth];
+    for (dir_stack[0..depth]) |dir| dir.close(io);
+    succeeded = true;
+    return .{ .dir = leaf, .path = canonical };
+}
+
 pub const Whiteouts = struct {
     opaque_root: bool = false,
     files: bool = false,
@@ -201,4 +341,63 @@ pub fn recoverOwners(store: *image.Store, dir: Dir, desc: image.Descriptor, limi
         try writeOwner(io, record.file, entry);
     }
     try record.replace(io);
+}
+
+test "resolveDir follows symlinks safely inside root and rejects escapes/loops" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "usr/lib/modules");
+    try tmp.dir.createDirPath(io, "run");
+    try tmp.dir.createDirPath(io, "var");
+    try tmp.dir.createDirPath(io, "etc");
+    try tmp.dir.symLink(io, "usr/lib", "lib", .{});
+    try tmp.dir.symLink(io, "/usr/lib", "abslib", .{});
+    try tmp.dir.symLink(io, "../run", "var/run", .{});
+    try tmp.dir.symLink(io, "../../../../etc", "escape", .{});
+    try tmp.dir.symLink(io, "lib", "chain", .{});
+    try tmp.dir.symLink(io, "loop_b", "loop_a", .{});
+    try tmp.dir.symLink(io, "loop_a", "loop_b", .{});
+    const file = try tmp.dir.createFile(io, "regular", .{});
+    file.close(io);
+
+    const root_res = try resolveDir(io, arena, tmp.dir, "", false);
+    defer root_res.dir.close(io);
+    try std.testing.expectEqualStrings("/", root_res.path);
+
+    const rel_res = try resolveDir(io, arena, tmp.dir, "lib/modules", false);
+    defer rel_res.dir.close(io);
+    try std.testing.expectEqualStrings("/usr/lib/modules", rel_res.path);
+
+    const created_res = try resolveDir(io, arena, tmp.dir, "lib/newdir", true);
+    defer created_res.dir.close(io);
+    try std.testing.expectEqualStrings("/usr/lib/newdir", created_res.path);
+
+    try std.testing.expectError(error.FileNotFound, resolveDir(io, arena, tmp.dir, "lib/missing", false));
+
+    const abs_res = try resolveDir(io, arena, tmp.dir, "abslib/modules", false);
+    defer abs_res.dir.close(io);
+    try std.testing.expectEqualStrings("/usr/lib/modules", abs_res.path);
+
+    const dotdot_res = try resolveDir(io, arena, tmp.dir, "var/run", false);
+    defer dotdot_res.dir.close(io);
+    try std.testing.expectEqualStrings("/run", dotdot_res.path);
+
+    const clamped_res = try resolveDir(io, arena, tmp.dir, "escape", false);
+    defer clamped_res.dir.close(io);
+    try std.testing.expectEqualStrings("/etc", clamped_res.path);
+
+    const chain_res = try resolveDir(io, arena, tmp.dir, "chain/modules", false);
+    defer chain_res.dir.close(io);
+    try std.testing.expectEqualStrings("/usr/lib/modules", chain_res.path);
+
+    try std.testing.expectError(error.SymLinkLoop, resolveDir(io, arena, tmp.dir, "loop_a", false));
+    try std.testing.expectError(error.NotDir, resolveDir(io, arena, tmp.dir, "regular/child", false));
+    try std.testing.expectError(error.UnsafeLayerPath, resolveDir(io, arena, tmp.dir, "../outside", false));
+    try std.testing.expectError(error.UnsafeLayerPath, resolveDir(io, arena, tmp.dir, "/abs", false));
 }

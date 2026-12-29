@@ -105,11 +105,55 @@ pub fn usesHostGateway(extra_hosts: []const Bytes) bool {
     return false;
 }
 
+// Linux glibc/Docker/Podman/systemd define SIGRTMIN=34 and SIGRTMAX=64.
+// zctr links musl (whose C SIGRTMIN is 35), so hardcode the ABI numbers.
+const rt_signal_min: u8 = 34;
+const rt_signal_max: u8 = 64;
+
+comptime {
+    std.debug.assert(rt_signal_min < rt_signal_max);
+    std.debug.assert(rt_signal_max <= 64);
+}
+
+fn parseSignalOffset(raw: Bytes) !u8 {
+    if (raw.len == 0 or raw.len > 2) return error.InvalidSignal;
+    for (raw) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidSignal;
+    }
+    const offset = std.fmt.parseInt(u8, raw, 10) catch return error.InvalidSignal;
+    const max_offset: u8 = rt_signal_max - rt_signal_min;
+    if (offset > max_offset) return error.InvalidSignal;
+    return offset;
+}
+
 pub fn signal(name: Bytes) !u8 {
-    const short = std.mem.cutPrefix(u8, name, "SIG") orelse name;
+    var upper_buf: [16]u8 = undefined;
+    if (name.len == 0 or name.len > upper_buf.len) return error.InvalidSignal;
+    for (name, 0..) |c, i| {
+        upper_buf[i] = std.ascii.toUpper(c);
+    }
+    const upper = upper_buf[0..name.len];
+    const short = std.mem.cutPrefix(u8, upper, "SIG") orelse upper;
+    if (short.len == 0) return error.InvalidSignal;
     if (std.meta.stringToEnum(linux.SIG, short)) |sig| return @intCast(@backingInt(sig));
+    if (eq(short, "CLD")) return @intCast(@backingInt(linux.SIG.CHLD));
+    if (eq(short, "IOT")) return @intCast(@backingInt(linux.SIG.ABRT));
+    if (eq(short, "POLL")) return @intCast(@backingInt(linux.SIG.IO));
+    if (eq(short, "RTMIN")) return rt_signal_min;
+    if (std.mem.cutPrefix(u8, short, "RTMIN+")) |rest| {
+        return rt_signal_min + try parseSignalOffset(rest);
+    }
+    if (eq(short, "RTMAX")) return rt_signal_max;
+    if (std.mem.cutPrefix(u8, short, "RTMAX-")) |rest| {
+        return rt_signal_max - try parseSignalOffset(rest);
+    }
+    for (short) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidSignal;
+    }
     const n = std.fmt.parseInt(u8, short, 10) catch return error.InvalidSignal;
-    if (n == 0 or n > 64) return error.InvalidSignal;
+    if (n == 0 or n > rt_signal_max) return error.InvalidSignal;
+    std.debug.assert(n >= 1);
+    std.debug.assert(n <= 64);
     return n;
 }
 
@@ -388,4 +432,53 @@ fn setEnv(init: std.process.Init, env: *std.StringArrayHashMapUnmanaged(Bytes), 
         break :blk try arena.print("{s}={s}", .{ name, val });
     } else return error.InvalidEnvironment;
     try env.put(arena, name, item);
+}
+
+test "signal parses standard names, aliases, real-time offsets, and rejects invalid inputs" {
+    try std.testing.expectEqual(@as(u8, 15), try signal("SIGTERM"));
+    try std.testing.expectEqual(@as(u8, 15), try signal("TERM"));
+    try std.testing.expectEqual(@as(u8, 15), try signal("sigterm"));
+    try std.testing.expectEqual(@as(u8, 9), try signal("SIGKILL"));
+    try std.testing.expectEqual(@as(u8, 17), try signal("SIGCLD"));
+    try std.testing.expectEqual(@as(u8, 6), try signal("IOT"));
+    try std.testing.expectEqual(@as(u8, 29), try signal("SIGPOLL"));
+
+    try std.testing.expectEqual(@as(u8, 34), try signal("SIGRTMIN"));
+    try std.testing.expectEqual(@as(u8, 34), try signal("RTMIN"));
+    try std.testing.expectEqual(@as(u8, 34), try signal("SIGRTMIN+0"));
+    try std.testing.expectEqual(@as(u8, 37), try signal("SIGRTMIN+3"));
+    try std.testing.expectEqual(@as(u8, 37), try signal("RTMIN+3"));
+    try std.testing.expectEqual(@as(u8, 37), try signal("sigrtmin+3"));
+    try std.testing.expectEqual(@as(u8, 49), try signal("SIGRTMIN+15"));
+    try std.testing.expectEqual(@as(u8, 64), try signal("SIGRTMIN+30"));
+
+    try std.testing.expectEqual(@as(u8, 64), try signal("SIGRTMAX"));
+    try std.testing.expectEqual(@as(u8, 64), try signal("SIGRTMAX-0"));
+    try std.testing.expectEqual(@as(u8, 63), try signal("SIGRTMAX-1"));
+    try std.testing.expectEqual(@as(u8, 50), try signal("SIGRTMAX-14"));
+    try std.testing.expectEqual(@as(u8, 34), try signal("SIGRTMAX-30"));
+
+    try std.testing.expectEqual(@as(u8, 1), try signal("1"));
+    try std.testing.expectEqual(@as(u8, 37), try signal("37"));
+    try std.testing.expectEqual(@as(u8, 64), try signal("64"));
+
+    const invalid = [_]Bytes{
+        "",
+        "SIG",
+        "0",
+        "65",
+        "+15",
+        "-15",
+        "SIGRTMIN+31",
+        "SIGRTMIN+",
+        "SIGRTMIN++3",
+        "SIGRTMIN-1",
+        "SIGRTMAX-31",
+        "SIGRTMAX-",
+        "SIGRTMAX+1",
+        "BOGUS",
+    };
+    for (invalid) |bad| {
+        try std.testing.expectError(error.InvalidSignal, signal(bad));
+    }
 }

@@ -46,12 +46,15 @@ def layer(files, compressed=False):
     return desc, digest(tar)
 
 
-def image(*layers, user="", arch=None):
+def image(*layers, user="", arch=None, stop_signal=None):
+    config = dict(Entrypoint=["/bin/busybox", "sh", "-c"], Cmd=['echo "$VAR:$PWD"'],
+                  Env=["PATH=/bin", "VAR=from-image"], WorkingDir="/work", User=user)
+    if stop_signal is not None:
+        config["StopSignal"] = stop_signal
     cfg = dict(
         architecture=arch or native, os="linux",
         rootfs=dict(type="layers", diff_ids=[diff for _, diff in layers]),
-        config=dict(Entrypoint=["/bin/busybox", "sh", "-c"], Cmd=['echo "$VAR:$PWD"'],
-                    Env=["PATH=/bin", "VAR=from-image"], WorkingDir="/work", User=user),
+        config=config,
     )
     manifest = dict(
         schemaVersion=2, mediaType="application/vnd.oci.image.manifest.v1+json",
@@ -315,8 +318,15 @@ with tempfile.TemporaryDirectory() as cache:
     (layers / isolated[1][7:] / "rootfs/work/new").write_bytes(b"other")
     run(isolated_ref, error="InvalidLayerCache")
 
+    stamp = blobs.parent.parent / "verified" / base[0]["digest"][7:]
+    assert stamp.is_file() and stamp.stat().st_size == 64
+
     cached = blobs / base[0]["digest"][7:]
     data = cached.read_bytes()
+    assert len(data) > 256
+    mid = len(data) // 2
+    cached.write_bytes(data[:mid] + bytes([data[mid] ^ 1]) + data[mid + 1:])
+    run(ref, error="DigestMismatch")
     cached.write_bytes(bytes([data[0] ^ 1]) + data[1:])
     run(ref, error="DigestMismatch")
     cached.unlink()
@@ -483,6 +493,88 @@ def test_storage(root):
     zctr("rmi", name)
     zctr("gc")
 
+    # Symlinked ancestor paths (e.g. usr-merge /lib -> usr/lib) must resolve
+    # safely inside the container root while keeping leaf and escape checks.
+    sym_base = layer({
+        "bin/busybox": busybox,
+        "lib": "usr/lib",
+        "abslib": "/usr/lib",
+        "var/run": "../run",
+        "badproc": "/proc",
+        "badetc": "/etc",
+        "loop": "loop",
+        "unsafe": "/work",
+        "usr/lib/existing/seed": b"ok",
+    })
+    sym_name = "fixture@" + image(sym_base)["digest"]
+    assert zctr("volume", "create", "symvol") == "symvol"
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}:/lib/modules:ro", sym_name,
+                "/bin/busybox cat /lib/modules/source /usr/lib/modules/source") == "changed\nchanged"
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}:/abslib/modules:ro", sym_name,
+                "/bin/busybox cat /abslib/modules/source") == "changed"
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}/source:/lib/modules/file:ro", sym_name,
+                "/bin/busybox cat /lib/modules/file") == "changed"
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}:/var/run/app:ro", sym_name,
+                "/bin/busybox cat /var/run/app/source /run/app/source") == "changed\nchanged"
+    assert zctr("run", "--rm", *flags, "--tmpfs", "/lib/scratch:size=2m", sym_name,
+                "echo ok >/lib/scratch/f && /bin/busybox cat /usr/lib/scratch/f") == "ok"
+    assert zctr("run", "--rm", *flags, "-v", "symvol:/lib/existing", sym_name,
+                "/bin/busybox cat /usr/lib/existing/seed") == "ok"
+    for bad_args, err in (
+        (("-v", f"{bind}:/unsafe"), "UnsafeMountDestination"),
+        (("-v", f"{bind}:/badproc/sub"), "ReservedMountPath"),
+        (("-v", f"{bind}:/badetc/resolv.conf"), "ReservedMountPath"),
+        (("-v", f"{bind}:/loop/sub"), "SymLinkLoop"),
+        (("-v", f"{bind}:/lib/dup", "-v", f"{bind}:/usr/lib/dup"), "OverlappingMounts"),
+    ):
+        p = subprocess.run([sys.argv[1], "run", "--rm", *flags, *bad_args, sym_name, "true"],
+                           text=True, capture_output=True, timeout=10)
+        assert p.returncode == 125 and ("zctr: " + err) in p.stderr.splitlines(), (bad_args, p.stderr)
+    zctr("volume", "rm", "symvol")
+    zctr("rmi", sym_name)
+    zctr("gc")
+
+
+def test_stop_signal(root):
+    busybox = Path(shutil.which("busybox")).read_bytes()
+    base = layer({"bin/busybox": busybox, "work/ok": b"1"}, True)
+    name = "fixture@" + image(base, stop_signal="SIGRTMIN+3")["digest"]
+    flags = ("--network=none", "--pull=never", "--userns=single")
+    zctr("run", "--rm", *flags, "--stop-signal", "SIGRTMIN+31", name, "true", error="InvalidSignal")
+    # PID 1 in a Linux PID namespace ignores unhandled signals, so install a
+    # handler for signal 37 (glibc/systemd SIGRTMIN+3) to prove delivery.
+    trap_cmd = "trap 'echo CAUGHT37; exit 37' 37; echo READY; while :; do /bin/busybox sleep 0.02; done"
+
+    def wait_ready(cid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if "READY" in zctr("logs", cid):
+                return
+            time.sleep(0.02)
+        raise AssertionError("container did not print READY")
+
+    cid = zctr("run", "-d", *flags, name, trap_cmd)
+    try:
+        info = json.loads(zctr("inspect", cid))
+        assert info["stop_signal"] == 37, info
+        wait_ready(cid)
+        zctr("stop", cid)
+        assert zctr("wait", cid) == "37"
+        assert "CAUGHT37" in zctr("logs", cid)
+    finally:
+        zctr("rm", "-f", cid)
+
+    cid2 = zctr("run", "-d", *flags, "--stop-signal", "SIGRTMIN+3", name, trap_cmd)
+    try:
+        wait_ready(cid2)
+        zctr("kill", "-s", "SIGRTMIN+3", cid2)
+        assert zctr("wait", cid2) == "37"
+        assert "CAUGHT37" in zctr("logs", cid2)
+    finally:
+        zctr("rm", "-f", cid2)
+    zctr("rmi", name)
+    zctr("gc")
+
 
 def test_persistence(root):
     base = layer({"bin/busybox": Path(shutil.which("busybox")).read_bytes(),
@@ -584,6 +676,7 @@ with tempfile.TemporaryDirectory() as cache:
     layers = root / "layers/v1"
     test_catalog(root)
     test_storage(root)
+    test_stop_signal(root)
     test_persistence(root)
     test_detached(root)
 print("Offline image catalog and garbage collection tests passed")

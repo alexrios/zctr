@@ -453,6 +453,17 @@ fn collect(store: *Store, dry_run: bool, out: *Io.Writer) !Summary {
             } else if (Content.validKey(entry.name) and !blobs.contains(entry.name)) try plan.add(store, dir, entry.name, .blob);
         }
     }
+    const verified = try subdir(io, store.dir, "verified");
+    defer if (verified) |dir| dir.close(io);
+    if (verified) |dir| {
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (temporary(entry.name) or (Content.validKey(entry.name) and !blobs.contains(entry.name))) {
+                try plan.add(store, dir, entry.name, .metadata);
+            }
+        }
+    }
     const unpacked = try subdir(io, store.dir, "layers/v1");
     defer if (unpacked) |dir| dir.close(io);
     if (unpacked) |dir| {

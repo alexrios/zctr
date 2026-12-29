@@ -167,16 +167,116 @@ pub const Store = struct {
     verified: ?*Verified = null,
 
     // A single build can reference the same base through many cached steps.
-    // Never carry a verification result across commands or a file change.
+    // On-disk stamps live under verified/<hex> so restarts skip re-hashing
+    // unchanged compressed layer blobs while still catching metadata or
+    // boundary-byte tampering.
     pub const Verified = std.StringHashMapUnmanaged(Stamp);
-    const Stamp = struct {
-        inode: std.Io.File.INode,
-        size: u64,
-        ctime: i128,
-        mtime: i128,
+    const stamp_magic = "zctrst1\x00";
+    const stamp_bytes: usize = 64;
+    const linux = std.os.linux;
 
-        fn of(st: std.Io.File.Stat) Stamp {
-            return .{ .inode = st.inode, .size = st.size, .ctime = st.ctime.nanoseconds, .mtime = st.mtime.nanoseconds };
+    comptime {
+        std.debug.assert(stamp_magic.len == 8);
+        std.debug.assert(stamp_bytes == 64);
+    }
+
+    pub const Stamp = struct {
+        dev_major: u32,
+        dev_minor: u32,
+        inode: u64,
+        size: u64,
+        ctime_sec: i64,
+        ctime_nsec: u32,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+        edge_hash: u64,
+
+        fn statFile(file: std.Io.File) !linux.Statx {
+            std.debug.assert(file.handle >= 0);
+            var st: linux.Statx = undefined;
+            const mask: linux.STATX = .{
+                .TYPE = true,
+                .INO = true,
+                .SIZE = true,
+                .CTIME = true,
+                .MTIME = true,
+            };
+            const rc = linux.statx(file.handle, "", linux.AT.EMPTY_PATH, mask, &st);
+            if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
+            if (!st.mask.TYPE or !st.mask.INO or !st.mask.SIZE or
+                !st.mask.CTIME or !st.mask.MTIME) return error.StatFailed;
+            if (st.mode & 0o170000 != 0o100000) return error.InvalidBlob;
+            return st;
+        }
+
+        fn fromStatx(st: linux.Statx, edge_hash: u64) Stamp {
+            std.debug.assert(st.mask.INO);
+            std.debug.assert(st.mask.SIZE);
+            return .{
+                .dev_major = st.dev_major,
+                .dev_minor = st.dev_minor,
+                .inode = st.ino,
+                .size = st.size,
+                .ctime_sec = st.ctime.sec,
+                .ctime_nsec = st.ctime.nsec,
+                .mtime_sec = st.mtime.sec,
+                .mtime_nsec = st.mtime.nsec,
+                .edge_hash = edge_hash,
+            };
+        }
+
+        fn edgeHash(io: std.Io, file: std.Io.File, size: u64) !u64 {
+            std.debug.assert(file.handle >= 0);
+            if (size == 0) return 0;
+            var buf: [128]u8 = undefined;
+            if (size <= buf.len) {
+                const len: usize = @intCast(size);
+                const got = try file.readPositionalAll(io, buf[0..len], 0);
+                if (got != len) return error.SourceChanged;
+                return std.hash.Wyhash.hash(size, buf[0..len]);
+            }
+            const head = try file.readPositionalAll(io, buf[0..64], 0);
+            if (head != 64) return error.SourceChanged;
+            const tail = try file.readPositionalAll(io, buf[64..128], size - 64);
+            if (tail != 64) return error.SourceChanged;
+            return std.hash.Wyhash.hash(size, &buf);
+        }
+
+        fn ofFile(io: std.Io, file: std.Io.File) !Stamp {
+            const st = try statFile(file);
+            const edge = try edgeHash(io, file, st.size);
+            return fromStatx(st, edge);
+        }
+
+        pub fn encode(self: Stamp) [stamp_bytes]u8 {
+            var out: [stamp_bytes]u8 = undefined;
+            @memcpy(out[0..8], stamp_magic);
+            std.mem.writeInt(u32, out[8..12], self.dev_major, .little);
+            std.mem.writeInt(u32, out[12..16], self.dev_minor, .little);
+            std.mem.writeInt(u64, out[16..24], self.inode, .little);
+            std.mem.writeInt(u64, out[24..32], self.size, .little);
+            std.mem.writeInt(i64, out[32..40], self.ctime_sec, .little);
+            std.mem.writeInt(u32, out[40..44], self.ctime_nsec, .little);
+            std.mem.writeInt(i64, out[44..52], self.mtime_sec, .little);
+            std.mem.writeInt(u32, out[52..56], self.mtime_nsec, .little);
+            std.mem.writeInt(u64, out[56..64], self.edge_hash, .little);
+            return out;
+        }
+
+        pub fn decode(bytes: Bytes) ?Stamp {
+            if (bytes.len != stamp_bytes) return null;
+            if (!eq(bytes[0..8], stamp_magic)) return null;
+            return .{
+                .dev_major = std.mem.readInt(u32, bytes[8..12], .little),
+                .dev_minor = std.mem.readInt(u32, bytes[12..16], .little),
+                .inode = std.mem.readInt(u64, bytes[16..24], .little),
+                .size = std.mem.readInt(u64, bytes[24..32], .little),
+                .ctime_sec = std.mem.readInt(i64, bytes[32..40], .little),
+                .ctime_nsec = std.mem.readInt(u32, bytes[40..44], .little),
+                .mtime_sec = std.mem.readInt(i64, bytes[44..52], .little),
+                .mtime_nsec = std.mem.readInt(u32, bytes[52..56], .little),
+                .edge_hash = std.mem.readInt(u64, bytes[56..64], .little),
+            };
         }
     };
 
@@ -184,7 +284,7 @@ pub const Store = struct {
         const ref = try registry.Reference.parse(init.arena.allocator(), name);
         var store = try openCache(init, .use);
         errdefer store.close();
-        inline for (.{ "refs", "blobs", "blobs/sha256", "names", "leases" }) |path| {
+        inline for (.{ "refs", "blobs", "blobs/sha256", "names", "leases", "verified" }) |path| {
             const sub = try store.dir.createDirPathOpen(init.io, path, .{
                 .permissions = .fromMode(0o700),
                 .open_options = .{ .follow_symlinks = false },
@@ -206,7 +306,6 @@ pub const Store = struct {
             .open_options = .{ .follow_symlinks = false },
         }) else try Dir.cwd().openDir(init.io, path, .{ .follow_symlinks = false });
         errdefer dir.close(init.io);
-        const linux = std.os.linux;
         var st: linux.Statx = undefined;
         if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS or
             !st.mask.UID or !st.mask.GID or !st.mask.MODE or st.uid != linux.getuid() or
@@ -292,6 +391,13 @@ pub const Store = struct {
             if (pinned and known != null and !eq(known.?, ref.selector)) return error.InvalidReference;
         }
 
+        var local_verified: Verified = .empty;
+        const owns_verified = self.verified == null;
+        if (owns_verified) self.verified = &local_verified;
+        defer if (owns_verified) {
+            self.verified = null;
+        };
+
         const cached_digest: ?Bytes = if (self.policy == .never)
             (known orelse if (pinned) ref.selector else return error.ImageNotCached)
         else if (known) |d|
@@ -371,16 +477,36 @@ pub const Store = struct {
         const d = try self.arena.dupe(u8, &value.digest);
         const desc = Descriptor{ .mediaType = mime, .digest = d, .size = value.size };
         tmp.dest_sub_path = d[7..];
+        // Capture the newly written inode before link()/replace() closes tmp.file.
+        const expected_st = try Stamp.statFile(tmp.file);
         // Concurrent builds can produce the same layer. Preserve the inode
         // readers are checking unless the existing bytes are corrupt.
+        var published = true;
         tmp.link(self.io) catch |err| {
             if (err != error.PathAlreadyExists) return err;
             const valid = self.cachedLayer(try self.blobPath(d), desc) catch |e| switch (e) {
                 error.DigestMismatch, error.SizeMismatch => false,
                 else => return e,
             };
-            if (!valid) try tmp.replace(self.io);
+            if (!valid) {
+                try tmp.replace(self.io);
+            } else {
+                published = false;
+            }
         };
+        if (published) {
+            const published_file = try objects.openFile(self.io, d[7..], .{ .follow_symlinks = false });
+            defer published_file.close(self.io);
+            const stamp = try Stamp.ofFile(self.io, published_file);
+            if (stamp.inode == expected_st.ino and stamp.dev_major == expected_st.dev_major and
+                stamp.dev_minor == expected_st.dev_minor)
+            {
+                try self.writeStamp(d[7..], stamp);
+                if (self.verified) |verified| {
+                    try verified.put(self.arena, d, stamp);
+                }
+            }
+        }
         return desc;
     }
 
@@ -511,26 +637,80 @@ pub const Store = struct {
         return result.data;
     }
 
-    fn cachedLayer(self: *Store, path: Bytes, layer: Descriptor) !bool {
-        const file = self.dir.openFile(self.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
+    fn readStamp(self: *Store, hex: Bytes) ?Stamp {
+        std.debug.assert(Content.validKey(hex));
+        std.debug.assert(hex.len == 64);
+        const dir = self.dir.openDir(self.io, "verified", .{ .follow_symlinks = false }) catch |err| {
+            switch (err) {
+                error.FileNotFound, error.NotDir => return null,
+                else => return null,
+            }
+        };
+        defer dir.close(self.io);
+        const file = dir.openFile(self.io, hex, .{ .follow_symlinks = false }) catch |err| {
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
+                else => return null,
+            }
         };
         defer file.close(self.io);
-        const st = try file.stat(self.io);
-        if (st.kind != .file) return error.InvalidBlob;
-        if (st.size != layer.size) return if (self.policy == .always) false else error.SizeMismatch;
-        const stamp = Stamp.of(st);
+        const st = file.stat(self.io) catch return null;
+        if (st.kind != .file or st.size != stamp_bytes) return null;
+        var buf: [stamp_bytes]u8 = undefined;
+        const n = file.readPositionalAll(self.io, &buf, 0) catch return null;
+        if (n != stamp_bytes) return null;
+        return Stamp.decode(&buf);
+    }
+
+    fn writeStamp(self: *Store, hex: Bytes, stamp: Stamp) !void {
+        std.debug.assert(Content.validKey(hex));
+        std.debug.assert(hex.len == 64);
+        const dir = try self.dir.createDirPathOpen(self.io, "verified", .{
+            .permissions = .fromMode(0o700),
+            .open_options = .{ .follow_symlinks = false },
+        });
+        defer dir.close(self.io);
+        const encoded = stamp.encode();
+        try @import("files.zig").atomic(self.io, dir, hex, &encoded);
+    }
+
+    fn cachedLayer(self: *Store, path: Bytes, layer: Descriptor) !bool {
+        std.debug.assert(path.len > 0);
+        try Content.validate(layer.digest);
+        const file = self.dir.openFile(self.io, path, .{ .follow_symlinks = false }) catch |err| {
+            switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            }
+        };
+        defer file.close(self.io);
+        const st = try Stamp.statFile(file);
+        if (st.size != layer.size) {
+            return if (self.policy == .always) false else error.SizeMismatch;
+        }
+        const stamp = Stamp.fromStatx(st, try Stamp.edgeHash(self.io, file, st.size));
         if (self.verified) |verified| {
             if (verified.get(layer.digest)) |known| {
                 if (std.meta.eql(known, stamp)) return true;
             }
         }
+        const hex = layer.digest[7..];
+        if (self.readStamp(hex)) |known| {
+            if (std.meta.eql(known, stamp)) {
+                if (self.verified) |verified| {
+                    try verified.put(self.arena, layer.digest, stamp);
+                }
+                return true;
+            }
+        }
         var reader = file.reader(self.io, &.{});
         const content = try Content.copy(self.io, &reader.interface, null, layer.size);
-        content.check(layer.digest, layer.size) catch |err| return if (self.policy == .always) false else err;
+        content.check(layer.digest, layer.size) catch |err| {
+            return if (self.policy == .always) false else err;
+        };
+        if (!std.meta.eql(stamp, try Stamp.ofFile(self.io, file))) return error.SourceChanged;
+        try self.writeStamp(hex, stamp);
         if (self.verified) |verified| {
-            if (!std.meta.eql(stamp, Stamp.of(try file.stat(self.io)))) return error.SourceChanged;
             try verified.put(self.arena, layer.digest, stamp);
         }
         return true;
@@ -567,6 +747,11 @@ pub const Store = struct {
             return err;
         };
         try self.dir.rename(part, self.dir, path, self.io);
+        const stamp = try Stamp.ofFile(self.io, file);
+        try self.writeStamp(layer.digest[7..], stamp);
+        if (self.verified) |verified| {
+            try verified.put(self.arena, layer.digest, stamp);
+        }
     }
 };
 
@@ -580,4 +765,26 @@ pub fn cachePath(init: std.process.Init) !Bytes {
     const cache = if (std.fs.path.isAbsolute(xdg)) xdg else try std.fs.path.join(arena, &.{ init.environ_map.get("HOME") orelse return error.MissingHome, ".cache" });
     if (!std.fs.path.isAbsolute(cache)) return error.MissingHome;
     return std.fs.path.join(arena, &.{ cache, "zctr" });
+}
+
+test "Stamp encode and decode round-trip and validation" {
+    const original = Store.Stamp{
+        .dev_major = 8,
+        .dev_minor = 2,
+        .inode = 0x1234_5678_9abc_def0,
+        .size = 363 * 1024 * 1024,
+        .ctime_sec = 1_700_000_001,
+        .ctime_nsec = 123_456_789,
+        .mtime_sec = 1_700_000_002,
+        .mtime_nsec = 987_654_321,
+        .edge_hash = 0xfedc_ba98_7654_3210,
+    };
+    const encoded = original.encode();
+    const decoded = Store.Stamp.decode(&encoded) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(original, decoded);
+
+    try std.testing.expect(Store.Stamp.decode(encoded[0 .. encoded.len - 1]) == null);
+    var bad_magic = encoded;
+    bad_magic[0] ^= 1;
+    try std.testing.expect(Store.Stamp.decode(&bad_magic) == null);
 }
