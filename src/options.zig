@@ -73,6 +73,7 @@ pub const Spec = struct {
     caps_add: []const Bytes = &.{},
     caps_drop: []const Bytes = &.{},
     labels: []const Bytes = &.{},
+    build_mounts: []const @import("buildmounts.zig").Spec = &.{},
 };
 
 pub fn signal(name: Bytes) !u8 {

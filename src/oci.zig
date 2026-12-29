@@ -111,6 +111,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
         try mounts.append(arena, m);
     }
     try @import("volumes.zig").append(init, root, spec, user, &mounts);
+    if (spec.build_mounts.len > 0) try @import("buildmounts.zig").appendOci(init, root, spec, user, &mounts);
 
     if (spec.rootfs == null and !eq(spec.network, "none")) {
         const etc = try layer.openPath(io, root, "etc", true);

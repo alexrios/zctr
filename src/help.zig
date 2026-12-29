@@ -70,7 +70,7 @@ const commands = [_]Entry{
     cmd("login", "-u USER --password-stdin [REGISTRY]", "Authenticate using a password read from standard input."),
     cmd("logout", "[REGISTRY]", "Remove saved registry credentials."),
     cmd("gc", "[--dry-run]", "Collect unreferenced layers and blobs."),
-    cmd("build", "-t IMAGE [-f FILE] [--format oci|docker] [--platform PLATFORM] [--build-arg NAME=VALUE] [--target STAGE] [--no-cache] [--pull[=POLICY]] [--network none|pasta] [-q] CONTEXT", "Build an OCI or Docker image from a local Containerfile or Dockerfile."),
+    cmd("build", "-t IMAGE [-f FILE] [--format oci|docker] [--platform PLATFORM] [--build-arg NAME[=VALUE]] [--secret SPEC] [--ssh SPEC] [--cache-from SPEC] [--cache-to SPEC] [--target STAGE] [--no-cache] [--pull[=POLICY]] [--network none|pasta] [-q] CONTEXT", "Build an OCI or Docker image from a local Containerfile or Dockerfile."),
     cmd("events", "[--container NAME] [--since TIME] [--until TIME] [--json]", "Read the local event history."),
     cmd("version", "[--json]", "Show the release, target, Zig version and build mode."),
     group("container", "Manage container definitions and processes.", &.{
@@ -109,11 +109,11 @@ const commands = [_]Entry{
         cmd("from", "[--name NAME] [--pull POLICY] [--platform PLATFORM] IMAGE|scratch", "Create a working container from an image or scratch."),
         cmd("copy", "[--chown UID[:GID]] [--chmod MODE] [--from IMAGE] CONTAINER SRC... DEST", "Copy local or image files into a stopped working container."),
         cmd("add", "[--chown UID[:GID]] [--chmod MODE] CONTAINER SRC... DEST", "Copy local files into a stopped working container."),
-        cmd("run", "[--network none|pasta] [-u USER] [-w DIR] [-e K=V] CONTAINER [--] COMMAND [ARG...]", "Execute a build command inside a stopped working container."),
+        cmd("run", "[--network none|pasta|host] [-u USER] [-w DIR] [-e K=V] CONTAINER [--] COMMAND [ARG...]", "Execute a build command inside a stopped working container."),
         cmd("config", "[OPTIONS] CONTAINER", "Update image configuration metadata on a stopped working container."),
         cmd("ls", "[--json]", "List cached build steps."),
         cmd("du", "[--json]", "Show per-step layer storage."),
-        cmd("prune", "[--json]", "Drop cached build steps and collect unreachable objects."),
+        cmd("prune", "[-f|--force] [--json]", "Drop cached build steps and collect unreachable objects."),
     }),
     group("manifest", "Create, inspect and publish multi-platform manifest lists.", &.{
         cmd("create", "LIST [IMAGE...]", "Create a local multi-platform OCI image index."),

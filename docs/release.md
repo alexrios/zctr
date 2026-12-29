@@ -36,10 +36,13 @@ separate.
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
-  without pasta. Run `mise run test` for the full 20-step offline suite,
-  covering concurrency, log rotation, interrupted transfers, runtime-loss
-  restart, Buildah working-container and multi-platform `manifest` workflows
-  (`tests/buildah_parity.py`) and Skopeo remote inspection, cross-transport
+  without pasta. Run `mise run test` for the full offline suite (`test-unit`,
+  `test.sh` and 16 Python integration suites — 48 steps total), covering
+  concurrency, log rotation, interrupted transfers, runtime-loss restart,
+  BuildKit `RUN --mount` / secrets / SSH / `COPY --link` / registry cache
+  (`tests/buildkit.py`), Docker Engine API (`tests/api.py`), Buildah
+  working-container and multi-platform `manifest` workflows
+  (`tests/buildah_parity.py`), and Skopeo remote inspection, cross-transport
   `copy`/`sync`, ECDSA P-256 sigstore `keygen`/`sign`/`verify`, `policy.json`
   enforcement and selective `image delete` (`tests/skopeo_parity.py`). Run
   once in a normal session with `buildah` and `skopeo` (or
@@ -98,8 +101,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.3.0
-  git push origin v0.3.0
+  git tag v0.4.0
+  git push origin v0.4.0
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published
