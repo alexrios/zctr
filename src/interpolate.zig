@@ -58,6 +58,17 @@ fn replacement(self: *Env, expr: Bytes, depth: u8) !Bytes {
         '+' => if (!present) return "",
         '?' => {
             if (present) return value.?;
+            const raw_msg = expr[pos + 1 ..];
+            if (raw_msg.len > 0) {
+                var clean: std.ArrayList(u8) = .empty;
+                for (raw_msg) |c| {
+                    if (c >= 0x20 and c != 0x7f) try clean.append(self.arena, c);
+                }
+                if (clean.items.len > 0) {
+                    std.debug.print("zctr: required variable {s}: {s}\n", .{ key, clean.items });
+                    return error.MissingComposeVariable;
+                }
+            }
             std.debug.print("zctr: required variable {s} is unset\n", .{key});
             return error.MissingComposeVariable;
         },

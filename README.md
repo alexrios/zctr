@@ -38,7 +38,7 @@ binary or shared libraries are required on the host.
 
 - Independent external security review and recovery after a physical host reboot
 - Broader ARM64 service workloads (full network, cgroup and database suites currently run on local x86_64)
-- Additional Compose directives (profiles, `include`, `extends`, `configs`/`secrets`, `watch`) and GPG or keyless OIDC image signing
+- Dual-stack IPv6 named networks, `host-gateway` (`--add-host`), `docker` CLI shim, and GPG or keyless OIDC image signing
 
 ## How it works
 

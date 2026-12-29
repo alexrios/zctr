@@ -73,7 +73,9 @@ pub const Spec = struct {
     caps_add: []const Bytes = &.{},
     caps_drop: []const Bytes = &.{},
     labels: []const Bytes = &.{},
+    shm_size: ?Bytes = null,
     build_mounts: []const @import("buildmounts.zig").Spec = &.{},
+    compose_mounts: []const @import("buildmounts.zig").Spec = &.{},
 };
 
 pub fn signal(name: Bytes) !u8 {
@@ -216,6 +218,9 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             try mounts.append(arena, try volumes.Mount.parse(init, v, true));
         } else if (try value(args, &pos, "--tmpfs")) |v| {
             try tmpfs.append(arena, v);
+        } else if (try value(args, &pos, "--shm-size")) |v| {
+            if (try Log.Config.parseSize(v) == 0) return error.InvalidShmSize;
+            opt.spec.shm_size = v;
         } else if (try value(args, &pos, "--log-driver")) |v| {
             if (!eq(v, "local") and !eq(v, "none")) return error.InvalidLogDriver;
             opt.spec.discard_logs = eq(v, "none");

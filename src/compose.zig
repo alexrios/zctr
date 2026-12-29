@@ -16,13 +16,15 @@ const engine = @import("engine.zig");
 const image = @import("image.zig");
 const eq = Options.eq;
 const Compose = @This();
-const Command = enum { up, down, start, stop, restart, ps, logs, exec, build, pull, config };
+const Command = enum { up, down, start, stop, restart, ps, logs, exec, build, pull, watch, config };
 const Existing = struct { entry: Runtime.Entry, spec: Options.Spec };
 const Selection = std.StringHashMapUnmanaged(void);
 
 const Flags = struct {
     cmd: Command,
-    file: ?Bytes = null,
+    files: List = .empty,
+    env_files: List = .empty,
+    profiles: List = .empty,
     name: ?Bytes = null,
     args: []const Bytes = &.{},
     chosen: Selection = .empty,
@@ -32,6 +34,8 @@ const Flags = struct {
     build: bool = false,
     no_build: bool = false,
     no_cache: bool = false,
+    no_up: bool = false,
+    once: bool = false,
     recreate: bool = false,
     remove_orphans: bool = false,
     volumes: bool = false,
@@ -46,7 +50,11 @@ const Flags = struct {
         var out = Flags{ .cmd = .config };
         while (i < args.len) : (i += 1) {
             if (try Options.value(args, &i, "--file") orelse try Options.value(args, &i, "-f")) |v| {
-                out.file = v;
+                try out.files.append(arena, v);
+            } else if (try Options.value(args, &i, "--env-file")) |v| {
+                try out.env_files.append(arena, v);
+            } else if (try Options.value(args, &i, "--profile")) |v| {
+                try out.profiles.append(arena, v);
             } else if (try Options.value(args, &i, "--project-name") orelse try Options.value(args, &i, "-p")) |v| {
                 out.name = v;
             } else break;
@@ -77,6 +85,12 @@ const Flags = struct {
                 out.recreate = true;
             } else if (cmd == .build and eq(a, "--no-cache")) {
                 out.no_cache = true;
+            } else if (cmd == .watch and eq(a, "--no-up")) {
+                out.no_up = true;
+            } else if (cmd == .watch and eq(a, "--once")) {
+                out.once = true;
+            } else if (cmd == .watch and (eq(a, "--quiet") or eq(a, "-q"))) {
+                out.quiet = true;
             } else if ((cmd == .down or cmd == .up) and eq(a, "--remove-orphans")) {
                 out.remove_orphans = true;
             } else if (cmd == .down and (eq(a, "-v") or eq(a, "--volumes"))) {
@@ -111,7 +125,12 @@ selected: Selection = .empty,
 pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     const arena = init.arena.allocator();
     const flags = try Flags.parse(arena, args);
-    const project = try Project.load(init, flags.file, flags.name);
+    const project = try Project.loadMulti(init, .{
+        .files = flags.files.items,
+        .env_files = flags.env_files.items,
+        .profiles = flags.profiles.items,
+        .project_name = flags.name,
+    });
     if (flags.cmd == .config) return config(init, project, flags);
     var runtime = try Runtime.open(init);
     defer runtime.close();
@@ -119,8 +138,36 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
     if (flags.cmd == .exec) return self.exec();
     var targets = flags.chosen.keyIterator();
     if (flags.chosen.count() == 0) {
-        for (project.order) |name| try self.selected.put(arena, name, {});
+        for (project.order) |name| {
+            const svc = project.services.get(name).?;
+            if (svc.active) try self.select(name);
+        }
     } else while (targets.next()) |name| try self.select(name.*);
+    if (flags.cmd == .watch) {
+        if (!flags.no_up) {
+            const saved_cmd = self.flags.cmd;
+            self.flags.cmd = .up;
+            self.flags.detached = true;
+            defer self.flags.cmd = saved_cmd;
+            const dir = try files.private(init.io, .cwd(), try std.fs.path.join(arena, &.{ try files.base(init, .data), "projects" }));
+            defer dir.close(init.io);
+            const lock = try dir.createFile(init.io, project.owner, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
+            defer lock.close(init.io);
+            try self.scan();
+            _ = try self.prepare();
+            try self.up();
+        }
+        return @import("compose_watch.zig").run(init, .{
+            .project = project,
+            .selected = self.selected,
+            .file_args = flags.files.items,
+            .env_file_args = flags.env_files.items,
+            .profile_args = flags.profiles.items,
+            .project_name = flags.name,
+            .quiet = flags.quiet,
+            .once = flags.once,
+        });
+    }
     const follow = flags.cmd == .up and !flags.detached;
     {
         const dir = try files.private(init.io, .cwd(), try std.fs.path.join(arena, &.{ try files.base(init, .data), "projects" }));
@@ -141,6 +188,7 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
             .down => {
                 try self.stop(true);
                 try self.clean();
+                project.cleanResources();
             },
             .stop => try self.stop(false),
             .start, .restart => {
@@ -157,7 +205,9 @@ pub fn run(init: std.process.Init, args: []const Bytes) !u8 {
 fn config(init: std.process.Init, project: Project, flags: Flags) !u8 {
     if (flags.quiet) return 0;
     if (flags.services) {
-        for (project.order) |name| _ = try files.stdout(init, "{s}\n", .{name});
+        for (project.order) |name| {
+            if (project.services.get(name).?.active) _ = try files.stdout(init, "{s}\n", .{name});
+        }
         return 0;
     }
     var doc = project.doc;
@@ -169,6 +219,13 @@ fn config(init: std.process.Init, project: Project, flags: Flags) !u8 {
             if (b.object.getPtr("args")) |args| try redact(project.arena, args);
         };
     }
+    if (doc.object.getPtr("secrets")) |secs| if (secs.* == .object) {
+        for (secs.object.values()) |*sv| {
+            if (sv.* == .object) {
+                if (sv.object.getPtr("environment")) |ev| ev.* = .{ .string = "<redacted>" };
+            }
+        }
+    };
     return files.json(init, doc);
 }
 
@@ -186,7 +243,7 @@ fn redact(arena: mem.Allocator, value: *std.json.Value) !void {
 fn select(self: *Compose, name: Bytes) anyerror!void {
     const service = self.project.services.get(name) orelse return error.UnknownService;
     if ((try self.selected.getOrPut(self.project.arena, name)).found_existing) return;
-    if (self.flags.cmd == .up or self.flags.cmd == .start) for (service.needs) |dep| try self.select(dep.service);
+    if (self.flags.cmd == .up or self.flags.cmd == .start or self.flags.cmd == .watch) for (service.needs) |dep| try self.select(dep.service);
 }
 
 fn scan(self: *Compose) !void {
@@ -321,7 +378,9 @@ fn waitFor(self: *Compose, name: Bytes, condition: Project.Condition) !void {
 fn startOne(self: *Compose, name: Bytes) !void {
     const item = self.existing.getPtr(name) orelse return error.ServiceNotCreated;
     if ((try self.runtime.lookup(item.entry.id)).active) return;
-    for (self.project.services.get(name).?.needs) |dep| try self.waitFor(dep.service, dep.condition);
+    const svc = self.project.services.get(name).?;
+    try self.project.stageResources(svc);
+    for (svc.needs) |dep| try self.waitFor(dep.service, dep.condition);
     _ = try engine.start(self.project.init, item.entry.id, false);
 }
 
@@ -353,6 +412,7 @@ fn up(self: *Compose) !void {
             _ = try r.control(old.entry.id, .{ .stop = null });
             _ = try r.control(old.entry.id, .{ .remove = false });
         }
+        try self.project.stageResources(service);
         var id: Bytes = undefined;
         _ = try engine.launchOptions(self.project.init, service.options, true, &id);
         created[count] = id;

@@ -241,14 +241,104 @@ RUN --network=none --mount=type=cache,target=/var/cache/bk,id=bench \
     return results
 
 
+def bench_case_3(binary, samples):
+    results = {"case": "case-3-compose", "samples": samples}
+    docker_ver = subprocess.check_output(["docker", "compose", "version", "--short"], text=True).strip()
+    zctr_ver = subprocess.check_output([binary, "version"], text=True).strip()
+    results["docker_compose_version"] = docker_ver
+    results["zctr_version"] = zctr_ver
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        env = os.environ.copy()
+        for k, sub in (("RUNTIME_DIR", "run"), ("DATA_HOME", "data"), ("CACHE_HOME", "cache"), ("CONFIG_HOME", "config")):
+            p = root / sub
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env["XDG_" + k] = str(p)
+        env.pop("ZCTR_CONFIG", None)
+        env["BENCH_SECRET"] = "compose-bench-secret"
+
+        base_tar = root / "base.tar"
+        bb = Path(shutil.which("busybox")).read_bytes()
+        with tarfile.open(base_tar, "w") as tf:
+            ti = tarfile.TarInfo("bin/busybox")
+            ti.size = len(bb)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(bb))
+            for link in ("sh", "sleep", "cat"):
+                sl = tarfile.TarInfo(f"bin/{link}")
+                sl.type = tarfile.SYMTYPE
+                sl.linkname = "busybox"
+                tf.addfile(sl)
+        tag = "local/bench-ce:v1"
+        subprocess.run([binary, "import", str(base_tar), tag], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "import", str(base_tar), tag], check=True, stdout=subprocess.DEVNULL)
+
+        proj = root / "proj"
+        proj.mkdir()
+        (proj / "app.cfg").write_text("bench=true\n")
+        (proj / "compose.yaml").write_text(f"""configs:
+  app_cfg:
+    file: ./app.cfg
+secrets:
+  api_tok:
+    environment: BENCH_SECRET
+services:
+  app:
+    image: {tag}
+    stop_grace_period: 0s
+    command: ["/bin/sleep", "60"]
+    configs:
+      - source: app_cfg
+        target: /etc/app.cfg
+    secrets:
+      - api_tok
+  debug:
+    image: {tag}
+    profiles: [debug]
+    command: ["/bin/sleep", "60"]
+""")
+        (proj / "override.yaml").write_text("""services:
+  app:
+    labels:
+      bench.override: "1"
+""")
+        base_args = ["-p", "zbench", "-f", "compose.yaml", "-f", "override.yaml"]
+        try:
+            def z_cfg():
+                subprocess.check_call([binary, "compose", *base_args, "config", "-q"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def d_cfg():
+                subprocess.check_call(["docker", "compose", *base_args, "config", "-q"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def z_up_down():
+                subprocess.check_call([binary, "compose", *base_args, "up", "-d"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call([binary, "compose", *base_args, "down"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def d_up_down():
+                subprocess.check_call(["docker", "compose", *base_args, "up", "-d"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["docker", "compose", *base_args, "down"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            z_cfg(); d_cfg(); z_up_down(); d_up_down()
+            results["metrics"] = {
+                "compose_config_quiet": {"zctr": timed(z_cfg, samples), "docker_compose": timed(d_cfg, samples)},
+                "compose_up_down_cfg_secret_override": {"zctr": timed(z_up_down, min(samples, 7)), "docker_compose": timed(d_up_down, min(samples, 7))},
+            }
+        finally:
+            subprocess.run(["docker", "compose", *base_args, "down", "-v"], env=env, cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["docker", "rmi", "-f", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["1", "2"], required=True)
+    parser.add_argument("--case", choices=["1", "2", "3"], required=True)
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    res = bench_case_1(str(args.binary.resolve()), args.samples) if args.case == "1" else bench_case_2(str(args.binary.resolve()), args.samples)
+    fn = {"1": bench_case_1, "2": bench_case_2, "3": bench_case_3}[args.case]
+    res = fn(str(args.binary.resolve()), args.samples)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

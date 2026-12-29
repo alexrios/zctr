@@ -89,11 +89,18 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
         wd.close(io);
     }
     var mounts: std.ArrayList(Mount) = .empty;
+    const shm_opts = try arena.dupe(Bytes, &.{
+        "nosuid",
+        "nodev",
+        "noexec",
+        "mode=1777",
+        if (spec.shm_size) |sz| try arena.print("size={d}", .{try @import("logs.zig").Config.parseSize(sz)}) else "size=64m",
+    });
     try mounts.appendSlice(arena, &.{
         .{ .destination = "/proc", .type = "proc", .source = "proc", .options = &.{ "nosuid", "nodev", "noexec", "ro" } },
         .{ .destination = "/dev", .type = "tmpfs", .source = "tmpfs", .options = &.{ "nosuid", "mode=755", "size=4m" } },
         .{ .destination = "/dev/pts", .type = "devpts", .source = "devpts", .options = &.{ "nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620" } },
-        .{ .destination = "/dev/shm", .type = "tmpfs", .source = "shm", .options = &.{ "nosuid", "nodev", "noexec", "mode=1777", "size=64m" } },
+        .{ .destination = "/dev/shm", .type = "tmpfs", .source = "shm", .options = shm_opts },
     });
     var tmp = false;
     for (spec.tmpfs) |raw| {
@@ -112,6 +119,7 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
     }
     try @import("volumes.zig").append(init, root, spec, user, &mounts);
     if (spec.build_mounts.len > 0) try @import("buildmounts.zig").appendOci(init, root, spec, user, &mounts);
+    if (spec.compose_mounts.len > 0) try @import("buildmounts.zig").appendList(init, root, spec, user, spec.compose_mounts, &mounts);
 
     if (spec.rootfs == null and !eq(spec.network, "none")) {
         const etc = try layer.openPath(io, root, "etc", true);
