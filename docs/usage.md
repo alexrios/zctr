@@ -1,7 +1,8 @@
 # Running and managing containers
 
-`zctr` runs foreground and detached rootless Linux containers through `crun`
-without a background daemon. Every command rejects UID 0. See
+`zctr` runs foreground and detached rootless Linux containers through
+statically linked `libcrun` without a background daemon. Every command rejects
+UID 0. See
 [Install and upgrade](install.md) for kernel, library and binary setup, and
 [CLI and configuration](cli.md) for the full command index.
 
@@ -176,10 +177,10 @@ containers place `upper` and `work` under `$XDG_DATA_HOME/zctr/containers/<id>`,
 while `--rm` and ephemeral runs use `tmpfs`.
 
 `zctr` ships as one binary. For detached runs, it re-execs `/proc/self/exe`
-as a Linux child subreaper (`zctr-watch`) and invokes `crun run --detach`;
-`crun` exits once the PID file is written, leaving `zctr-watch` (plus `pasta`
-when pasta networking is active) to adopt the workload, rotate logs and
-record exit status.
+as a Linux child subreaper (`zctr-watch`) and starts the workload via embedded
+`libcrun` in detached mode; the launcher exits once the PID file is written,
+leaving `zctr-watch` (plus `pasta` when pasta networking is active) to adopt
+the workload, rotate logs and record exit status.
 
 ## Networking
 
@@ -251,7 +252,8 @@ zctr rm -f limited
 ```
 
 The supervisor creates a private cgroup v2 subtree in the delegated user
-session and verifies requested limits before starting `crun`. `--memory`
+session and verifies requested limits before starting the container via
+embedded `libcrun`. `--memory`
 (`-m`) and `--memory-swap` round up to the host page size; `--memory-swap`
 represents memory plus swap, requires `--memory`, disables swap when equal to
 `--memory`, and accepts `-1` for unlimited swap. `--cpu-shares` (`2..262144`)

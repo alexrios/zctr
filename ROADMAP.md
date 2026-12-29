@@ -40,8 +40,11 @@ loopback registry and the service tests in isolated XDG directories.
 
 Two builds from separate directories with independent compiler caches
 produced byte-identical tarballs for both targets. A clean install under a
-temporary home ran Alpine 3.25.1. These local packages target glibc 2.36
-and the baseline CPU for each architecture. No binary release was uploaded.
+temporary home ran Alpine 3.25.1. Those historical `92f2394` packages targeted
+glibc 2.36 and external crun 1.14.1, and no binary release was uploaded.
+Current `HEAD` builds static `musl` binaries bundling `libcrun 1.32` (plus
+`libarchive`, `libyaml`, `zlib`, `zstd`, `json-c`, `libcap` and `libseccomp`)
+and publishes via GoReleaser and `alexrios/homebrew-tap`.
 
 | Environment | Verified coverage | Limits |
 | --- | --- | --- |

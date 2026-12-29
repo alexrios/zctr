@@ -10,8 +10,9 @@ Use a disposable checkout, a regular account and the [host prerequisites](instal
 The offline suite (`mise run test`) requires Python 3.11 or newer, Bash,
 `util-linux` `unshare`, a static `busybox`, `pasta` (from `passt`)
 with writable `/dev/net/tun` and unprivileged user, mount and network
-namespaces (`libcrun`, `libarchive`, `libyaml`, `zlib` and `zstd` are statically
-compiled into `zctr` via `build.zig`). Installing the `zstd` CLI enables
+namespaces (`libcrun`, `libocispec`, `json-c`, `libcap`, `libseccomp`, `BLAKE3`,
+`libarchive`, `libyaml`, `zlib` and `zstd` are statically compiled into `zctr`
+via `build.zig`; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). Installing the `zstd` CLI enables
 the zstd layer fixture. Side-by-side external parity checks in `mise run test`
 also exercise **Buildah 1.33.7** (`tests/buildah_parity.py`, skipped when
 `buildah` is absent or `NoNewPrivs` is active) and **Skopeo 1.13.3**
@@ -71,7 +72,9 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
 `v*` tag is pushed.
 
 - [ ] Ensure the `GH_PAT` repository secret is configured on `alexrios/zctr`
-  with write access (`contents: write`) to `alexrios/homebrew-tap`:
+  with write access (`contents: write`) to `alexrios/homebrew-tap`
+  (`.github/workflows/release.yml` maps `GH_PAT` to GoReleaser's
+  `HOMEBREW_TAP_GITHUB_TOKEN`):
 
   ```sh
   gh secret set GH_PAT --repo alexrios/zctr
@@ -95,8 +98,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.1.0
-  git push origin v0.1.0
+  git tag v0.2.0
+  git push origin v0.2.0
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published

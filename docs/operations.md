@@ -79,8 +79,8 @@ A per-container `zctr-health` timer runs only for a configured check. The
 manual `healthcheck run` command returns 0 on success, 1 on probe failure and
 125 on an engine error; timeouts record exit code `124`. The engine discards
 probe output and updates `health.json` (`status`, `failing_streak`,
-`checked_at_ms`, `exit_code`, `timed_out`). Probes run via `crun exec` inside
-the container's PID and mount namespaces: on timeout `zctr` kills direct
+`checked_at_ms`, `exit_code`, `timed_out`). Probes run via embedded `libcrun`
+inside the container's PID and mount namespaces: on timeout `zctr` kills direct
 descendants of the probe process, **but processes that double-fork detach from
 the probe tree, reparent to container PID 1, and survive timeout cleanup**,
 counting against `--pids-limit` (`pids.max`) and leaving zombies if PID 1 does

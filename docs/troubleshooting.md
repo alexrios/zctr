@@ -22,12 +22,12 @@ A foreground process returns its exit code. CLI and setup errors return 125.
 | Symptom | Check |
 | --- | --- |
 | RequiresUnprivilegedUser | Use a regular account with a nonzero real and effective UID. |
-| UserNamespaceUnavailable or PrivateMountsUnavailable | Check `unshare --user --map-root-user --mount true` in the intended session. Consult the host administrator about available user namespaces. |
+| UserNamespaceUnavailable, PrivateMountsUnavailable or IdMappingFailed | Check `unshare --user --map-root-user --mount true` in the intended session. On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`, install the AppArmor profile shown in [Install and upgrade](install.md#ubuntu-apparmor-user-namespaces). |
 | MissingSubordinateIds, MissingMapHelpers or UnmappedImageUser | Check `/etc/passwd` (or numeric UID entries in `/etc/subuid` and `/etc/subgid`), verify `/usr/bin/newuidmap` and `/usr/bin/newgidmap` exist at those exact paths, and check the image's `User`. Single-ID mode only represents container root. |
 | InsufficientSubordinateIds | `--userns=keep-id` requires `UID < subuid_count` and `0 < GID < subgid_count` in `/etc/subuid` and `/etc/subgid`; layer extraction and `chown` also fail if an archive UID/GID exceeds the mapped range. |
 | MapHelpersBlockedByNoNewPrivileges | The launching session has `NoNewPrivs` set, preventing `/usr/bin/newuidmap` and `/usr/bin/newgidmap` from changing IDs. Use a regular login session or `--userns=single`. |
 | RootfsMustBeOwnedByCaller or RootfsChanged | `--rootfs DIR` must be a non-`/` directory owned by the calling UID whose device and inode remain unchanged during startup. |
-| ContainerStartFailed | Read the earlier error on stderr. Check `crun`, the image entrypoint, the working directory and required mounts. Try a foreground run with disposable data. |
+| ContainerStartFailed | Read the earlier error on stderr. Check the image entrypoint, the working directory and required mounts. Try a foreground run with disposable data. |
 | NoMatchingPlatform | Check `zctr image inspect IMAGE`. A previous platform-specific pull may have moved the local tag. Pull the native platform or select another reference. |
 | ImageTooLarge, ContentTooLarge or TooManyLayers | Per-image limits are `128` layers, `512 MiB` per compressed layer blob, `1 GiB` uncompressed tar data, `4 MiB` JSON metadata and `1100 MiB` (`4096` entries) for `load`, `import` and archive transports. |
 | PolicyRejectedImage, SignatureRequired, InvalidImageSignature or SignatureIdentityMismatch | Check `--policy` or `$XDG_CONFIG_HOME/zctr/policy.json`, the public key and `signedIdentity`. Cached `--pull=missing` hits and `load` or `import` archives skip `policy.json`; pass `--pull=always` to re-verify against the registry. See [signing and policy.json](images.md#signing-and-policyjson). |

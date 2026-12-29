@@ -136,9 +136,10 @@ checks that stopping the workload still reports exit code 137.
 
 ## Follow-up on detached supervisor memory
 
-Detached launches now invoke `crun run --detach` under `zctr-watch` as a
-Linux child subreaper and drop clean executable pages after startup with
-`madvise(MADV_DONTNEED)`. `crun` exits once the PID file is published,
+Detached launches use `zctr-watch` as a Linux child subreaper (originally
+introduced with `crun run --detach`, now called in-process via statically
+linked `libcrun 1.32`) and drop clean executable pages after startup with
+`madvise(MADV_DONTNEED)`. The launcher exits once the PID file is published,
 leaving one `zctr-watch` supervisor per detached container (`1,210 KiB`
 PSS alongside `1,496 KiB` BusyBox PSS with `--network=none` in a fresh
 `tests/benchmark.py` sample). In separate sequential Alpine ramps on the

@@ -16,8 +16,10 @@ with disposable data before relying on the engine for a service.
 | Compose | Built in (`libyaml` is statically linked into `zctr`). See [supported fields](compose.md#supported-fields). |
 
 The developer workstation used Linux 7.1.5, ext4 and passt
-20240220; `build.zig` compiles pinned `libcrun` 1.32, `libarchive` 3.8.12, `libyaml` 0.2.7,
-`zlib` 1.4 and `zstd` 1.6.0 into the static `musl` binary. An older kernel or
+20240220; `build.zig` compiles pinned `libcrun` 1.32 (`libocispec`, `BLAKE3`),
+`json-c` 0.19, `libcap` 2.78, `libseccomp` 2.6.2, `libarchive` 3.8.12,
+`libyaml` 0.2.7, `zlib` 1.4 and `zstd` 1.6.0 into the static `musl` binary
+(see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). An older kernel or
 different distribution may lack specific features. zctr does not change host
 policy. `zctr` ships as a single executable; internal helpers such as the
 detached subreaper (`zctr-watch`) and health monitor (`zctr-health`) re-exec
@@ -45,8 +47,29 @@ latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
 ```
 
-Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.1.0`) to pin a release or
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.2.0`) to pin a release or
 `ZCTR_INSTALL_DIR` to change the target directory.
+
+### Ubuntu AppArmor user namespaces
+
+On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`,
+`zctr run` fails with `IdMappingFailed` until an AppArmor profile grants
+`userns` to the installed binary:
+
+```sh
+sudo tee /etc/apparmor.d/zctr >/dev/null <<EOF
+abi <abi/5.0>,
+include <tunables/global>
+
+profile zctr $HOME/.local/bin/zctr flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+
+  include if exists <local/zctr>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/zctr
+```
 
 ### GitHub Releases (manual)
 

@@ -35,7 +35,7 @@ The builder implements a subset of the
 | Instruction | Supported behavior |
 | --- | --- |
 | FROM | Image, `scratch` or previous stage, with optional `--platform=PLATFORM`. `AS` names the stage. |
-| RUN | Shell or JSON argv. crun executes the command in a disposable rootless container with pasta or `--network=none` on the native platform. |
+| RUN | Shell or JSON argv. Embedded `libcrun` executes the command in a disposable rootless container with pasta or `--network=none` on the native platform. |
 | COPY | Local paths, final-component globs, directory contents, JSON paths and `--from=STAGE_OR_IMAGE` by stage name, number or image reference. Numeric `--chown` and octal `--chmod`. Use a trailing slash to create a new directory. Existing directories and links are resolved inside the image with Linux openat2. Dangling destination links are rejected. |
 | ADD | Local non-archive files and directories only (`--chown` and `--chmod` supported). Remote URLs fail, and sources ending in `.tar`, `.tgz`, `.tar.gz`, `.tar.xz`, `.tar.bz2` or `.tar.zst` are rejected with `AddArchiveUnsupported` — use `COPY` to copy archive files without extraction. |
 | WORKDIR, USER | Absolute or relative working directory, named or numeric user. |

@@ -6,8 +6,8 @@ can still change.
 
 zctr builds, signs, pulls, copies and pushes OCI and Docker images (from a
 Containerfile or scripted working containers), manages multi-platform manifest
-lists, checks digests and runs containers through
-[crun](https://github.com/containers/crun) with shared read-only layers,
+lists, checks digests and runs containers through statically linked
+[libcrun](https://github.com/containers/crun) with shared read-only layers,
 persistent OverlayFS writes, volumes, interactive terminals, `pasta` (from
 [passt](https://passt.top/)), named networks, cgroup limits and bounded logs.
 It also runs multi-service projects from a Compose file.
@@ -23,7 +23,9 @@ zctr run --rm alpine cat /etc/alpine-release
 ```
 
 Prebuilt static Linux binaries (`amd64` and `arm64`, linked against `musl` with
-`libcrun`, `libarchive`, `libyaml`, `zlib` and `zstd` bundled) are published on
+`libcrun`, `libocispec`, `json-c`, `libcap`, `libseccomp`, `BLAKE3`,
+`libarchive`, `libyaml`, `zlib` and `zstd` bundled — see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) are published on
 [GitHub Releases](https://github.com/alexrios/zctr/releases). To build from
 source instead, run `mise trust && mise install && mise run build`.
 
@@ -64,4 +66,4 @@ still the operator's responsibility.
 
 [Container filesystems](docs/filesystems.md) · [Named networks](docs/networks.md) · [Compose](docs/compose.md) · [Operations](docs/operations.md) · [Troubleshooting](docs/troubleshooting.md)
 
-[Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [Release checklist](docs/release.md) · [AGPL-3.0-only](LICENSE)
+[Benchmarks](docs/performance.md) · [Roadmap and verification](ROADMAP.md) · [Release checklist](docs/release.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [AGPL-3.0-only](LICENSE)
