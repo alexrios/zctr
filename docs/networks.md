@@ -24,26 +24,39 @@ keeps outbound `pasta` access. Stop a container before changing whether it has
 outbound access (`StopToChangeOutboundAccess`). Explicit `host` and `none`
 modes and `--rootfs` containers cannot join a named network.
 
-- `network create [--internal] [--ipv6[=true|false]] NAME` assigns one `/24`
-  IPv4 subnet from `10.231.1.0/24` through `10.231.254.0/24` and, by default
-  (`--ipv6=true`; note Compose `enable_ipv6` defaults to `false`), a matching
-  ULA IPv6 `/64` subnet `fd7a:6374:7200:<prefix>::/64` (lowercase unpadded hex
-  `<prefix>`, up to **254** named networks, `NetworkLimit`). Pass
-  `--ipv6=false` for an IPv4-only network. Avoid overlapping host routes. Each
-  network supports up to **253** container endpoints (`.2` through `.254`,
-  `NetworkFull`).
-- Repeat `--network NAME` up to **eight** times per container (`NetworkLimit`).
-  Each `--network` accepts up to **16** `--network-alias` names
-  (`InvalidNetworkAlias`). `network connect [--alias NAME] NETWORK CONTAINER`
+- `network create [--internal] [--ipv6[=true|false]] [-d|--driver bridge] [-o|--opt KEY=VAL] [--subnet CIDR] [--gateway IP] NAME`
+  assigns one `/24` IPv4 subnet from `10.231.1.0/24` through `10.231.254.0/24`
+  and, by default (`--ipv6=true`; note Compose `enable_ipv6` defaults to
+  `false`), a matching Unique Local Address (ULA, RFC 4193) IPv6 `/64` subnet
+  `fd7a:6374:7200:<prefix>::/64` (lowercase unpadded hex `<prefix>`, up to
+  **254** named networks, `NetworkLimit`). `-d`/`--driver` accepts `bridge` or
+  `zctr` (`UnsupportedNetworkDriver` otherwise). `-o`/`--opt` (up to **32**
+  entries, `InvalidNetworkOption`) persists options such as
+  `com.docker.network.driver.mtu` for Docker-view `Options`. `--subnet` and
+  `--gateway` are **compatibility no-ops**: non-empty values are silently
+  discarded without CIDR validation while `zctr` allocates its own subnet
+  range. Avoid overlapping host routes. Each network supports up to **253**
+  container endpoints (`.2` through `.254`, `NetworkFull`).
+- Repeat `--network NAME` (or alias `--net NAME`) up to **eight** times per
+  container (`NetworkLimit`). Each `--network` accepts up to **16**
+  `--network-alias` names (`InvalidNetworkAlias`). `network connect [--alias NAME] NETWORK CONTAINER`
   (up to 16 `--alias` flags) and `network disconnect NETWORK CONTAINER` update
   the saved definition and, when running, hot-update the namespace helper if
   the kernel permits `setns` via `pidfd`.
-- `network ls [-q|--json]` (also honoring global `-q|--quiet`, except combined
-  with `--json`) lists named networks; both `network ls --json` and
-  `network inspect NAME` show `ipv6`, `ipv6_subnet` (or `null`), and member
-  IDs, names, aliases, IPv4/IPv6 addresses and active state as JSON. Stopped
-  containers keep their address reservations; `network rm NAME` (`NetworkInUse`)
-  and `network prune` skip networks with saved or running members.
+- `network ls [-q|--json|-f|--format FORMAT] [--filter KEY=VALUE]` lists named
+  networks. Global `-q` applies unless `-q`/`--quiet`, `--json`, `--format`, or
+  `--format=...` is present. `--filter` supports `name=...` (leading `^` /
+  trailing `$` anchor matching, not general regexes) and `driver=bridge|zctr`.
+- Native `network ls --json` and `network inspect NAME` show `ipv6`,
+  `ipv6_subnet` (or `null`), and member IDs, names, aliases, IPv4/IPv6
+  addresses and active state (**not** `options`). Native `network inspect`
+  reads only the first `NAME`; pass `--format` or invoke via the `docker` shim
+  to inspect multiple networks or read Docker-view `Options`. Stopped containers
+  keep their address reservations; `network rm NAME` (`NetworkInUse`) and
+  `network prune` skip networks with saved or running members.
+- For port publishing (`-p` / `--publish`), `HOST_IP:CONTAINER_PORT` and
+  `[IPV6]:CONTAINER_PORT` (case-insensitive `/tcp` or `/udp`) allocate an
+  ephemeral host port (`0`); see [Networking](usage.md#networking).
 - The local UDP resolver on `127.0.0.11:53` answers `A` and (when IPv6 is
   enabled) `AAAA` queries (case-insensitive) for active container/Compose
   service names, network aliases, **32-character full container IDs** and

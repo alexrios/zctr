@@ -42,26 +42,21 @@ separate.
   unprivileged user namespaces,
   `/dev/net/tun` and a delegated cgroup v2 subtree (`cpu`, `cpuset`, `io`,
   `memory`, `pids`) on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
-  `ubuntu-24.04-arm` (`aarch64`) runners to execute all 51 `zig build test`
-  steps (failing loudly if prerequisites are unavailable on hosted runners).
+  `ubuntu-24.04-arm` (`aarch64`) runners to execute all `23` `zig build test`
+  build steps (`31` Zig unit tests, `test.sh`, and `21` Python suites = `53`
+  total checks; failing loudly if prerequisites are unavailable on hosted
+  runners).
   Inspect skipped steps and record each host limitation.
   The [manual native runtime workflow](https://github.com/alexrios/zctr/actions/workflows/runtime.yml)
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
-  without pasta. Run `mise run test` for the full offline suite (`test-unit`,
-  `test.sh` and 19 Python integration suites — 51 `zig build test` steps),
-  covering concurrency, log rotation, interrupted transfers, runtime-loss
-  restart, [keyless Fulcio/OIDC and GPG signing](images.md#signing-and-policyjson)
-  plus the [`docker` CLI shim](cli.md#docker-cli-shim) (`tests/trust_ci.py`), dual-stack IPv4/IPv6 networks and `host-gateway`
-  (`tests/host_gateway.py`), BuildKit `RUN --mount` / secrets / SSH /
-  `COPY --link` / registry cache (`tests/buildkit.py`), Compose ergonomics
-  and `compose watch` (`tests/compose_ergonomics.py`), Docker Engine API
-  (`tests/api.py`), Buildah working-container and multi-platform `manifest` workflows
-  (`tests/buildah_parity.py`), and Skopeo remote inspection, cross-transport
-  `copy`/`sync`, ECDSA P-256 sigstore `keygen`/`sign`/`verify`, `policy.json`
-  enforcement and selective `image delete` (`tests/skopeo_parity.py`). Run
-  once in a normal session with `buildah` and `skopeo` (or
+  without pasta. Run `mise run test` for the full offline suite (`23`
+  `zig build test` build steps: `31` Zig unit tests, `test.sh`, and `21` Python
+  suites = `53` total checks). See [ROADMAP.md](../ROADMAP.md) for per-suite
+  coverage including Buildah/Skopeo parity, Engine API, BuildKit, Compose,
+  dual-stack IPv6, signing, `docker` shim, rootless `--privileged`, and Go
+  templates. Run once in a normal session with `buildah` and `skopeo` (or
   `ZCTR_FETCH_SKOPEO=1`) so live reference-tool comparisons are not skipped,
   and verify clean teardown even on failure.
 - [ ] Run `mise run test-alpine` for public pulls, rootless networking and
@@ -80,6 +75,9 @@ separate.
   and `htpasswd` on `PATH`. It pulls Alpine and pushes only to a disposable
   loopback registry. Check retry, authentication, reuse of existing blobs
   and logout.
+- [ ] Run optional live nested-runtime gates `mise run test-dind`
+  (`zctr`-in-`zctr` and `docker:27-dind`) and `mise run test-kind` (`kind`
+  cluster creation, image build/load, Pod/Service HTTP and zero-orphan cleanup).
 - [ ] Inspect test process lifetimes, mount points, volume references and
   cgroup cleanup. Compare [benchmarks](performance.md) on the same host.
 

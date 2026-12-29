@@ -40,7 +40,8 @@ zctr rm demo
   a single flattened layer with `--squash`), applying any metadata set
   through `zctr builder config` and enforcing the standard
   [image layer ceilings](images.md#local-catalog-and-garbage-collection)
-  (`512 MiB` stored / `1 GiB` uncompressed). `--rm` removes the stopped
+  (`2 GiB` stored / `4 GiB` uncompressed; tar packing capped at `1 GiB`). `--rm`
+  removes the stopped
   container after publication. The default tag is `local/snapshot:<short-id>`.
   Runtime environment overrides and mounted volumes are excluded. Files
   written by applications can contain secrets; inspect changes before

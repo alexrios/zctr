@@ -120,8 +120,9 @@ on a resource name.
   `user`, `group_add`, `cap_add`, `cap_drop`, `stdin_open`, `tty`,
   `read_only`, `tmpfs`, `shm_size` (default `64m`, see [`--shm-size`](usage.md)),
   `labels` (list or map), `expose` (validated port/range metadata), `init`
-  (validated boolean for compatibility; detached containers already use the
-  host-side `zctr-watch` subreaper unconditionally) and `develop.watch` (or
+  (validated boolean accepted for compatibility; `zctr` does **not** inject an
+  in-container PID 1 init reaper — the host-side `zctr-watch` subreaper only
+  reaps host children outside the container PID namespace) and `develop.watch` (or
   service-level `x-develop.watch`, with `action: sync|sync+restart|rebuild`,
   `path`, `target` and `ignore`).
   A string command is split into arguments. Specify a shell explicitly for

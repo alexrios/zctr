@@ -31,7 +31,9 @@ keys (`reference`, `digest`, `manifest_digest`, `config_digest`, `platform`,
 `created`, `config`, `environment_keys`, `layers`, `diff_ids`), whereas
 remote inspection (`--remote` or `docker://IMAGE`) replaces `created` with
 `Created` and adds Skopeo-compatible capitalized fields (`Name`, `Digest`,
-`Architecture`, `Os`, `Labels`). Both modes redact `config.Env` values to key names
+`Architecture`, `Os`, `Labels`). Passing `-f`/`--format` (cannot be combined
+with `--platform`) or invoking via the `docker` shim emits Docker-shaped array
+output (`Id`, `RepoTags`, `RepoDigests`). Both modes redact `config.Env` values to key names
 in `environment_keys`. Passing `image inspect --config` prints the raw OCI
 or Docker configuration JSON blob unredacted, **including full `Env` values**.
 Published image history, command lines and labels are public metadata, so
@@ -100,12 +102,12 @@ Per-image and archive limits enforced during pull, build, load and import:
 
 - At most **128 layers** per image (`TooManyLayers`) and **4 MiB** per
   manifest or config JSON document (`ContentTooLarge`).
-- At most **512 MiB** of compressed/stored layer data per image or single
+- At most **2 GiB** of compressed/stored layer data per image or single
   layer (`ImageTooLarge` / `ContentTooLarge`), plus one temporary uncompressed
   tar file in `blobs/sha256` per concurrent compressed-layer writer.
-- At most **1 GiB** of uncompressed tar data and **500,000** tar entries per
+- At most **4 GiB** of uncompressed tar data and **500,000** tar entries per
   layer (`ContentTooLarge` / `TooManyEntries`).
-- At most **1100 MiB** and **4,096** outer tar entries when reading `load` or
+- At most **4 GiB** and **4,096** outer tar entries when reading `load` or
   `import` archives (`ExpectedTarFile` / `ContentTooLarge` / `TooManyEntries`).
 
 ## Authentication
@@ -170,12 +172,14 @@ requires a **new** destination directory (staged and renamed atomically);
 use `zctr copy ... oci:DIR[:TAG]` instead to merge or update tags inside an
 existing OCI layout. OCI layouts and OCI tar archives preserve multi-platform
 image indexes when all member manifests are cached and `--platform` is
-omitted. `--format docker` writes `manifest.json`, a config JSON and
-uncompressed layer tars for a single image.
+omitted. `--format docker` writes `manifest.json` (with normalized Docker
+`RepoTags`), `repositories`, a config JSON and uncompressed layer tars for a
+single image. The `docker save` shim defaults to `--format=docker` unless
+`--format` is specified.
 
 `load [-i|--input PATH] [--name IMAGE] [--platform linux/ARCH] [PATH]` and
 `import [-i|--input PATH] [--platform linux/ARCH] TAR IMAGE` validate all
-archive paths, descriptors and layer digests before assigning a tag (`1100 MiB`
+archive paths, descriptors and layer digests before assigning a tag (`4 GiB`
 and `4,096` outer entries max), and do **not** evaluate `policy.json`.
 `import` wraps a flat root filesystem tar (plain, gzip or zstd) with `/bin/sh`
 and a default `PATH`. Use `-` for stdin or stdout; tar output to a terminal is
@@ -354,10 +358,10 @@ when `XDG_CONFIG_HOME` is unset):
   already complete in `$XDG_CACHE_HOME/zctr` under the default `--pull=missing`
   policy, or when ingesting local archives via `zctr load` and `zctr import`,
   `policy.json` is bypassed. Pass `--pull=always` (or set `"pull": "always"` in
-  [config.json](cli.md#defaults)) to re-verify registry signatures on launch,
-  or ingest archives through `zctr copy --policy FILE oci-archive:... containers-storage:...`
-  (note that non-registry transports only evaluate `reject` and
-  `insecureAcceptAnything` rules, not signatures).
+  [config.json](cli.md#defaults)) to re-verify registry signatures on launch.
+  `zctr copy --policy FILE oci-archive:... containers-storage:...` enforces
+  `reject` and `insecureAcceptAnything` rules on local archives, but does
+  **not** verify signatures on non-registry transports.
 
 `policy.json` and key files are opened with `O_NOFOLLOW` regular-file checks
 without automatic `0600` mode or UID enforcement. Store private keys in a

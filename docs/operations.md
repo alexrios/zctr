@@ -49,8 +49,10 @@ return `LogsUnavailable`. Logs persist across `stop` and workload exit until
 `stats [--no-stream] [--json] CONTAINER` samples point-in-time cgroup v2
 counters (`cpu_usec`, `memory_bytes`, `pids`, `oom_kills`; `--no-stream` is a
 no-op compatibility flag because `stats` always emits one snapshot).
-`top [--json] CONTAINER` lists host PIDs and `/proc/<pid>/comm` names in the
-container's `payload/cgroup.procs`. Both require a running container and
+`top [--json] CONTAINER` lists host PIDs and `/proc/<pid>/comm` names across
+`payload/cgroup.procs` and any nested cgroup v2 subdirectories created inside
+`payload/` (up to `4096` directories and depth `64`, covering `systemd` and
+nested runtimes). Both require a running container and
 delegated user-session cgroup v2 controllers (`CgroupDelegationUnavailable`
 otherwise); see [Resource limits](usage.md#resource-limits).
 

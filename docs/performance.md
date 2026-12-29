@@ -150,7 +150,7 @@ lookups on `create`.
 
 ## On-demand Docker API vs Docker 29.8.1
 
-Measured on local Linux 7.1.5 x86_64 (`ReleaseSafe`, 15 warm samples,
+Measured on local Linux 7.1.5 x86_64 (`ReleaseSafe`, `0.2.0-dev` era, 15 warm samples,
 `python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 1 --samples 15`,
 raw data in [results.json](../benchmarks/case-1-docker-api/results.json))
 against the local `dockerd 29.8.1` daemon. Idle `zctr api serve` RSS measured

@@ -9,14 +9,16 @@ Containerfile or scripted working containers), manages multi-platform manifest
 lists, checks digests and runs containers through statically linked
 [libcrun](https://github.com/containers/crun) with shared read-only layers,
 persistent OverlayFS writes, volumes, interactive terminals, `pasta` (from
-[passt](https://passt.top/)), named networks, cgroup limits and bounded logs.
+[passt](https://passt.top/)), named dual-stack networks, cgroup limits,
+bounded logs, an opt-in Docker Engine API, a `docker` CLI shim, and rootless
+`--privileged` support for Docker-in-Docker and `kind`.
 It also runs multi-service projects from a Compose file.
 
 ```sh
 # Debian/Ubuntu (.deb with bundled AppArmor userns profile, starting with v0.8.0)
 ARCH=$(dpkg --print-architecture)
-curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v0.8.0/zctr_0.8.0_linux_${ARCH}.deb"
-sudo apt install "./zctr_0.8.0_linux_${ARCH}.deb"
+curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v0.8.1/zctr_0.8.1_linux_${ARCH}.deb"
+sudo apt install "./zctr_0.8.1_linux_${ARCH}.deb"
 
 # Homebrew on Linux (x86_64 and aarch64 static binary)
 brew install alexrios/tap/zctr

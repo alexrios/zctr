@@ -69,6 +69,8 @@ release, see the [`local/pasta` note](#ubuntu-apparmor-user-namespaces) below
 while retaining `/etc/apparmor.d/zctr`. `sudo dpkg --purge zctr` removes the
 package, `/etc/apparmor.d/zctr`, `/etc/apparmor.d/local/zctr` (including any
 local overrides placed there), disable symlinks and AppArmor cache files.
+Note that CI does not test `apt install` dependency resolution or `pasta`
+enforce-mode signaling under the `.deb` profile.
 
 ### Homebrew (Linux x86_64 and aarch64)
 
@@ -119,10 +121,13 @@ On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`,
 `userns` to the installed binary. The profile uses `flags=(unconfined)` to
 assign the named label `zctr` and allow `userns` without sandboxing `zctr`
 itself. The `.deb` package installs and loads `/etc/apparmor.d/zctr` for
-`/usr/bin/zctr` automatically; use the manual profile below for
-`$HOME/.local/bin/zctr`, Homebrew/Linuxbrew or source installs (remove the
-manual `/etc/apparmor.d/zctr` before switching to the `.deb` package, since
-non-interactive `dpkg` keeps modified conffiles):
+`/usr/bin/zctr` **exclusively**: if a second binary (such as
+`$HOME/.local/bin/zctr` or a Homebrew build) shadows `/usr/bin/zctr` earlier
+on `PATH`, it will still fail with `PermissionDenied` / `IdMappingFailed`
+until `command -v zctr` matches the profiled path. Use the manual profile
+below for `$HOME/.local/bin/zctr`, Homebrew/Linuxbrew or source installs
+(remove the manual `/etc/apparmor.d/zctr` before switching to the `.deb`
+package, since non-interactive `dpkg` keeps modified conffiles):
 
 ```sh
 ZCTR_BIN="$(command -v zctr)"
@@ -146,7 +151,7 @@ can reject signals from **any** install using the named `profile zctr`
 (including the `.deb` package), logging
 `apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`. Write the
 receive rule to `/etc/apparmor.d/local/pasta`, add an include to the
-distro-owned `/etc/apparmor.d/usr.bin.pasta` only if missing (note that future
+distro-owned `/etc/apparmor.d/usr.bin.pasta` only if missing (future
 `passt` upgrades may prompt about the modified conffile), and reload it:
 
 ```sh

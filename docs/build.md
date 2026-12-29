@@ -49,10 +49,11 @@ select a target platform for `FROM` and `ARG` defaults. Stages execute
 in order. `--pull` (`--pull=always`) refreshes base and `COPY --from`
 images, and `--pull=never` requires cached images; uncached or `--pull`
 registry fetches evaluate [policy.json](images.md#signing-and-policyjson)
-before downloading layers. Built layers and images are subject to the same
+before downloading layers. Built layers and images follow the
 [image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
-(`128` layers, `512 MiB` compressed layer data, `1 GiB` uncompressed tar
-data). Cross-platform `RUN` execution and heredocs are unsupported. A normal
+(`128` layers, `2 GiB` compressed, `4 GiB` uncompressed); tar packing for
+individual built step layers is capped at `1 GiB`. Cross-platform `RUN`
+execution and heredocs are unsupported. A normal
 runtime mounts tmpfs on `/tmp`; build steps keep `/tmp` in the stage
 filesystem so later `COPY --from` steps can read files written there.
 

@@ -203,11 +203,13 @@ zctr rm -f web
 
 Repeat `-p` or `--publish [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]` up
 to 128 mappings (`TooManyPorts`). `ADDRESS` defaults to `127.0.0.1`; omitting
-`HOST_PORT` (such as `127.0.0.1::80` or `:80`) or setting `0` selects an
-ephemeral host port reported by `zctr port`. Specify a non-loopback address only when external access is intended. Pass
-`--add-host HOST:IP` (repeatable, supporting IPv4/IPv6 literals or
-`host-gateway`; ignored on `--rootfs` runs) or `--host-gateway` to add
-`/etc/hosts` entries and opt into `pasta` host-gateway access (`--no-map-gw`
+`HOST_PORT` (such as `127.0.0.1::80`, `:80`, or `127.0.0.1:80/tcp` /
+`[::1]:80/udp` with case-insensitive protocol) or setting `0` selects an
+ephemeral host port reported by `zctr port`. Specify a non-loopback address
+only when external access is intended. Pass `--add-host HOST:IP` (repeatable,
+supporting IPv4/IPv6 literals or `host-gateway`; ignored on `--rootfs` runs) or
+`--host-gateway` to add `/etc/hosts` entries and opt into `pasta` host-gateway
+access (`pasta --no-map-gw`, which blocks host loopback via the gateway IP,
 stays enabled by default). For private dual-stack IPv4/IPv6 networks, aliases
 and internal DNS (`127.0.0.11`), see [Named networks](networks.md).
 
@@ -237,11 +239,17 @@ or runtime directory (`EngineStorageBindForbidden`). Use `--userns=keep-id`
 when the workload must read or write bind-mounted files as the caller's numeric
 UID/GID, and `:ro` or `readonly` for read-only mounts. Destinations must be
 absolute, symlink-free, non-overlapping and distinct from reserved paths
-(`/`, `/dev`, `/proc`, `/sys`, `/etc/resolv.conf`, `/etc/hosts`). At most 128
-combined mounts and `--tmpfs` entries are allowed (`TooManyMounts`).
+(`/`, `/dev`, `/proc`, `/sys`, `/etc/resolv.conf`, `/etc/hosts`;
+`/etc/hostname` is intentionally overridable, and `--privileged` skips its
+generated `/etc/hostname` bind mount when the user mounts `/etc/hostname`
+explicitly). At most 128 combined mounts and `--tmpfs` entries are allowed
+(`TooManyMounts`).
 
 `volume rm NAME` deletes one unreferenced volume. `volume prune` deletes **all
-unreferenced volumes**, including named ones.
+unreferenced volumes**, including named ones. `rm [-f|--force] [-v|--volumes] CONTAINER [CONTAINER...]`
+(also `-fv`/`-vf`, up to **128** targets per call) removes one or more
+containers; when `-v`/`--volumes` is passed, unreferenced anonymous volumes
+attached to each removed container are deleted as well.
 
 ## Resource limits
 
@@ -288,18 +296,95 @@ a nested OCI namespace when `UID < subuid_count` and `0 < GID < subgid_count`
 (`InsufficientSubordinateIds` otherwise). Pass `-u` (`--user name[:group]`)
 and repeatable `--group-add` to select container identities.
 
-All processes run with `noNewPrivileges: true`. `single` mode grants zero
-capabilities; mapped container root (`private`, or `keep-id` with `-u 0`)
-receives `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETGID`,
-`SETUID` and `NET_BIND_SERVICE`, adjustable with `--cap-drop ALL` and
-`--cap-add NAME`. Every container receives a read-only `/proc` with sensitive
-paths masked (`/proc/kcore`, `/proc/keys`, `/sys/firmware`,
-`/sys/devices/virtual/powercap`, etc.) and a fixed non-overridable seccomp
-denylist blocking mount, kernel module, keyring, tracing, BPF, `unshare`,
-`setns` and `userfaultfd` syscalls. Because seccomp uses a denylist and
-container UID `0` maps to the host caller, run trusted images and avoid
-exposing sensitive host paths. For signature verification with `policy.json`,
-see [Image distribution](images.md#signing-and-policyjson).
+By default (without `--privileged`), processes run with `noNewPrivileges: true`.
+`single` mode grants zero capabilities; mapped container root (`private`, or
+`keep-id` with `-u 0`) receives `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`,
+`KILL`, `SETGID`, `SETUID` and `NET_BIND_SERVICE`, adjustable with
+`--cap-drop ALL` and `--cap-add NAME`. Under `--privileged`, all 41 Linux
+capabilities (`CAP_CHOWN` through `CAP_CHECKPOINT_RESTORE`) and
+`noNewPrivileges: false` apply inside the private user namespace. Every
+non-`--privileged` container receives a read-only `/proc` with sensitive paths
+masked (`/proc/kcore`, `/proc/keys`, `/sys/firmware`,
+`/sys/devices/virtual/powercap`, etc.) and a fixed seccomp denylist blocking
+mount, kernel module, keyring, tracing, BPF, `unshare`, `setns` and
+`userfaultfd` syscalls unless explicitly relaxed by `--security-opt` or
+`--privileged`. Because seccomp uses a denylist and container UID `0` maps to
+the host caller, run trusted images and avoid exposing sensitive host paths.
+For signature verification with `policy.json`, see
+[Image distribution](images.md#signing-and-policyjson).
+
+Additional runtime flags on `run` and `create` (`--privileged` is also
+accepted on `exec`):
+
+- `--security-opt OPT`: accepts `seccomp=unconfined` (omits `linux.seccomp`),
+  `apparmor=unconfined` and `label=disable` (compatibility no-ops; `zctr` does
+  not attach container AppArmor or SELinux labels).
+- `--cgroupns private|host`: selects the cgroup namespace (`private` is the
+  default under `--privileged`).
+- `--sysctl KEY=VALUE` (up to **64** entries, `TooManySysctls`): sets namespaced
+  kernel parameters matching `net.`, `fs.mqueue.`, `kernel.shm`, `kernel.sem` or
+  `kernel.msg` prefixes.
+- `--device PATH[:CONTAINER_PATH[:PERM]]` (up to **32** entries,
+  `TooManyDevices`): bind-mounts safe character devices (`/dev/fuse`,
+  `/dev/net/tun`, `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom`, `/dev/tty`). Any `:PERM` suffix (`r`, `w`, `m`) is currently
+  syntax-validated and discarded; devices are always mounted `rw`.
+- `--init=false`: accepted as a compatibility no-op (`--init` and
+  `--init=true` fail with exit status `125`). `zctr-watch` runs outside the
+  container PID namespace and does **not** inject an in-container PID 1 init
+  reaper.
+
+## System containers, DinD and rootless `kind`
+
+Docker-in-Docker (`DinD`) and Kubernetes-in-Docker (`kind`) rely on
+`--privileged`, which remains **strictly rootless**: `zctr` still rejects host
+`UID 0` and promotes `--userns=auto` to `private` (requiring `/etc/subuid` and
+`/etc/subgid`; `--privileged` combined with `--userns=single` fails with exit
+status `125` on `run`/`create`, while `--userns=keep-id` is not rejected by
+that check). `exec --privileged` currently applies the privileged profile
+without re-checking the target container's original `--userns=single` mode.
+
+Within the private user namespace, `--privileged` changes these defaults:
+
+- **Capabilities & seccomp:** all 41 Linux capabilities (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`), `noNewPrivileges: false`, and `linux.seccomp` omitted.
+- **Paths & propagation:** `maskedPaths` and `readonlyPaths` cleared; `rootfsPropagation: "rshared"` (recursive shared mount propagation needed for `mount --make-rshared /` inside `dockerd`/`systemd`).
+- **Mounts:** `/proc` read-write, `/sys` (`sysfs`, read-only), `/sys/fs/cgroup` (`cgroup2`, read-write), `--cgroupns=private` by default, and host `/dev/fuse` and `/dev/net/tun` bind-mounted when present.
+- **Private `/etc/*` files:** bundle-generated `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` mount read-write unless `--read-only` is set (explicit bind mounts on `/etc/hostname` are preserved). **Caution:** with `--privileged --network=host`, the **host's** `/etc/resolv.conf` is bind-mounted with `rw` options (still subject to host file permissions).
+- **Console persistence:** detached `--tty` runs keep the PTY slave open in `zctr-watch` until PID 1 exits so `systemd` containers can close and reopen `/dev/console` without losing logs.
+
+For Docker CLI compatibility, `docker run` / `docker create` translates
+`--userns=host` to `--userns=private` (see [CLI shim](cli.md#docker-cli-shim)).
+
+Host prerequisites for nested engines and `kind`:
+
+- Delegated cgroup v2 (`Delegate=cpu cpuset io memory pids` on
+  `user@.service`; see [Install](install.md#systemd-cgroup-v2-cpuset-delegation)).
+- Accessible `/dev/fuse`, `/dev/net/tun`, `subuid`/`subgid` ranges, and
+  kernel netfilter NAT modules. `kind` (`v0.33.0` + `kindest/node:v1.37.0`) was
+  verified with default `kube-proxy` `iptables` mode (`iptables-legacy` NAT on
+  Linux 7.1.5); other `kube-proxy` modes or restricted kernels are untested.
+- On Ubuntu 24.04+ with `kernel.apparmor_restrict_unprivileged_userns=1`,
+  install the `.deb` package at `/usr/bin/zctr` so `/etc/apparmor.d/zctr`
+  grants `userns` (ensure no shadowing `~/.local/bin/zctr` precedes it on
+  `PATH`).
+
+```sh
+# zctr-in-zctr (mount the static binary; --network=none cannot pull inside)
+zctr run --rm --privileged --network=none \
+  -v "$(command -v zctr):/usr/local/bin/zctr:ro" alpine:latest sh
+
+# docker:27-dind via the docker CLI shim (DOCKER_TLS_CERTDIR= disables TLS)
+zctr docker run -d --privileged --name dind -e DOCKER_TLS_CERTDIR= docker:27-dind
+zctr docker exec dind docker run --rm alpine:latest uname -s
+zctr docker rm -fv dind
+
+# kind (installed separately; verified with v0.33.0) using a docker -> zctr symlink
+mkdir -p ~/.local/share/zctr-kind-bin
+ln -sf "$(command -v zctr)" ~/.local/share/zctr-kind-bin/docker
+PATH="$HOME/.local/share/zctr-kind-bin:$PATH" \
+  KIND_EXPERIMENTAL_PROVIDER=docker \
+  kind create cluster --name zctr-kind --wait 180s
+```
 
 ## Logs, image cache and tests
 
@@ -311,11 +396,11 @@ see [Image distribution](images.md#signing-and-policyjson).
 - **Local image catalog and layer cache**: `zctr images`, `rmi` and `gc`
   manage `$XDG_CACHE_HOME/zctr` (retaining tagged images, digest pins, leased
   containers, all cached platform manifests in multi-platform indexes, and
-  `build-v1` build steps until `zctr builder prune`), enforcing per-image
-  caps of `128` layers, `512 MiB` compressed layer blobs and `1 GiB`
-  uncompressed tar data. See
-  [Local catalog and garbage collection](images.md#local-catalog-and-garbage-collection).
+  `build-v1` build steps until `zctr builder prune`). See
+  [image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
+  (`128` layers, `2 GiB` compressed, `4 GiB` uncompressed).
 - **Test suites**: Offline unit and integration suites (`mise run test`),
   live Alpine (`mise run test-alpine`), service workloads
-  (`mise run test-workloads`) and Buildah/Skopeo parity gates are documented
+  (`mise run test-workloads`), DinD (`mise run test-dind`), `kind`
+  (`mise run test-kind`) and Buildah/Skopeo parity gates are documented
   in the [Release checklist](release.md).

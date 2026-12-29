@@ -104,11 +104,15 @@ and are removed automatically after they start and exit.
 
 ## Known limits
 
-- Live log streaming (`follow=1`) and interactive PTY hijacking (`Connection:
-  Upgrade`) over the HTTP API are not yet implemented.
+- Live log streaming (`follow=1`) and interactive PTY hijacking
+  (`Connection: Upgrade`) over the HTTP API are not yet implemented.
 - `POST /images/prune`, `POST /volumes/prune`, and `POST /networks/prune`
   run the real cleanup commands but currently return empty deleted arrays and
   `SpaceReclaimed: 0`.
 - `GET /containers/{id}/archive` buffers the response tarball up to `64 MiB`.
-- `POST /containers/create` maps `HostConfig.Binds` and `PortBindings`; the
-  long-form `HostConfig.Mounts` array is not yet translated.
+- `POST /containers/create` maps `HostConfig.Binds` and `PortBindings`; it does
+  not yet translate `HostConfig.Mounts`, `Privileged`, `SecurityOpt`, `Sysctls`,
+  `Devices`, `CgroupnsMode`, `ShmSize` or `ExtraHosts`.
+- `SecurityOptions` reports `name=seccomp,profile=default` for compatibility,
+  reflecting `zctr`'s fixed seccomp denylist rather than Docker's allowlist or
+  per-container `--privileged`/`seccomp=unconfined` overrides.

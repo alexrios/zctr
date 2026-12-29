@@ -11,9 +11,9 @@ the image, root filesystem or exec target. Later arguments, including
 | Task | Commands |
 | --- | --- |
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
-| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` (`--version`) |
+| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `context inspect`, `generate systemd`, `version` (`--version`) |
 | [Engine API](api.md) | `api serve`, `generate systemd-socket` |
-| [Docker CLI shim](#docker-cli-shim) | `generate docker-shim`, `docker` (or `argv[0] == "docker"`) |
+| [Docker CLI shim](#docker-cli-shim) | `generate docker-shim`, `docker` / `podman` / `nerdctl` (via `argv[0]` or `zctr <flavor>`) |
 | [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
@@ -113,47 +113,100 @@ case-sensitive substring matching. IDs and digests use prefixes.
 `label=KEY` matches label presence and `label=KEY=VALUE` matches exact pairs
 (set with `-l` / `--label` on `run` and `create`; bare `KEY` stores `""`).
 Other values use exact matches. Sorts are ascending by default; prefix a field
-with `-` to reverse it. `network ls` accepts `-q` and `--json`.
+with `-` to reverse it.
 
 | List | Filters | Sort fields |
 | --- | --- | --- |
 | `ps` | `id`, `name`, `image`, `label`, `status` | `id`, `name`, `image`, `status`, `created` |
 | `images` | `name`, `digest` | `name`, `digest`, `size`, `layers` |
 | `volume ls` | `name`, `dangling=true` or `false` | `name`, `references` |
+| `network ls` | `name` (`^`/`$` anchors), `driver=bridge\|zctr` | — |
 
 `ps` shows active containers unless `-a` (`--all`) or a `status` filter is
 present. In the human-readable table, a manual `stop` is grouped under
 `exited` only when no `--filter` is passed; passing any `--filter` or
 `--json` distinguishes `created`, `starting`, `running`, `paused`,
-`restarting`, `stopped` and `exited`.
+`restarting`, `stopped` and `exited`. On `ps`, `-f` is **only** `--filter` (use
+`--format` for formatting). On `network ls`, `-f name=PAT` or `-f driver=DRV`
+selects `--filter`, while `--format` or `-f` with a template/format selects
+output formatting.
 
 Global `-q` (`--quiet`) sets `ZCTR_QUIET=1`, suppresses pull and build
 progress, and selects identifier-only output in `ps`, `images`,
-`volume ls`, `network ls` and `list-tags` (`ZCTR_QUIET=1` in the calling
-environment has the same effect on progress and `list-tags`). Program
-output remains visible. `--debug` reports the public command, execution
-phase and elapsed time without printing arguments. `--diagnostics=text`
-(default) or `--diagnostics=json` selects error formatting; `json` writes
-the final engine error as a JSON object on the last line of stderr while
-earlier progress, runtime messages and application stderr remain text.
-`version --json` includes the architecture, compiler version and build mode.
+`volume ls`, `network ls` and `list-tags` (unless `-q`/`--quiet`, `--json`,
+`--format`, or `--format=...` is already given). `ZCTR_QUIET=1` in the calling
+environment has the same effect on progress and `list-tags`. `--debug` reports
+the public command, execution phase and elapsed time without printing arguments.
+`--diagnostics=text` (default) or `--diagnostics=json` selects error
+formatting; `json` writes the final engine error as a JSON object on the last
+line of stderr while earlier progress, runtime messages and application stderr
+remain text. `version --json` includes the architecture, compiler version and
+build mode; `version --short` prints `zctr version <version>`.
+
+`info` (alias for `system info`) accepts `--json` and `-f`/`--format` with
+`json`, `{{json .}}` or Go templates. Its JSON output merges native fields with
+Docker/nerdctl (`CgroupVersion`, `CgroupDriver`, `Driver`, `SecurityOptions`,
+`MemoryLimit`, `PidsLimit`, `CPUShares`) and Podman (`host.cgroupVersion`,
+`host.cgroupControllers`, `host.security.rootless`) fields; note that
+`SecurityOptions` reports `name=seccomp,profile=default` for compatibility
+(representing `zctr`'s fixed seccomp denylist, not Docker's allowlist).
+
+A bounded, zero-recursion Go `text/template` subset is supported via `--format`
+(and `-f` except on `ps`) on `info`, `ps`, `inspect`, `image inspect` (without
+`--platform`), `network ls`, `network inspect` and `context inspect`:
+
+- Field traversal (`.ID`, `.Config.Labels`, `.Host.CgroupVersion`; `HostIP`/`HostIp` aliased)
+- Builtins: `json`, `index`, `printf`, `len`, `eq`, `ne`, `not`, `and`, `or`, `:=` assignment, and `.Label "KEY"` on `ps` rows
+- Control flow: `{{range ...}}...{{end}}`, `{{with ...}}...{{end}}`, `{{if ...}}...{{else}}...{{end}}`
+
+Native `zctr inspect`, `zctr image inspect`, `zctr network inspect` and
+`zctr ps --json` preserve their native JSON schemas. For `inspect`,
+`image inspect` and `network inspect`, Docker-compatible array/object views
+activate when invoked via the `docker` shim (`basename(argv[0]) == "docker"` or
+`zctr docker ...`) **or** when **any** `--format`/`-f` argument is passed
+(`podman`/`nerdctl` invocations keep native schemas on `inspect`).
 
 ## `docker` CLI shim
 
-Invoking `zctr docker ...` or symlinking `zctr` as `docker` on `PATH` (or
-installing the script printed to stdout by `zctr generate docker-shim`, e.g.
+Invoking `zctr docker ...`, `zctr podman ...`, `zctr nerdctl ...` or symlinking
+`zctr` as `docker`, `podman` or `nerdctl` on `PATH` (or installing the script
+printed to stdout by `zctr generate docker-shim`, e.g.
 `zctr generate docker-shim > ~/.local/bin/docker && chmod +x ~/.local/bin/docker`,
-or `scripts/docker-shim.sh`) translates common Docker CLI idioms directly to
-native `zctr` commands without a daemon:
+or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
+`zctr` commands without a daemon:
 
 - `docker build` / `docker buildx build` / `docker builder build`: maps to
   `build` (drops `--load` and `--progress`; maps `--pull=true` to
   `--pull=always` and `--pull=false` to `--pull=missing`; `--push` requires
   `-t`/`--tag` and runs `push` for the last `-t` tag after a successful build).
-- `docker -v` / `docker --version`: maps to `version`.
-- `docker info` / `docker version`: maps `-f`/`--format` values containing
-  `json` to `--json` (`docker info` routes to `system info`). Unrecognized
-  flags on `version` are ignored; unrecognized flags on `info` are forwarded.
+- `docker -v` / `docker --version` / `nerdctl --version`: maps to `version`.
+  `podman -v` / `podman --version`: maps to `version --short`.
+- `docker info` / `docker version` (and `podman`/`nerdctl` equivalents): maps
+  `-f`/`--format` values matching `json` / `{{json .}}` / `{{ json . }}` on
+  `info` (or containing `json` on `version`) to `--json`, returning the merged
+  `system info --json` / `version --json` object; other `-f`/`--format`
+  templates on `info` are forwarded directly. Unrecognized flags on `version`
+  are ignored; unrecognized flags on `info` are forwarded.
+- `docker inspect` / `docker inspect --type=image` / `docker image inspect`:
+  returns Docker-shaped JSON arrays (`Id`, `Name`, `Created`, `State`,
+  `Config.Labels`, `Labels`, `HostConfig`, `NetworkSettings.Ports`,
+  `NetworkSettings.Networks` for containers; `Id`, `RepoTags`, `RepoDigests`
+  for images). Only the `docker` flavor (not `podman`/`nerdctl`) enables these
+  array views automatically without `--format`.
+- `docker network inspect`: returns a Docker array and synthesizes a virtual
+  `bridge` entry with default MTU `"1500"`. (Flags `-d`/`--driver`, `-o`/`--opt`,
+  `--subnet`, `--gateway` and `--filter` are native; see
+  [Named networks](networks.md) for `--subnet`/`--gateway` compatibility no-op
+  behavior.)
+- `context inspect` (also available natively as `zctr context inspect`):
+  returns Docker context metadata pointing to `unix:///var/run/docker.sock`.
+- `docker save`: defaults to `--format=docker` (emitting `manifest.json` and
+  `repositories`) unless `--format` is passed explicitly.
+- `docker run` / `docker create`: translates `--userns=host` to
+  `--userns=private` (preserving rootless operation). Native flags
+  `--privileged`, `--security-opt`, `--cgroupns`, `--sysctl`, `--device`,
+  `--init=false`, `--net` and `rm -f -v` (`-fv`/`-vf`) pass through unchanged;
+  see [Containers and storage](usage.md#system-containers-dind-and-rootless-kind).
 - `rmi [-f|--force] IMAGE [IMAGE...]` (and `image rm`): removes one or more
   local references (up to 128); `-f`/`--force` removes all references matching
   a `sha256:` digest instead of failing with `AmbiguousImageDigest`.
