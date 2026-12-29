@@ -36,7 +36,7 @@ jobs:
       - name: Build both targets and exercise the native package
         run: mise run test-release
       - name: Enable rootless user namespaces on GitHub-hosted Ubuntu 24.04
-        if: env.GITHUB_ACTIONS == 'true'
+        if: runner.environment == 'github-hosted'
         run: |
           if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
