@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ import urllib.parse
 
 binary = str(Path(sys.argv[1]).resolve())
 busybox = Path(shutil.which("busybox"))
+HOST_ARCH = "arm64" if platform.machine() in ("aarch64", "arm64") else "amd64"
+OTHER_ARCH = "amd64" if HOST_ARCH == "arm64" else "arm64"
 
 
 class RegistryHandler(BaseHTTPRequestHandler):
@@ -227,10 +230,10 @@ CMD ["/bin/busybox", "cat", "/note"]
     z("manifest", "push", f"{reg_a}/org/app:v1")
 
     (ctx / "note").write_text("v2-payload\n")
-    z("build", "--platform=linux/amd64", "--network=none", "-t", "local/app2:amd64", ctx)
-    z("tag", "local/app2:amd64", f"{reg_a}/org/app:v2")
+    z("build", f"--platform=linux/{HOST_ARCH}", "--network=none", "-t", f"local/app2:{HOST_ARCH}", ctx)
+    z("tag", f"local/app2:{HOST_ARCH}", f"{reg_a}/org/app:v2")
     idx_v2 = json.loads(z("push", "--json", f"{reg_a}/org/app:v2"))["digest"]
-    z("tag", "local/app2:amd64", f"{reg_a}/org/app:latest")
+    z("tag", f"local/app2:{HOST_ARCH}", f"{reg_a}/org/app:latest")
     z("push", f"{reg_a}/org/app:latest")
     return idx_v1, idx_v2
 
@@ -423,19 +426,19 @@ def exercise_signing_and_trust_policy(root, srv_a, srv_b, idx_v1):
     srv_b.toctou_head_digest = None
     del trusted_store["tags"]["toctou"]
 
-    # Partially-signed multi-arch index: when only amd64 member manifest is signed,
-    # --platform=linux/amd64 passes policy while --platform=linux/arm64 and --all reject!
+    # Partially-signed multi-arch index: when only the host-arch member manifest is signed,
+    # --platform=linux/<host> passes policy while --platform=linux/<other> and --all reject!
     z("copy", "--all", "--remove-signatures", f"docker://{reg_a}/org/app:v1", f"docker://{reg_b}/trusted/partial:v1")
     partial_doc = json.loads(z("image", "inspect", "--raw", f"docker://{reg_b}/trusted/partial:v1"))
-    amd_member = next(m["digest"] for m in partial_doc["manifests"] if m["platform"]["architecture"] == "amd64")
-    z("tag", "local/app:amd64", f"{reg_b}/trusted/partial:amd64-only")
-    z("push", f"{reg_b}/trusted/partial:amd64-only")
-    z("image", "sign", "--key", f"{key1}.key", f"{reg_b}/trusted/partial:amd64-only")
-    z("image", "delete", "--tag-only", f"{reg_b}/trusted/partial:amd64-only")
-    assert z("copy", "--platform=linux/amd64", "--policy", policy_file,
-             f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'partial-amd64'}") == amd_member
-    assert "SignatureRequired" in z("copy", "--platform=linux/arm64", "--policy", policy_file,
-                                    f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'bad-arm'}", status=125)
+    host_member = next(m["digest"] for m in partial_doc["manifests"] if m["platform"]["architecture"] == HOST_ARCH)
+    z("tag", f"local/app:{HOST_ARCH}", f"{reg_b}/trusted/partial:{HOST_ARCH}-only")
+    z("push", f"{reg_b}/trusted/partial:{HOST_ARCH}-only")
+    z("image", "sign", "--key", f"{key1}.key", f"{reg_b}/trusted/partial:{HOST_ARCH}-only")
+    z("image", "delete", "--tag-only", f"{reg_b}/trusted/partial:{HOST_ARCH}-only")
+    assert z("copy", f"--platform=linux/{HOST_ARCH}", "--policy", policy_file,
+             f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'partial-host'}") == host_member
+    assert "SignatureRequired" in z("copy", f"--platform=linux/{OTHER_ARCH}", "--policy", policy_file,
+                                    f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'bad-other'}", status=125)
     assert "SignatureRequired" in z("copy", "--all", "--policy", policy_file,
                                     f"docker://{reg_b}/trusted/partial:v1", f"oci:{root / 'bad-all'}", status=125)
 
