@@ -261,7 +261,8 @@ sets relative weight, and `--cpuset-cpus` / `--cpuset-mems` canonicalize CPU
 and NUMA lists and require an exact match with `cpuset.*.effective`.
 
 `systemd` delegates `cpu memory pids` to user sessions by default; delegating
-`cpuset` requires `Delegate=cpu cpuset memory pids` on `user@.service`.
+`cpuset` requires `Delegate=cpu cpuset io memory pids` on `user@.service` (see
+[Install](install.md#systemd-cgroup-v2-cpuset-delegation)).
 Without delegation, plain runs still work while limit, `pause`, `stats` and
 `top` commands report the missing controller with exit status `125`. See
 [Operations](operations.md#logs-and-resource-views) for `logs`, `top` and

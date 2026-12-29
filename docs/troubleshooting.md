@@ -48,8 +48,10 @@ For resource errors, check `zctr system info` and `cat /proc/self/cgroup`.
 The user delegation must include each requested v2 controller. A controller
 available at the root may be absent from the user's subtree; for example,
 systemd delegates `cpu memory pids` by default unless an administrator
-adds `cpuset` to `user@.service` (`Delegate=cpu cpuset memory pids`). A
-`--cpuset-cpus` or `--cpuset-mems` request must match the effective set.
+adds `cpuset` to `user@.service` (`Delegate=cpu cpuset io memory pids`; see
+[Install](install.md#systemd-cgroup-v2-cpuset-delegation)). A
+`--cpuset-cpus` or `--cpuset-mems` request must fit host topology
+(`InvalidCgroupValue`) and match `cpuset.*.effective` (`CpuSetNotEffective`).
 zctr rejects unavailable or malformed limits with exit status 125.
 An exit of 137 alone does not prove an OOM kill. Check the `oom_killed`
 field from `inspect` and the memory counters in `stats` while running.

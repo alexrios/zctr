@@ -146,6 +146,7 @@ fn generate(init: std.process.Init, target: Bytes) !u8 {
         \\
         \\[Service]
         \\Type=exec
+        \\Delegate=yes
         \\ExecStart="{s}" __unit start {s}
         \\ExecStop="{s}" __unit stop {s}
         \\KillMode=mixed

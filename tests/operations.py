@@ -72,15 +72,66 @@ def exercise(root):
     core = str(min(os.sched_getaffinity(0)))
     cg_rel = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[-1]
     cg_parent = Path("/sys/fs/cgroup" + cg_rel).parent
-    has_cpuset = info["cgroup_delegated"] and "cpuset" in (cg_parent / "cgroup.controllers").read_text().split()
+    has_cpuset = info["cgroup_delegated"] and "cpuset" in (cg_parent / "cgroup.subtree_control").read_text().split()
     if has_cpuset:
         node = (cg_parent / "cpuset.mems.effective").read_text().strip().split(",")[0].split("-")[0]
         cid = start(f"--cpuset-cpus={core},{core}", f"--cpuset-mems={node}", "ops", bb, "sleep", "30")
         pid = inspect(cid)["pid"]
         leaf = Path("/sys/fs/cgroup" + Path(f"/proc/{pid}/cgroup").read_text().strip().split("::", 1)[1])
         assert (leaf / "cpuset.cpus").read_text().strip() == core
+        assert (leaf / "cpuset.cpus.effective").read_text().strip() == core
         assert (leaf / "cpuset.mems").read_text().strip() == node
+        assert (leaf / "cpuset.mems.effective").read_text().strip() == node
+        assert os.sched_getaffinity(pid) == {int(core)}
         remove(cid)
+        for bad_flag in ("--cpuset-cpus=4095", "--cpuset-mems=4095"):
+            err = subprocess.run([binary, "run", "--rm", *common, bad_flag, "ops", bb, "true"],
+                                 capture_output=True, timeout=12, text=True)
+            assert err.returncode == 125 and "InvalidCgroupValue" in err.stderr, (bad_flag, err.returncode, err.stderr)
+        parent_cores = []
+        for part in (cg_parent / "cpuset.cpus.effective").read_text().strip().split(","):
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-", 1))
+                parent_cores.extend(range(lo, hi + 1))
+            elif part:
+                parent_cores.append(int(part))
+        if len(parent_cores) >= 2:
+            allowed_core, excluded_core = str(parent_cores[0]), str(parent_cores[1])
+            restricted = cg_parent / f"zctr-ops-{os.getpid()}"
+            runner = restricted / "runner"
+            try:
+                restricted.mkdir(mode=0o700)
+                (restricted / "cpuset.cpus").write_text(allowed_core)
+                (restricted / "cpuset.mems").write_text(node)
+                (restricted / "cgroup.subtree_control").write_text("+cpuset")
+                runner.mkdir(mode=0o700)
+                eff_err = subprocess.run(
+                    ["sh", "-ec", f'echo $$ > "{runner}/cgroup.procs"; exec "$@"', "sh",
+                     binary, "run", "--rm", *common, f"--cpuset-cpus={excluded_core}", "ops", bb, "true"],
+                    capture_output=True, timeout=12, text=True,
+                )
+                assert eff_err.returncode == 125 and "CpuSetNotEffective" in eff_err.stderr, (eff_err.returncode, eff_err.stderr)
+            finally:
+                if runner.exists():
+                    runner.rmdir()
+                if restricted.exists():
+                    restricted.rmdir()
+        undelegated = cg_parent / f"zctr-nocpu-{os.getpid()}"
+        no_runner = undelegated / "runner"
+        try:
+            undelegated.mkdir(mode=0o700)
+            no_runner.mkdir(mode=0o700)
+            missing = subprocess.run(
+                ["sh", "-ec", f'echo $$ > "{no_runner}/cgroup.procs"; exec "$@"', "sh",
+                 binary, "run", "--rm", *common, f"--cpuset-cpus={core}", "ops", bb, "true"],
+                capture_output=True, timeout=12, text=True,
+            )
+            assert missing.returncode == 125 and "CpuSetControllerNotDelegated" in missing.stderr, (missing.returncode, missing.stderr)
+        finally:
+            if no_runner.exists():
+                no_runner.rmdir()
+            if undelegated.exists():
+                undelegated.rmdir()
     else:
         expected = "CpuSetControllerNotDelegated" if info["cgroup_delegated"] else "CgroupDelegationUnavailable"
         for flag in (f"--cpuset-cpus={core}", "--cpuset-mems=0"):
@@ -205,7 +256,7 @@ def exercise(root):
     cid = z("create", *common, "--stop-timeout=0", "--restart=unless-stopped", "ops", bb, "sleep", "60")
     owned.add(cid)
     service = z("generate", "systemd", cid)
-    assert "WantedBy=default.target" in service and "KillMode=mixed" in service
+    assert "WantedBy=default.target" in service and "KillMode=mixed" in service and "Delegate=yes" in service
     unit_path = root / f"zctr-{cid}.service"
     unit_path.write_text(service + "\n")
     if shutil.which("systemd-analyze"):

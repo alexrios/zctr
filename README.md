@@ -37,7 +37,7 @@ binary or shared libraries are required on the host.
 ## Still to cover
 
 - Independent external security review and recovery after a physical host reboot
-- Live CPU affinity (`cpuset`) enforcement on a host that delegates `cpuset`, plus broader ARM64 service workloads
+- Broader ARM64 service workloads (full network, cgroup and database suites currently run on local x86_64)
 - Additional Compose directives, BuildKit/Dockerfile extensions and GPG or keyless OIDC image signing
 
 ## How it works

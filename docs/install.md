@@ -71,6 +71,19 @@ EOF
 sudo apparmor_parser -r /etc/apparmor.d/zctr
 ```
 
+### systemd cgroup v2 `cpuset` delegation
+
+`systemd` delegates `cpu memory pids` to `user@.service` by default. To enable
+`--cpuset-cpus` and `--cpuset-mems` without restarting your login session:
+
+```sh
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
+sudo systemctl daemon-reload
+systemctl --user daemon-reexec
+systemd-run --user --scope -q -p Delegate=yes true
+```
+
 ### GitHub Releases (manual)
 
 Download the matching `zctr_<version>_linux_<amd64|arm64>.tar.gz` and

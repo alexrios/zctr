@@ -168,7 +168,21 @@ fn read(io: Io, dir: Dir, name: Bytes, buf: []u8) !Bytes {
 fn write(io: Io, dir: Dir, name: Bytes, data: Bytes) !void {
     const file = try dir.openFile(io, name, .{ .mode = .write_only, .follow_symlinks = false });
     defer file.close(io);
-    try file.writeStreamingAll(io, data);
+    var written: usize = 0;
+    while (written < data.len) {
+        const rc = linux.write(file.handle, data[written..].ptr, data.len - written);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.ShortCgroupWrite;
+                written += rc;
+            },
+            .INTR => continue,
+            .INVAL, .RANGE => return error.InvalidCgroupValue,
+            .BUSY => return error.CgroupBusy,
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.CgroupWriteFailed,
+        }
+    }
 }
 
 fn set(io: Io, dir: Dir, name: Bytes, data: Bytes) !void {
