@@ -309,7 +309,7 @@ fn supervise(init: std.process.Init, runtime: *Runtime, id: Bytes, def: Runtime.
     defer if (local_network) |*child_link| @import("links.zig").stop(init, child_link);
     var net = try network.start(init, &gate, child.id.?, def.spec, &local_network);
     defer if (net) |*helper| {
-        helper.kill(io);
+        network.stop(init, helper);
         Dir.cwd().deleteFile(io, "pasta.pid") catch {};
     };
     var status = Runtime.Status{ .state = .running, .started_at_ms = files.now(io), .restarts = restarts };

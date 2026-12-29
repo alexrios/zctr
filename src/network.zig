@@ -209,7 +209,7 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
         var buf: [32]u8 = undefined;
         const data = Io.Dir.cwd().readFile(io, "pasta.pid", &buf) catch "";
         const reported = std.fmt.parseInt(linux.pid_t, mem.trim(u8, data, " \n"), 10) catch 0;
-        if (reported == child.id.?) break;
+        if (reported > 1) break;
         if (before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > 10000) return error.PastaStartTimeout;
     }
     if (spec.networks.len != 0) local.* = try @import("links.zig").start(init, .cwd(), pid, null);
@@ -218,16 +218,75 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
     return child;
 }
 
+pub fn stop(init: std.process.Init, child: *std.process.Child) void {
+    const pid = child.id orelse return;
+    _ = linux.kill(pid, linux.SIG.TERM);
+    _ = child.wait(init.io) catch child.kill(init.io);
+    child.id = null;
+}
+
+/// Supervises `pasta` from inside `zctr`'s own AppArmor domain. When `pasta`
+/// transitions to a separate AppArmor profile (e.g. `pasta (enforce)` on
+/// newer Ubuntu/passt), the kernel clears `PR_SET_PDEATHSIG` on `exec`.
+/// Watching the parent's pidfd here guarantees `pasta` is killed even if
+/// `zctr-watch` receives `SIGKILL`.
 pub fn pasta(init: std.process.Init, args: []const Bytes) !u8 {
     if (args.len < 2) return error.Usage;
     const parent = try std.fmt.parseInt(linux.pid_t, args[0], 10);
-    if (parent <= 1 or linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or linux.getppid() != parent) return error.NetworkSetupFailed;
+    if (parent <= 1 or linux.getppid() != parent) return error.NetworkSetupFailed;
+    const prc = linux.pidfd_open(parent, 0);
+    if (linux.errno(prc) != .SUCCESS) return error.PidfdUnavailable;
+    const parent_fd: linux.fd_t = @intCast(prc);
+    defer _ = linux.close(parent_fd);
+    if (linux.getppid() != parent) return 0;
+
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, linux.SIG.TERM);
+    linux.sigaddset(&mask, linux.SIG.INT);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+    const sfd_rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
+    if (linux.errno(sfd_rc) != .SUCCESS) return error.NetworkSetupFailed;
+    const sig_fd: linux.fd_t = @intCast(sfd_rc);
+    defer _ = linux.close(sig_fd);
+
     var argv: std.ArrayList(Bytes) = .empty;
     try argv.append(init.arena.allocator(), "pasta");
     try argv.appendSlice(init.arena.allocator(), args[1..]);
-    const err = std.process.replace(init.io, .{ .argv = argv.items });
-    return switch (err) {
-        error.FileNotFound => error.PastaRequired,
-        else => err,
+    var child = std.process.spawn(init.io, .{ .argv = argv.items }) catch |err| switch (err) {
+        error.FileNotFound => return error.PastaRequired,
+        else => return err,
     };
+    const crc = linux.pidfd_open(child.id.?, 0);
+    if (linux.errno(crc) != .SUCCESS) {
+        child.kill(init.io);
+        return error.PidfdUnavailable;
+    }
+    const pasta_fd: linux.fd_t = @intCast(crc);
+    defer _ = linux.close(pasta_fd);
+
+    var fds = [_]linux.pollfd{
+        .{ .fd = parent_fd, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = sig_fd, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = pasta_fd, .events = linux.POLL.IN, .revents = 0 },
+    };
+    while (true) {
+        const rc = linux.poll(&fds, fds.len, -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => break,
+        }
+        if (fds[2].revents != 0) {
+            const term = child.wait(init.io) catch return 125;
+            return switch (term) {
+                .exited => |c| c,
+                else => 125,
+            };
+        }
+        if (fds[0].revents != 0 or fds[1].revents != 0) break;
+    }
+    if (linux.errno(linux.pidfd_send_signal(pasta_fd, linux.SIG.KILL, null, 0)) == .SUCCESS) {
+        _ = child.wait(init.io) catch {};
+    }
+    return 0;
 }

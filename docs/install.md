@@ -92,6 +92,17 @@ EOF
 sudo apparmor_parser -r /etc/apparmor.d/zctr
 ```
 
+On newer Ubuntu releases where `/etc/apparmor.d/usr.bin.pasta` runs `pasta` in
+`enforce` mode, `pasta` may reject signals from the named `zctr` profile
+(`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`). Allow
+`zctr` to terminate `pasta` by adding a local override:
+
+```sh
+sudo mkdir -p /etc/apparmor.d/local
+echo 'signal (receive) set=(term kill) peer=zctr,' | sudo tee -a /etc/apparmor.d/local/pasta >/dev/null
+sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta
+```
+
 ### systemd cgroup v2 `cpuset` delegation
 
 `systemd` delegates `cpu memory pids` to `user@.service` by default. To enable
