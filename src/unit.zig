@@ -11,6 +11,8 @@ test {
     _ = @import("buildconfig.zig");
     _ = @import("cgroups.zig");
     _ = @import("trust.zig");
+    _ = @import("trust_x509.zig");
+    _ = @import("docker_shim.zig");
     _ = @import("health.zig");
     _ = @import("api_http.zig");
     _ = @import("buildmounts.zig");

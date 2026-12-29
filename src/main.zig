@@ -55,7 +55,13 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
     if (eq(cmd, "events")) return @import("events.zig").run(init, params);
     if (eq(cmd, "config")) return @import("config.zig").run(init, cli.config, params);
     if (eq(cmd, "compose")) return @import("compose.zig").run(init, params);
-    if (eq(cmd, "build")) return @import("builder.zig").run(init, params);
+    if (eq(cmd, "build")) {
+        const rc = try @import("builder.zig").run(init, params);
+        if (rc == 0) if (cli.shim_push_tag) |tag| {
+            return @import("distribution.zig").run(init, "push", &.{tag});
+        };
+        return rc;
+    }
     if (eq(cmd, "__build-layer")) return @import("buildroot.zig").pack(init, params);
     if (eq(cmd, "__work-copy")) return @import("workbuild.zig").copyInternal(init, params);
     if (eq(cmd, "from")) return @import("workbuild.zig").from(init, params);

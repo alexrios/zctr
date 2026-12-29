@@ -207,16 +207,48 @@ pub fn deleteRemote(init: std.process.Init, args: []const Bytes) !u8 {
 fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
     const arena = init.arena.allocator();
     var key_path: ?Bytes = null;
+    var fulcio_url: ?Bytes = null;
+    var oidc_token: ?Bytes = null;
+    var oidc_token_file: ?Bytes = null;
+    var cert_file: ?Bytes = null;
+    var cert_chain_file: ?Bytes = null;
+    var ca_roots_file: ?Bytes = null;
+    var cert_identity: ?Bytes = null;
+    var cert_oidc_issuer: ?Bytes = null;
+    var gpg_key: ?Bytes = null;
+    var gpg_keyring: ?Bytes = null;
+    var gpg_id: ?Bytes = null;
     var target: ?Bytes = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (try Options.value(args, &i, "--key") orelse try Options.value(args, &i, "-k")) |v| {
             key_path = v;
+        } else if (try Options.value(args, &i, "--fulcio-url")) |v| {
+            fulcio_url = v;
+        } else if (try Options.value(args, &i, "--oidc-token")) |v| {
+            oidc_token = v;
+        } else if (try Options.value(args, &i, "--oidc-token-file")) |v| {
+            oidc_token_file = v;
+        } else if (try Options.value(args, &i, "--cert")) |v| {
+            cert_file = v;
+        } else if (try Options.value(args, &i, "--cert-chain")) |v| {
+            cert_chain_file = v;
+        } else if (try Options.value(args, &i, "--ca-roots")) |v| {
+            ca_roots_file = v;
+        } else if (try Options.value(args, &i, "--cert-identity")) |v| {
+            cert_identity = v;
+        } else if (try Options.value(args, &i, "--cert-oidc-issuer")) |v| {
+            cert_oidc_issuer = v;
+        } else if (try Options.value(args, &i, "--gpg-key")) |v| {
+            gpg_key = v;
+        } else if (try Options.value(args, &i, "--gpg-keyring")) |v| {
+            gpg_keyring = v;
+        } else if (try Options.value(args, &i, "--gpg-id")) |v| {
+            gpg_id = v;
         } else if (!mem.startsWith(u8, args[i], "-") and target == null) {
             target = args[i];
         } else return error.Usage;
     }
-    const key_file = key_path orelse return error.Usage;
     const raw_ref = mem.cutPrefix(u8, target orelse return error.Usage, "docker://") orelse target.?;
     const ref = try registry.Reference.parse(arena, raw_ref);
     const cfg = try @import("auth.zig").config(init, ref.host);
@@ -229,14 +261,40 @@ fn signCmd(init: std.process.Init, args: []const Bytes, signing: bool) !u8 {
             const fetched = try client.get(.manifests, ref.selector, null, image.max_json);
             break :blk try arena.dupe(u8, &fetched.content.digest);
         };
-    const pem = try files.readRegular(init, .cwd(), key_file, 65536);
     if (signing) {
         if (mem.startsWith(u8, ref.selector, "sha256:")) return error.TagRequired;
-        const kp = try trust.parsePrivateKey(arena, pem);
         const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(ref.host), ref.repository, ref.selector });
+        if (fulcio_url) |furl| {
+            const tok = if (oidc_token) |t| t else if (oidc_token_file) |tf|
+                mem.trim(u8, try files.readRegular(init, .cwd(), tf, 65536), " \t\r\n")
+            else
+                return error.MissingOidcToken;
+            const att_digest = try trust.publishKeylessAttachment(init, &client, furl, tok, claimed, digest);
+            return files.stdout(init, "{s}\n", .{att_digest});
+        }
+        if (gpg_key) |gk| {
+            const att_digest = try trust.publishGpgAttachment(init, &client, gk, claimed, digest);
+            return files.stdout(init, "{s}\n", .{att_digest});
+        }
+        const key_file = key_path orelse return error.Usage;
+        const pem = try files.readRegular(init, .cwd(), key_file, 65536);
+        const kp = try trust.parsePrivateKey(arena, pem);
         const att_digest = try trust.publishAttachment(&client, kp, claimed, digest);
         return files.stdout(init, "{s}\n", .{att_digest});
     }
+    if (cert_identity != null or cert_oidc_issuer != null or cert_file != null) {
+        if (cert_file == null and (cert_identity == null or cert_oidc_issuer == null)) return error.Usage;
+        const cert_pem = if (cert_file) |cf| try files.readRegular(init, .cwd(), cf, 256 * 1024) else null;
+        const chain_pem = if (cert_chain_file) |ccf| try files.readRegular(init, .cwd(), ccf, 512 * 1024) else null;
+        try trust.verifyFulcioAttachment(init, &client, digest, cert_pem, chain_pem, ca_roots_file, cert_identity, cert_oidc_issuer, .{}, ref);
+        return files.stdout(init, "{s}\n", .{digest});
+    }
+    if (gpg_keyring) |kr| {
+        try trust.verifyGpgAttachment(init, &client, digest, kr, null, gpg_id, .{}, ref);
+        return files.stdout(init, "{s}\n", .{digest});
+    }
+    const key_file = key_path orelse return error.Usage;
+    const pem = try files.readRegular(init, .cwd(), key_file, 65536);
     const pub_key = try trust.parsePublicKey(arena, pem);
     try trust.verifyAttachment(&client, pub_key, digest, .{}, ref);
     return files.stdout(init, "{s}\n", .{digest});
@@ -248,6 +306,7 @@ const CopyOptions = struct {
     format: ?image.Schema = null,
     platform: ?image.Platform = null,
     sign_key: ?Bytes = null,
+    sign_by: ?Bytes = null,
     remove_signatures: bool = false,
     policy: ?Bytes = null,
 };
@@ -277,6 +336,8 @@ pub fn copyCmd(init: std.process.Init, args: []const Bytes) !u8 {
             opt.platform = try image.Platform.parse(v);
         } else if (try Options.value(args, &i, "--sign-key") orelse try Options.value(args, &i, "--sign-by-sigstore-private-key")) |v| {
             opt.sign_key = v;
+        } else if (try Options.value(args, &i, "--sign-by")) |v| {
+            opt.sign_by = v;
         } else if (try Options.value(args, &i, "--policy")) |v| {
             opt.policy = v;
         } else if (!mem.startsWith(u8, a, "-") and src_raw == null) {
@@ -286,6 +347,7 @@ pub fn copyCmd(init: std.process.Init, args: []const Bytes) !u8 {
         } else return error.Usage;
     }
     if (opt.all and opt.platform != null) return error.Usage;
+    if (opt.sign_by != null and opt.sign_key != null) return error.Usage;
     const src = try Endpoint.parse(src_raw orelse return error.Usage);
     const dst = try Endpoint.parse(dst_raw orelse return error.Usage);
     const final_digest = try executeCopy(init, src, dst, opt);
@@ -538,7 +600,14 @@ fn emitDestination(init: std.process.Init, store: *image.Store, src: Endpoint, d
             else
                 dst_ref;
             try pushQuiet(init, store, digest, push_ref);
-            if (opt.sign_key) |key_file| {
+            if (opt.sign_by) |gpg_id| {
+                if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
+                const cfg = try @import("auth.zig").config(init, dst_ref.host);
+                var client = registry.Client.init(init, dst_ref, cfg);
+                defer client.http.deinit();
+                const claimed = try arena.print("{s}/{s}:{s}", .{ trust.publicHost(dst_ref.host), dst_ref.repository, dst_ref.selector });
+                _ = try trust.publishGpgAttachment(init, &client, gpg_id, claimed, digest);
+            } else if (opt.sign_key) |key_file| {
                 if (mem.startsWith(u8, dst_ref.selector, "sha256:")) return error.TagRequired;
                 const pem = try files.readRegular(init, .cwd(), key_file, 65536);
                 const kp = try trust.parsePrivateKey(arena, pem);
@@ -874,6 +943,8 @@ pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
             opt.format = try parseSchemaOption(v);
         } else if (try Options.value(args, &i, "--sign-key") orelse try Options.value(args, &i, "--sign-by-sigstore-private-key")) |v| {
             opt.sign_key = v;
+        } else if (try Options.value(args, &i, "--sign-by")) |v| {
+            opt.sign_by = v;
         } else if (try Options.value(args, &i, "--policy")) |v| {
             opt.policy = v;
         } else if (!mem.startsWith(u8, a, "-") and src_arg == null) {
@@ -884,6 +955,7 @@ pub fn syncCmd(init: std.process.Init, args: []const Bytes) !u8 {
     }
     const st = src_type orelse return error.Usage;
     const dt = dst_type orelse return error.Usage;
+    if (opt.sign_by != null and opt.sign_key != null) return error.Usage;
     const source = src_arg orelse return error.Usage;
     const dest = dst_arg orelse return error.Usage;
     const count = switch (st) {

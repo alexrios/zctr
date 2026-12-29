@@ -114,6 +114,11 @@ pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
     if (args.len == 0) return error.Usage;
     if (eq(cmd, "generate") and args.len == 2 and eq(args[0], "systemd")) return generate(init, args[1]);
     if (eq(cmd, "generate") and args.len >= 1 and eq(args[0], "systemd-socket")) return generateSocket(init, args[1..]);
+    if (eq(cmd, "generate") and args.len == 1 and eq(args[0], "docker-shim")) {
+        const exe_path = try std.process.executablePathAlloc(init.io, init.arena.allocator());
+        if (std.mem.findAny(u8, exe_path, "\n\r\t\"$`\\") != null) return error.InvalidHostPath;
+        return files.stdout(init, "#!/bin/sh\nset -eu\nexec \"{s}\" docker \"$@\"\n", .{exe_path});
+    }
     if (eq(cmd, "__unit") and args.len == 2) return unit(init, args);
     if (!eq(cmd, "system")) return error.Usage;
     if (eq(args[0], "prune")) {

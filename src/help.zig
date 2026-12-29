@@ -57,8 +57,8 @@ const commands = [_]Entry{
     cmd("export", "[-o TAR] CONTAINER", "Export the merged root filesystem."),
     cmd("pull", "[-q] [--json] [--platform linux/ARCH] [--policy FILE] IMAGE", "Download and verify an image. Print its pinned reference."),
     cmd("push", "[--format oci|docker] [--json] IMAGE", "Publish a local image or manifest list under its registry name."),
-    cmd("copy", "[-a|--all] [--preserve-digests] [--format oci|docker] [--platform P] [--sign-key KEY] [--policy FILE] SRC DEST", "Copy images between registries, OCI layouts, dir: and archives."),
-    cmd("sync", "[-a|--all] [--preserve-digests] [--format oci|docker] [--policy FILE] --src TYPE --dest TYPE SRC DEST", "Synchronize repositories or layouts without running containers."),
+    cmd("copy", "[-a|--all] [--preserve-digests] [--format oci|docker] [--platform P] [--sign-key KEY] [--sign-by GPG_KEY] [--policy FILE] SRC DEST", "Copy images between registries, OCI layouts, dir: and archives."),
+    cmd("sync", "[-a|--all] [--preserve-digests] [--format oci|docker] [--sign-key KEY] [--sign-by GPG_KEY] [--policy FILE] --src TYPE --dest TYPE SRC DEST", "Synchronize repositories or layouts without running containers."),
     cmd("list-tags", "[-q|--json] [docker://]REPOSITORY", "List remote repository tags without downloading manifests or layers."),
     cmd("images", list, "List images. Filter by name or digest. Sort by name, digest, layers or size."),
     cmd("rmi", "IMAGE", "Remove one local image reference."),
@@ -83,11 +83,11 @@ const commands = [_]Entry{
         alias("export", "export"),
     }),
     group("image", "Manage local images, signing and registry transfers.", &.{
-        alias("ls", "images"),                                                                 alias("rm", "rmi"),                                                                                  alias("pull", "pull"),                                                                                                                   alias("push", "push"),
-        alias("tag", "tag"),                                                                   alias("history", "history"),                                                                         alias("save", "save"),                                                                                                                   alias("load", "load"),
-        alias("import", "import"),                                                             alias("build", "build"),                                                                             alias("prune", "gc"),                                                                                                                    alias("copy", "copy"),
-        alias("sync", "sync"),                                                                 alias("list-tags", "list-tags"),                                                                     cmd("inspect", "[--remote] [--raw] [--config] [--platform P] IMAGE", "Inspect local or remote image metadata without layer downloads."), cmd("delete", "[--tag-only] [docker://]IMAGE", "Delete a remote manifest or tag."),
-        cmd("keygen", "--output-prefix PREFIX", "Generate an ECDSA P-256 sigstore key pair."), cmd("sign", "--key KEY [docker://]IMAGE", "Publish a Cosign/Skopeo sigstore signature attachment."), cmd("verify", "--key PUB [docker://]IMAGE", "Verify a remote sigstore signature attachment."),
+        alias("ls", "images"),                                                                 alias("rm", "rmi"),                                                                                                                                                  alias("pull", "pull"),                                                                                                                                                                                                   alias("push", "push"),
+        alias("tag", "tag"),                                                                   alias("history", "history"),                                                                                                                                         alias("save", "save"),                                                                                                                                                                                                   alias("load", "load"),
+        alias("import", "import"),                                                             alias("build", "build"),                                                                                                                                             alias("prune", "gc"),                                                                                                                                                                                                    alias("copy", "copy"),
+        alias("sync", "sync"),                                                                 alias("list-tags", "list-tags"),                                                                                                                                     cmd("inspect", "[--remote] [--raw] [--config] [--platform P] IMAGE", "Inspect local or remote image metadata without layer downloads."),                                                                                 cmd("delete", "[--tag-only] [docker://]IMAGE", "Delete a remote manifest or tag."),
+        cmd("keygen", "--output-prefix PREFIX", "Generate an ECDSA P-256 sigstore key pair."), cmd("sign", "[--key KEY | --fulcio-url URL --oidc-token TOKEN | --gpg-key ID] [docker://]IMAGE", "Publish a sigstore, keyless Fulcio or GPG signature attachment."), cmd("verify", "[--key PUB | --cert-identity ID --cert-oidc-issuer URL [--ca-roots FILE] | --gpg-keyring FILE [--gpg-id ID]] [docker://]IMAGE", "Verify a remote sigstore, keyless Fulcio or GPG signature attachment."),
     }),
     group("volume", "Manage local, persistent volumes.", &.{
         cmd("create", "[NAME]", "Create a named or anonymous volume."),
@@ -133,6 +133,7 @@ const commands = [_]Entry{
     group("generate", "Generate optional integration files.", &.{
         cmd("systemd", "CONTAINER", "Print a user unit for a persistent container."),
         cmd("systemd-socket", "[--socket PATH]", "Print paired systemd user socket and service units for the API."),
+        cmd("docker-shim", "", "Print an executable wrapper script forwarding docker CLI calls to zctr."),
     }),
     group("api", "Serve an on-demand Docker Engine compatible HTTP API over a Unix socket.", &.{
         cmd("serve", "[--socket PATH] [--idle-timeout DURATION] [--once]", "Listen on a private Unix socket with SO_PEERCRED UID verification."),

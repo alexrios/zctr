@@ -37,8 +37,8 @@ binary or shared libraries are required on the host.
 ## Still to cover
 
 - Independent external security review and recovery after a physical host reboot
-- Broader ARM64 service workloads (full network, cgroup and database suites currently run on local x86_64)
-- `docker` CLI shim, ARM64 rootless CI gate, and GPG or keyless OIDC image signing
+- Rekor transparency-log inclusion proofs (Signed Certificate Timestamp / SCT verification) and PKCS#11 hardware signing
+- Multi-host/swarm scheduling and remote build contexts
 
 ## How it works
 
@@ -56,11 +56,12 @@ original files open across rotation and name reuse.
 zctr rejects UID 0, checks process identity before sending signals and
 publishes ports on loopback by default. It reports unavailable mappings
 and limits without escalating privileges. Digests verify content integrity,
-and optional `policy.json` rules (including ECDSA P-256 sigstore signatures)
-gate uncached or `--pull=always` registry pulls plus `copy` and `sync`;
-cached `--pull=missing` hits and `load` or `import` archives are not
-re-evaluated unless `--pull=always` is used. Choosing a trusted publisher is
-still the operator's responsibility.
+and optional `policy.json` rules (ECDSA P-256 sigstore, keyless
+OIDC/Fulcio X.509 and detached GPG signatures) gate uncached or
+`--pull=always` registry pulls plus `copy` and `sync`. Cached
+`--pull=missing` hits are not re-evaluated unless `--pull=always` is used,
+and local `load` or `import` archives bypass `policy.json`. Choosing a
+trusted publisher is still the operator's responsibility.
 
 [Install and upgrade](docs/install.md) · [CLI and configuration](docs/cli.md) · [Containers and storage](docs/usage.md) · [Images and signing](docs/images.md) · [Builds](docs/build.md)
 

@@ -209,3 +209,21 @@ network (`zctr` enables dual-stack ULA IPv6 by default), and running BusyBox
 | --- | ---: | ---: | ---: | ---: |
 | `network create --internal` + `network rm` | 15 | 3.019 | 137.805 | 45.65× faster |
 | `run --rm --add-host host.docker.internal:host-gateway` HTTP | 7 | 74.338 | 248.098 | 3.34× faster |
+
+## `docker` CLI shim vs Docker 29.8.1
+
+Measured with `zctr 0.6.0-dev` on local Linux 7.1.5 x86_64 (`ReleaseSafe`,
+`python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 5 --samples 15`,
+raw data in [results.json](../benchmarks/case-5-ci-trust/results.json)) via a
+`docker` symlink pointing directly to `zctr` (see
+[`docker` CLI shim](cli.md#docker-cli-shim)) against native `Docker 29.8.1`.
+The workload uses an imported single-binary BusyBox image (`local/bench-shim:v1`)
+and a cached `Dockerfile` containing `FROM local/bench-shim:v1` plus
+`LABEL bench=shim` (`shim_buildx_build_cached` capped at `min(samples, 7)`
+rounds).
+
+| Operation | Samples | `zctr` shim median (ms) | `docker` median (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `docker version --format '{{json .}}'` | 15 | 0.488 | 13.155 | 26.96× faster |
+| `docker run --rm --network=none true` | 15 | 20.689 | 100.783 | 4.87× faster |
+| `docker buildx build --load` (cached) | 7 | 5.678 | 73.453 | 12.94× faster |

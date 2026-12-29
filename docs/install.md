@@ -47,21 +47,42 @@ latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
 ```
 
-Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.6.0`) to pin a release or
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.7.0`) to pin a release or
 `ZCTR_INSTALL_DIR` to change the target directory.
+
+### GitHub Releases (manual)
+
+Download the matching `zctr_<version>_linux_<amd64|arm64>.tar.gz` and
+`checksums.txt` from [GitHub Releases](https://github.com/alexrios/zctr/releases),
+verify the SHA-256 checksum and install `zctr` atomically onto `PATH`:
+
+```sh
+sha256sum --ignore-missing --check checksums.txt
+mkdir -p "$HOME/.local/bin"
+candidate=$(mktemp "$HOME/.local/bin/.zctr.XXXXXXXX")
+tar -xOzf "zctr_${VERSION}_linux_${ARCH}.tar.gz" zctr > "$candidate"
+chmod 0755 "$candidate"
+mv -f "$candidate" "$HOME/.local/bin/zctr"
+```
+
+## Optional host setup
+
+These host-level settings apply to both prebuilt and source installs.
 
 ### Ubuntu AppArmor user namespaces
 
 On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`,
 `zctr run` fails with `IdMappingFailed` until an AppArmor profile grants
-`userns` to the installed binary:
+`userns` to the installed binary (works for both `$HOME/.local/bin/zctr` and
+Homebrew/Linuxbrew installs):
 
 ```sh
+ZCTR_BIN="$(command -v zctr)"
 sudo tee /etc/apparmor.d/zctr >/dev/null <<EOF
 abi <abi/5.0>,
 include <tunables/global>
 
-profile zctr $HOME/.local/bin/zctr flags=(unconfined) {
+profile zctr $ZCTR_BIN flags=(unconfined) {
   userns,
   @{exec_path} mr,
 
@@ -82,21 +103,6 @@ printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd
 sudo systemctl daemon-reload
 systemctl --user daemon-reexec
 systemd-run --user --scope -q -p Delegate=yes true
-```
-
-### GitHub Releases (manual)
-
-Download the matching `zctr_<version>_linux_<amd64|arm64>.tar.gz` and
-`checksums.txt` from [GitHub Releases](https://github.com/alexrios/zctr/releases),
-verify the SHA-256 checksum and install `zctr` atomically onto `PATH`:
-
-```sh
-sha256sum --ignore-missing --check checksums.txt
-mkdir -p "$HOME/.local/bin"
-candidate=$(mktemp "$HOME/.local/bin/.zctr.XXXXXXXX")
-tar -xOzf "zctr_${VERSION}_linux_${ARCH}.tar.gz" zctr > "$candidate"
-chmod 0755 "$candidate"
-mv -f "$candidate" "$HOME/.local/bin/zctr"
 ```
 
 ## Build from source
