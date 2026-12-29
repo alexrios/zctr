@@ -1,5 +1,6 @@
 //! Static libcrun C API bindings for rootless container run, exec and state.
 const std = @import("std");
+const linux = std.os.linux;
 const mem = std.mem;
 const Bytes = []const u8;
 
@@ -104,6 +105,8 @@ pub const RunOptions = struct {
 pub fn run(arena: mem.Allocator, opts: RunOptions) !u8 {
     std.debug.assert(opts.id.len > 0);
     std.debug.assert(std.fs.path.isAbsolute(opts.bundle_path));
+    if (linux.errno(linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true })) != .SUCCESS)
+        return error.CloseRangeUnavailable;
     var err: ?*CrunError = null;
     defer releaseOnly(&err);
     const ctx = try newContext(arena, opts.id, opts.bundle_path, opts.cgroupfs, &err);
@@ -172,6 +175,8 @@ pub const ExecOptions = struct {
 pub fn execJson(arena: mem.Allocator, opts: ExecOptions) !u8 {
     std.debug.assert(opts.id.len > 0);
     std.debug.assert(opts.process_json.len > 0);
+    if (linux.errno(linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true })) != .SUCCESS)
+        return error.CloseRangeUnavailable;
     var err: ?*CrunError = null;
     defer releaseOnly(&err);
     const ctx = try newContext(arena, opts.id, opts.bundle_path, opts.cgroupfs, &err);
