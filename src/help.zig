@@ -97,7 +97,7 @@ const commands = [_]Entry{
         cmd("prune", "", "Delete volumes with no container references."),
     }),
     group("network", "Manage user-defined networks and aliases.", &.{
-        cmd("create", "[--internal] NAME", "Create a private IPv4 network."),
+        cmd("create", "[--internal] [--ipv6[=true|false]] NAME", "Create a private dual-stack IPv4/IPv6 network."),
         cmd("ls", "[-q|--json]", "List named networks."),
         cmd("inspect", "NAME", "Show addresses and memberships as JSON."),
         cmd("connect", "[--alias NAME] NETWORK CONTAINER", "Join a network."),
@@ -179,6 +179,7 @@ const runtime =
     \\  --userns auto|single|private|keep-id
     \\  --pull missing|always|never
     \\  --network pasta|none|host|NAME, --network-alias NAME
+    \\  --add-host HOST:IP, --host-gateway
     \\  -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
     \\  --read-only, --tmpfs PATH[:OPTIONS], --shm-size SIZE, --cap-add CAP, --cap-drop CAP
     \\  -v [HOST_PATH|VOLUME:]PATH[:ro], --mount type=bind|volume,src=SOURCE,dst=PATH[,ro]

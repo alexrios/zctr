@@ -38,7 +38,7 @@ binary or shared libraries are required on the host.
 
 - Independent external security review and recovery after a physical host reboot
 - Broader ARM64 service workloads (full network, cgroup and database suites currently run on local x86_64)
-- Dual-stack IPv6 named networks, `host-gateway` (`--add-host`), `docker` CLI shim, and GPG or keyless OIDC image signing
+- `docker` CLI shim, ARM64 rootless CI gate, and GPG or keyless OIDC image signing
 
 ## How it works
 

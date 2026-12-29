@@ -97,7 +97,7 @@ fn isConcatList(k: Bytes) bool {
     return eq(k, "ports") or eq(k, "volumes") or eq(k, "cap_add") or
         eq(k, "cap_drop") or eq(k, "group_add") or eq(k, "profiles") or
         eq(k, "configs") or eq(k, "secrets") or eq(k, "expose") or
-        eq(k, "tmpfs") or eq(k, "env_file");
+        eq(k, "tmpfs") or eq(k, "env_file") or eq(k, "extra_hosts");
 }
 
 fn isKvMap(k: Bytes) bool {

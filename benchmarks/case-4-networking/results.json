@@ -1,0 +1,40 @@
+{
+  "case": "case-4-networking",
+  "samples": 15,
+  "docker_version": "29.8.1",
+  "zctr_version": "zctr 0.5.0-dev linux/x86_64 (Zig 0.17.1, safe)",
+  "metrics": {
+    "network_create_rm": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 3.019,
+        "p95_ms": 3.373,
+        "min_ms": 1.536,
+        "max_ms": 3.373
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 137.805,
+        "p95_ms": 173.17,
+        "min_ms": 121.038,
+        "max_ms": 173.17
+      }
+    },
+    "run_host_gateway_http": {
+      "zctr": {
+        "n": 7,
+        "median_ms": 74.338,
+        "p95_ms": 92.89,
+        "min_ms": 56.168,
+        "max_ms": 92.89
+      },
+      "docker": {
+        "n": 7,
+        "median_ms": 248.098,
+        "p95_ms": 303.598,
+        "min_ms": 219.346,
+        "max_ms": 303.598
+      }
+    }
+  }
+}

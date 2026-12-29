@@ -330,14 +330,107 @@ services:
     return results
 
 
+def bench_case_4(binary, samples):
+    results = {"case": "case-4-networking", "samples": samples}
+    docker_ver = subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip()
+    zctr_ver = subprocess.check_output([binary, "version"], text=True).strip()
+    results["docker_version"] = docker_ver
+    results["zctr_version"] = zctr_ver
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        env = os.environ.copy()
+        for k, sub in (("RUNTIME_DIR", "run"), ("DATA_HOME", "data"), ("CACHE_HOME", "cache"), ("CONFIG_HOME", "config")):
+            p = root / sub
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env["XDG_" + k] = str(p)
+        env.pop("ZCTR_CONFIG", None)
+
+        base_tar = root / "base.tar"
+        bb = Path(shutil.which("busybox")).read_bytes()
+        with tarfile.open(base_tar, "w") as tf:
+            ti = tarfile.TarInfo("bin/busybox")
+            ti.size = len(bb)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(bb))
+            for link in ("sh", "wget", "sleep"):
+                sl = tarfile.TarInfo(f"bin/{link}")
+                sl.type = tarfile.SYMTYPE
+                sl.linkname = "busybox"
+                tf.addfile(sl)
+        tag = "local/bench-net46:v1"
+        subprocess.run([binary, "import", str(base_tar), tag], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "import", str(base_tar), tag], check=True, stdout=subprocess.DEVNULL)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(32)
+        port = srv.getsockname()[1]
+        import threading
+        stop = threading.Event()
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                    c.settimeout(1.0)
+                    try:
+                        c.recv(1024)
+                    except OSError:
+                        pass
+                    c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    c.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        try:
+            def z_net_cycle():
+                subprocess.check_call([binary, "network", "create", "--internal", "zbench-net"], env=env, stdout=subprocess.DEVNULL)
+                subprocess.check_call([binary, "network", "rm", "zbench-net"], env=env, stdout=subprocess.DEVNULL)
+
+            def d_net_cycle():
+                subprocess.check_call(["docker", "network", "create", "--internal", "dbench-net"], stdout=subprocess.DEVNULL)
+                subprocess.check_call(["docker", "network", "rm", "dbench-net"], stdout=subprocess.DEVNULL)
+
+            def z_hg():
+                subprocess.check_call(
+                    [binary, "run", "--rm", "--pull=never", "--userns=single", "--add-host", "host.docker.internal:host-gateway",
+                     tag, "/bin/wget", "-q", "-T", "3", "-O", "/dev/null", f"http://host.docker.internal:{port}/"],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            def d_hg():
+                subprocess.check_call(
+                    ["docker", "run", "--rm", "--add-host", "host.docker.internal:host-gateway",
+                     tag, "/bin/wget", "-q", "-T", "3", "-O", "/dev/null", f"http://host.docker.internal:{port}/"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            z_net_cycle(); d_net_cycle(); z_hg(); d_hg()
+            results["metrics"] = {
+                "network_create_rm": {"zctr": timed(z_net_cycle, samples), "docker": timed(d_net_cycle, samples)},
+                "run_host_gateway_http": {"zctr": timed(z_hg, min(samples, 7)), "docker": timed(d_hg, min(samples, 7))},
+            }
+        finally:
+            stop.set()
+            srv.close()
+            th.join(timeout=5)
+            subprocess.run(["docker", "network", "rm", "dbench-net"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["docker", "rmi", "-f", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["1", "2", "3"], required=True)
+    parser.add_argument("--case", choices=["1", "2", "3", "4"], required=True)
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    fn = {"1": bench_case_1, "2": bench_case_2, "3": bench_case_3}[args.case]
+    fn = {"1": bench_case_1, "2": bench_case_2, "3": bench_case_3, "4": bench_case_4}[args.case]
     res = fn(str(args.binary.resolve()), args.samples)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:

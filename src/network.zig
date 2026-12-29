@@ -169,13 +169,18 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
     // lifetime and also arms a parent-death signal before exec.
     var args: std.ArrayList(Bytes) = .empty;
     try args.appendSlice(arena, &.{
-        "/proc/self/exe",  "__pasta",                                   try arena.print("{d}", .{linux.getpid()}),
-        "-f",              "-q",                                        "--config-net",
-        "--no-netns-quit", "--no-map-gw",                               "--dns-forward",
-        "169.254.1.1",     "--userns",                                  try arena.print("/proc/{d}/ns/user", .{pid}),
-        "--netns",         try arena.print("/proc/{d}/ns/net", .{pid}), "-P",
-        pidfile,           "-T",                                        "none",
-        "-U",              "none",
+        "/proc/self/exe",  "__pasta", try arena.print("{d}", .{linux.getpid()}),
+        "-f",              "-q",      "--config-net",
+        "--no-netns-quit",
+    });
+    if (!Options.usesHostGateway(spec.extra_hosts)) try args.append(arena, "--no-map-gw");
+    try args.appendSlice(arena, &.{
+        "--dns-forward", "169.254.1.1",
+        "--userns",      try arena.print("/proc/{d}/ns/user", .{pid}),
+        "--netns",       try arena.print("/proc/{d}/ns/net", .{pid}),
+        "-P",            pidfile,
+        "-T",            "none",
+        "-U",            "none",
     });
     var tcp = false;
     var udp = false;

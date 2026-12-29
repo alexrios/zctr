@@ -42,7 +42,7 @@ already in use can prevent startup. For local development, request a free
 loopback port with `-p 127.0.0.1::80`. Check `pasta --version`, access to
 `/dev/net/tun` and host DNS. Compare with a cached image launched using
 `--network=none --pull=never` to isolate networking. Named private networks
-use [IPv4 and scoped DNS](networks.md).
+use [dual-stack networks and scoped DNS](networks.md).
 
 For resource errors, check `zctr system info` and `cat /proc/self/cgroup`.
 The user delegation must include each requested v2 controller. A controller

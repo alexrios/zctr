@@ -135,6 +135,24 @@ pub fn write(init: std.process.Init, spec: Options.Spec, cgroup: ?Bytes) !void {
         if (target) |t| if (t.kind != .file) return error.UnsafeResolverPath;
         try mounts.append(arena, .{ .source = source, .type = "bind", .destination = "/etc/resolv.conf", .options = &.{ "bind", "ro", "nosuid", "nodev", "noexec", "rprivate" } });
     }
+    if (spec.rootfs == null and (spec.extra_hosts.len > 0 or !eq(spec.network, "none"))) {
+        const etc = try layer.openPath(io, root, "etc", true);
+        defer etc.close(io);
+        const htarget = etc.statFile(io, "hosts", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (htarget) |t| {
+            if (t.kind != .file) return error.UnsafeHostsPath;
+        } else {
+            const stub = try etc.createFile(io, "hosts", .{ .truncate = false, .permissions = .fromMode(0o644) });
+            stub.close(io);
+        }
+        const hosts_text = try buildHostsFile(io, arena, spec);
+        try files.atomic(io, .cwd(), "hosts", hosts_text);
+        const hsrc = try Io.Dir.cwd().realPathFileAlloc(io, "hosts", arena);
+        try mounts.append(arena, .{ .source = hsrc, .type = "bind", .destination = "/etc/hosts", .options = &.{ "bind", "ro", "nosuid", "nodev", "noexec", "rprivate" } });
+    }
     const Namespace = struct { type: Bytes };
     const namespaces = [_]Namespace{ .{ .type = "pid" }, .{ .type = "mount" }, .{ .type = "uts" }, .{ .type = "ipc" }, .{ .type = "network" }, .{ .type = "user" } };
     var ns: std.ArrayList(Namespace) = .empty;
@@ -196,4 +214,45 @@ pub fn process(arena: mem.Allocator, spec: Options.Spec, user: users.User) !Proc
         .cwd = spec.cwd,
         .capabilities = .{ .bounding = caps, .effective = caps, .permitted = caps },
     };
+}
+
+fn resolveHostGateway(io: Io, arena: mem.Allocator, spec: Options.Spec) !Bytes {
+    if (eq(spec.network, "host")) return "127.0.0.1";
+    if (!eq(spec.network, "pasta")) return error.HostGatewayUnavailable;
+    const file = Io.Dir.cwd().openFile(io, "/proc/net/route", .{}) catch return error.HostGatewayUnavailable;
+    defer file.close(io);
+    var buf: [65536]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return error.HostGatewayUnavailable;
+    var lines = mem.tokenizeScalar(u8, buf[0..n], '\n');
+    _ = lines.next(); // header
+    while (lines.next()) |line| {
+        var cols = mem.tokenizeAny(u8, line, " \t");
+        _ = cols.next() orelse continue; // iface
+        const dest = cols.next() orelse continue;
+        const gw_hex = cols.next() orelse continue;
+        if (!eq(dest, "00000000") or eq(gw_hex, "00000000")) continue;
+        const raw = std.fmt.parseInt(u32, gw_hex, 16) catch continue;
+        var b: [4]u8 = undefined;
+        mem.writeInt(u32, &b, raw, .little);
+        return arena.print("{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] });
+    }
+    return error.HostGatewayUnavailable;
+}
+
+fn buildHostsFile(io: Io, arena: mem.Allocator, spec: Options.Spec) !Bytes {
+    var out = Io.Writer.Allocating.init(arena);
+    const w = &out.writer;
+    try w.writeAll("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    if (spec.hostname.len > 0) try w.print("127.0.1.1\t{s}\n", .{spec.hostname});
+    var gw_ip: ?Bytes = null;
+    for (spec.extra_hosts) |entry| {
+        const pair = mem.cutScalar(u8, entry, ':') orelse continue;
+        const host = pair[0];
+        const ip = if (eq(pair[1], "host-gateway")) blk: {
+            if (gw_ip == null) gw_ip = try resolveHostGateway(io, arena, spec);
+            break :blk gw_ip.?;
+        } else pair[1];
+        try w.print("{s}\t{s}\n", .{ ip, host });
+    }
+    return out.written();
 }

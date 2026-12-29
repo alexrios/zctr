@@ -37,8 +37,9 @@ separate.
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
   without pasta. Run `mise run test` for the full offline suite (`test-unit`,
-  `test.sh` and 17 Python integration suites — 49 steps total), covering
+  `test.sh` and 18 Python integration suites — 50 steps total), covering
   concurrency, log rotation, interrupted transfers, runtime-loss restart,
+  dual-stack IPv4/IPv6 networks and `host-gateway` (`tests/host_gateway.py`),
   BuildKit `RUN --mount` / secrets / SSH / `COPY --link` / registry cache
   (`tests/buildkit.py`), Compose ergonomics and `compose watch`
   (`tests/compose_ergonomics.py`), Docker Engine API (`tests/api.py`), Buildah
@@ -102,8 +103,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.5.0
-  git push origin v0.5.0
+  git tag v0.6.0
+  git push origin v0.6.0
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published
