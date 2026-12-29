@@ -1,0 +1,73 @@
+{
+  "case": "case-1-docker-api",
+  "samples": 15,
+  "docker_version": "29.8.1",
+  "zctr_version": "zctr 0.2.0-dev linux/x86_64 (Zig 0.17.1, safe)",
+  "zctr_api_rss_kib": 2364,
+  "metrics": {
+    "api_ping": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 0.072,
+        "p95_ms": 0.209,
+        "min_ms": 0.06,
+        "max_ms": 0.209
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 0.146,
+        "p95_ms": 0.305,
+        "min_ms": 0.102,
+        "max_ms": 0.305
+      }
+    },
+    "api_version": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 0.063,
+        "p95_ms": 0.113,
+        "min_ms": 0.058,
+        "max_ms": 0.113
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 10.349,
+        "p95_ms": 13.387,
+        "min_ms": 8.793,
+        "max_ms": 13.387
+      }
+    },
+    "docker_cli_version": {
+      "zctr_api": {
+        "n": 15,
+        "median_ms": 28.015,
+        "p95_ms": 39.317,
+        "min_ms": 16.697,
+        "max_ms": 39.317
+      },
+      "dockerd": {
+        "n": 15,
+        "median_ms": 51.857,
+        "p95_ms": 62.071,
+        "min_ms": 40.008,
+        "max_ms": 62.071
+      }
+    },
+    "run_rm_true": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 40.143,
+        "p95_ms": 59.805,
+        "min_ms": 20.925,
+        "max_ms": 59.805
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 180.448,
+        "p95_ms": 223.786,
+        "min_ms": 133.21,
+        "max_ms": 223.786
+      }
+    }
+  }
+}

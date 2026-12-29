@@ -2,5 +2,9 @@
 zig-pkg/
 zig-out/
 dist/
-benchmarks/
+benchmarks/*
+!benchmarks/case-*/
+benchmarks/case-*/*
+!benchmarks/case-*/results.json
+tests/__pycache__/
 .arbitre/
