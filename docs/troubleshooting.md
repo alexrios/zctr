@@ -22,7 +22,7 @@ A foreground process returns its exit code. CLI and setup errors return 125.
 | Symptom | Check |
 | --- | --- |
 | RequiresUnprivilegedUser | Use a regular account with a nonzero real and effective UID. |
-| UserNamespaceUnavailable, PrivateMountsUnavailable or IdMappingFailed | Check `unshare --user --map-root-user --mount true` in the intended session. On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`, install the AppArmor profile shown in [Install and upgrade](install.md#ubuntu-apparmor-user-namespaces). |
+| UserNamespaceUnavailable, PrivateMountsUnavailable or IdMappingFailed | Check `unshare --user --map-root-user --mount true` in the intended session. On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`, the `.deb` package installs `/etc/apparmor.d/zctr` (`flags=(unconfined)`, loaded via `apparmor_parser` when `/etc/apparmor.d/abi/4.0` exists, ignoring parser errors); tarball, Homebrew and source installs need the manual profile shown in [Install and upgrade](install.md#ubuntu-apparmor-user-namespaces). |
 | MissingSubordinateIds, MissingMapHelpers or UnmappedImageUser | Check `/etc/passwd` (or numeric UID entries in `/etc/subuid` and `/etc/subgid`), verify `/usr/bin/newuidmap` and `/usr/bin/newgidmap` exist at those exact paths, and check the image's `User`. Single-ID mode only represents container root. |
 | InsufficientSubordinateIds | `--userns=keep-id` requires `UID < subuid_count` and `0 < GID < subgid_count` in `/etc/subuid` and `/etc/subgid`; layer extraction and `chown` also fail if an archive UID/GID exceeds the mapped range. |
 | MapHelpersBlockedByNoNewPrivileges | The launching session has `NoNewPrivs` set, preventing `/usr/bin/newuidmap` and `/usr/bin/newgidmap` from changing IDs. Use a regular login session or `--userns=single`. |
@@ -40,7 +40,10 @@ A foreground process returns its exit code. CLI and setup errors return 125.
 Use `zctr port NAME` to check the selected host address and port. A port
 already in use can prevent startup. For local development, request a free
 loopback port with `-p 127.0.0.1::80`. Check `pasta --version`, access to
-`/dev/net/tun` and host DNS. Compare with a cached image launched using
+`/dev/net/tun` and host DNS. If `pasta` rejects signals from the named `zctr`
+AppArmor profile (`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`),
+including after installing the `.deb` package, see the
+[`local/pasta` note](install.md#ubuntu-apparmor-user-namespaces). Compare with a cached image launched using
 `--network=none --pull=never` to isolate networking. Named private networks
 use [dual-stack networks and scoped DNS](networks.md).
 

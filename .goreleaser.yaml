@@ -60,6 +60,61 @@ archives:
         dst: completions
         info: *file_info
 
+nfpms:
+  - id: zctr-deb
+    package_name: zctr
+    ids: [zctr]
+    file_name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [deb]
+    bindir: /usr/bin
+    mtime: "{{ .CommitDate }}"
+    maintainer: "Alex Rios <alex.rios1337@gmail.com>"
+    description: "Experimental rootless, daemonless OCI container engine for Linux"
+    homepage: "https://github.com/alexrios/zctr"
+    license: "AGPL-3.0-only"
+    section: admin
+    priority: optional
+    recommends:
+      - passt
+      - uidmap
+      - ca-certificates
+    suggests:
+      - gnupg
+    deb:
+      compression: gzip
+    scripts:
+      postinstall: packaging/deb/postinst.sh
+      postremove: packaging/deb/postrm.sh
+    contents:
+      - src: packaging/apparmor/zctr
+        dst: /etc/apparmor.d/zctr
+        type: config|noreplace
+        file_info: *file_info
+      - src: zig-out/completions/zctr.bash
+        dst: /usr/share/bash-completion/completions/zctr
+        file_info: *file_info
+      - src: zig-out/completions/_zctr
+        dst: /usr/share/zsh/vendor-completions/_zctr
+        file_info: *file_info
+      - src: zig-out/completions/zctr.fish
+        dst: /usr/share/fish/vendor_completions.d/zctr.fish
+        file_info: *file_info
+      - src: LICENSE
+        dst: /usr/share/doc/zctr/LICENSE
+        file_info: *file_info
+      - src: README.md
+        dst: /usr/share/doc/zctr/README.md
+        file_info: *file_info
+      - src: ROADMAP.md
+        dst: /usr/share/doc/zctr/ROADMAP.md
+        file_info: *file_info
+      - src: THIRD_PARTY_NOTICES.md
+        dst: /usr/share/doc/zctr/THIRD_PARTY_NOTICES.md
+        file_info: *file_info
+      - src: docs/*
+        dst: /usr/share/doc/zctr/docs
+        file_info: *file_info
+
 checksum:
   name_template: checksums.txt
 

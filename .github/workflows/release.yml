@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
-      # Create the GitHub Release and upload static archives and checksums.txt.
+      # Create the GitHub Release and upload static archives, .deb packages and checksums.txt.
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,17 +46,17 @@ jobs:
       - run: mise run test-unit
       - run: mise run release:check
 
-      - name: Stage release archives and Homebrew cask
+      - name: Stage release archives, .deb packages and Homebrew cask
         if: ${{ github.event_name == 'push' }}
         run: mise run release:stage
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build snapshot release archives and Homebrew cask
+      - name: Build snapshot release archives, .deb packages and Homebrew cask
         if: ${{ github.event_name != 'push' }}
         run: mise run release:snapshot
 
-      - name: Verify release archives and native static binary
+      - name: Verify release archives, .deb packages and native static binary
         run: bash tests/release.sh dist
 
       - name: Publish GitHub release and update Homebrew tap

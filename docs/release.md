@@ -25,14 +25,21 @@ separate.
   dependency hashes, the pinned Zig, GoReleaser, `arbitre` and `shellcheck`
   versions in `mise.toml`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, compatibility
   notes, CLI help and upgrade procedure.
-- [ ] Run `mise run check` (which checks Zig formatting and lints GitHub
+- [ ] Run `mise run check` (which checks Zig formatting, lints GitHub
   Actions workflows + inline shell scripts via [`arbitre`](https://github.com/jdx/arbitre)
-  using [`.github/arbitre.yaml`](../.github/arbitre.yaml)) and
+  using [`.github/arbitre.yaml`](../.github/arbitre.yaml), and runs `shellcheck`
+  on standalone release and Debian maintainer scripts) and
   `mise run test-unit`. Exercise the GitHub Actions workflows locally before
   pushing (`mise run ci:run` sandboxed `ci.yml`, `mise run ci:run:full`
   unsandboxed `ci.yml`, or `mise run ci:run:runtime` unsandboxed `runtime.yml`),
   then check Linux CI on x86_64 and aarch64.
-  `.github/workflows/ci.yml` enables unprivileged user namespaces,
+  `.github/workflows/ci.yml` logs `kernel.apparmor_restrict_unprivileged_userns`,
+  verifies native `dpkg -i`, conditional `aa-status` load/unload checks (when
+  `aa-enabled --quiet` succeeds), a `--network=none --userns=single --rootfs`
+  run via `/usr/bin/zctr` and `dpkg --purge` (failing loudly if passwordless
+  `sudo` is unavailable on hosted runners; it does not test `apt install`
+  dependency resolution or `pasta` under the `.deb` profile). It then enables
+  unprivileged user namespaces,
   `/dev/net/tun` and a delegated cgroup v2 subtree (`cpu`, `cpuset`, `io`,
   `memory`, `pids`) on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
   `ubuntu-24.04-arm` (`aarch64`) runners to execute all 51 `zig build test`
@@ -97,21 +104,26 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   (cross-compiling static `x86_64-linux-musl` and `aarch64-linux-musl` binaries
   with `-Dversion` injected via `build.zig` options, bundling `LICENSE`,
   `README.md`, `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`, `docs/` and shell
-  completions, and rendering `dist/homebrew/Casks/zctr.rb`), executes
-  `tests/release.sh` to verify `checksums.txt`, static ELF headers (`ET_EXEC`,
-  no `PT_INTERP` or `PT_DYNAMIC`), image `import`/`save`/`load` (plain, gzip
-  and zstd) and Compose parsing, and rehearses
-  [`.github/workflows/release.yml`](../.github/workflows/release.yml) inside
-  `arbitre run`'s Landlock/seccomp sandbox. On pushed `v*` tags, the workflow
-  disables cache restore, stages the tagged release (`mise run release:stage`)
-  and runs `tests/release.sh` before publishing.
+  completions, packaging `amd64` and `arm64` `.deb` files via GoReleaser's `nfpm` packager
+  with `/etc/apparmor.d/zctr` and maintainer scripts modeled on `dh_apparmor`,
+  and rendering `dist/homebrew/Casks/zctr.rb`), executes `tests/release.sh` to
+  verify `checksums.txt`, static ELF headers (`ET_EXEC`, no `PT_INTERP` or
+  `PT_DYNAMIC`), `.deb` control metadata and conffiles (both arches),
+  conditional `apparmor_parser -QT` syntax checking (native `.deb` when
+  `apparmor_parser` and `/etc/apparmor.d/abi/4.0` exist), image
+  `import`/`save`/`load` (plain, gzip and zstd) and Compose parsing against the
+  native `.tar.gz` binary, and
+  rehearses [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+  inside `arbitre run`'s Landlock/seccomp sandbox. On pushed `v*` tags, the
+  workflow disables cache restore, stages the tagged release
+  (`mise run release:stage`) and runs `tests/release.sh` before publishing.
 - [ ] Review the exact commit, `THIRD_PARTY_NOTICES.md`, limitations and
   changelog before tagging. Tag and push to publish the GitHub Release and
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.7.2
-  git push origin v0.7.2
+  git tag -a v0.8.0 -m "Release v0.8.0"
+  git push origin v0.8.0
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published
@@ -135,8 +147,8 @@ for copy in a b; do
     )
 done
 cmp "$work/a/dist/checksums.txt" "$work/b/dist/checksums.txt"
-for archive in "$work/a/dist"/zctr_*_linux_*.tar.gz; do
-    cmp "$archive" "$work/b/dist/$(basename "$archive")"
+for pkg in "$work/a/dist"/zctr_*_linux_*.tar.gz "$work/a/dist"/zctr_*_linux_*.deb; do
+    cmp "$pkg" "$work/b/dist/$(basename "$pkg")"
 done
 printf '%s\n' "$work"
 ```

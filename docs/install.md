@@ -20,12 +20,55 @@ The developer workstation used Linux 7.1.5, ext4 and passt
 `json-c` 0.19, `libcap` 2.78, `libseccomp` 2.6.2, `libarchive` 3.8.12,
 `libyaml` 0.2.7, `zlib` 1.4 and `zstd` 1.6.0 into the static `musl` binary
 (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). An older kernel or
-different distribution may lack specific features. zctr does not change host
-policy. `zctr` ships as a single executable; internal helpers such as the
+different distribution may lack specific features. The `zctr` binary does not
+change host policy; the `.deb` package installs `/etc/apparmor.d/zctr`. `zctr`
+ships as a single executable; internal helpers such as the
 detached subreaper (`zctr-watch`) and health monitor (`zctr-health`) re-exec
 `/proc/self/exe` rather than installing separate binaries.
 
-## Install prebuilt static binary
+## Install prebuilt packages and binaries
+
+### Debian and Ubuntu (`.deb`)
+
+Native `.deb` packages are published starting with `v0.8.0` (replace `0.8.0`
+with a newer release tag when available). Download
+`zctr_<version>_linux_<amd64|arm64>.deb` and `checksums.txt` from
+[GitHub Releases](https://github.com/alexrios/zctr/releases), verify the
+SHA-256 checksum and install with `apt`:
+
+```sh
+VERSION=0.8.0
+ARCH=$(dpkg --print-architecture)
+curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v${VERSION}/zctr_${VERSION}_linux_${ARCH}.deb"
+curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v${VERSION}/checksums.txt"
+sha256sum --ignore-missing --check checksums.txt
+sudo apt install "./zctr_${VERSION}_linux_${ARCH}.deb"
+```
+
+The `.deb` package installs `/usr/bin/zctr`, shell completions (`bash`, `zsh`
+and `fish`), documentation under `/usr/share/doc/zctr/` (including `docs/`),
+and the AppArmor profile at `/etc/apparmor.d/zctr` (using `abi <abi/4.0>,`
+and `flags=(unconfined)` — it grants `userns` without sandboxing `zctr`
+itself; container isolation still relies on namespaces, seccomp and
+`NoNewPrivs`). Using `apt install ./zctr_...deb` pulls recommended packages
+(`passt`, `uidmap` and `ca-certificates`); `dpkg -i` skips `Recommends`. It
+also suggests `gnupg`.
+
+On hosts with `/etc/apparmor.d/abi/4.0` (such as Ubuntu 24.04+ and Debian
+13+), `postinst` creates `/etc/apparmor.d/local/zctr` and runs
+`apparmor_parser -r -T -W /etc/apparmor.d/zctr || true` when AppArmor is
+active (check `sudo aa-status` to confirm `zctr` is loaded). On AppArmor 3.x
+hosts without `abi/4.0` (such as Debian 12 and Ubuntu 22.04), `postinst`
+creates `/etc/apparmor.d/disable/zctr -> ../zctr` so `apparmor.service` does
+not fail on reload or reboot, and removes that symlink on `configure` after a
+dist-upgrade adds `abi/4.0`. If `pasta` runs in `enforce` mode on your Ubuntu
+release, see the [`local/pasta` note](#ubuntu-apparmor-user-namespaces) below
+(it applies to `.deb` installs too).
+
+`sudo dpkg -r zctr` removes `/usr/bin/zctr` and unloads the active profile
+while retaining `/etc/apparmor.d/zctr`. `sudo dpkg --purge zctr` removes the
+package, `/etc/apparmor.d/zctr`, `/etc/apparmor.d/local/zctr` (including any
+local overrides placed there), disable symlinks and AppArmor cache files.
 
 ### Homebrew (Linux x86_64 and aarch64)
 
@@ -47,7 +90,7 @@ latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
 ```
 
-Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.7.2`) to pin a release or
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.8.0`) to pin a release or
 `ZCTR_INSTALL_DIR` to change the target directory.
 
 ### GitHub Releases (manual)
@@ -73,18 +116,22 @@ These host-level settings apply to both prebuilt and source installs.
 
 On Ubuntu hosts with `kernel.apparmor_restrict_unprivileged_userns = 1`,
 `zctr run` fails with `IdMappingFailed` until an AppArmor profile grants
-`userns` to the installed binary (works for both `$HOME/.local/bin/zctr` and
-Homebrew/Linuxbrew installs):
+`userns` to the installed binary. The profile uses `flags=(unconfined)` to
+assign the named label `zctr` and allow `userns` without sandboxing `zctr`
+itself. The `.deb` package installs and loads `/etc/apparmor.d/zctr` for
+`/usr/bin/zctr` automatically; use the manual profile below for
+`$HOME/.local/bin/zctr`, Homebrew/Linuxbrew or source installs (remove the
+manual `/etc/apparmor.d/zctr` before switching to the `.deb` package, since
+non-interactive `dpkg` keeps modified conffiles):
 
 ```sh
 ZCTR_BIN="$(command -v zctr)"
 sudo tee /etc/apparmor.d/zctr >/dev/null <<EOF
-abi <abi/5.0>,
+abi <abi/4.0>,
 include <tunables/global>
 
 profile zctr $ZCTR_BIN flags=(unconfined) {
   userns,
-  @{exec_path} mr,
 
   include if exists <local/zctr>
 }
@@ -92,17 +139,22 @@ EOF
 sudo apparmor_parser -r /etc/apparmor.d/zctr
 ```
 
-On newer Ubuntu releases where `/etc/apparmor.d/usr.bin.pasta` runs `pasta` in
-`enforce` mode (and may not include `<local/pasta>` by default), `pasta` can
-reject signals from the named `zctr` profile
-(`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`). Add the
-receive rule directly to `/etc/apparmor.d/usr.bin.pasta` (or include
-`<local/pasta>`) and reload it:
+On Ubuntu releases where `/etc/apparmor.d/usr.bin.pasta` runs `pasta` in
+`enforce` mode (for example Ubuntu 26.04; Ubuntu 24.04's `passt` package ships
+`usr.bin.passt` rather than `usr.bin.pasta`) and omits `<local/pasta>`, `pasta`
+can reject signals from **any** install using the named `profile zctr`
+(including the `.deb` package), logging
+`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`. Write the
+receive rule to `/etc/apparmor.d/local/pasta`, add an include to the
+distro-owned `/etc/apparmor.d/usr.bin.pasta` only if missing (note that future
+`passt` upgrades may prompt about the modified conffile), and reload it:
 
 ```sh
 sudo mkdir -p /etc/apparmor.d/local
 echo 'signal (receive) set=(term kill) peer=zctr,' | sudo tee /etc/apparmor.d/local/pasta >/dev/null
-sudo sed -i '/^}$/i\  include if exists <local/pasta>' /etc/apparmor.d/usr.bin.pasta
+if ! sudo grep -Fq 'include if exists <local/pasta>' /etc/apparmor.d/usr.bin.pasta; then
+  sudo sed -i '$s|^}$|  include if exists <local/pasta>\n}|' /etc/apparmor.d/usr.bin.pasta
+fi
 sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta
 ```
 
@@ -161,8 +213,12 @@ ls -la dist/
 GoReleaser cross-compiles stripped `ReleaseSafe` static `musl` binaries for
 `x86_64` and `aarch64` (`-Dcpu=baseline`), generates shell completions via
 `zig build completions`, writes `dist/zctr_<version>_linux_<amd64|arm64>.tar.gz`,
-`dist/checksums.txt` and `dist/homebrew/Casks/zctr.rb`, and runs `tests/release.sh`
-against the native archive.
+`dist/zctr_<version>_linux_<amd64|arm64>.deb`, `dist/checksums.txt` and
+`dist/homebrew/Casks/zctr.rb`, and runs `tests/release.sh`. That script checks
+checksums, headers and byte-identical ELF payloads for both `.tar.gz` and `.deb`
+targets, runs `apparmor_parser -QT` on the native `.deb` when `apparmor_parser`
+and `/etc/apparmor.d/abi/4.0` are present, and executes CLI smoke tests against
+the native `.tar.gz` binary.
 
 ## Upgrade
 
@@ -175,9 +231,11 @@ against the native archive.
    together. Preserve numeric ownership, hard links and extended attributes.
    Some volume contents may belong to subordinate IDs. Keep backups private.
 3. Build and test the new version separately. Replace the executable using
-   the atomic install above. Keep the same XDG paths and user mappings. If
-   the installed path changed, regenerate user units and run
-   `systemctl --user daemon-reload`.
+   the atomic install above, or upgrade the `.deb` package with a downloaded
+   file (`sudo apt install "./zctr_<version>_linux_<arch>.deb"`; there is no
+   APT repository). Remove any prior manual `/etc/apparmor.d/zctr` before
+   switching from a tarball/Homebrew install to `.deb`. If the installed path
+   changed, regenerate user units and run `systemctl --user daemon-reload`.
 4. Check `zctr config show`, `zctr system info` and `zctr ps -a`. Start
    one known container (or user unit) and check the application's health
    and data before resuming the remaining services. Pre-login boot startup
@@ -190,7 +248,10 @@ logs. Containers created before commit `c96e563` (runtime-only records without
 but return `LegacyContainerNotRestartable` on `start`; recreate them from the
 original image and launch options. Experimental formats may change. If a
 rollback is necessary, stop the newer version and restore the matching binary
-and backup together. Removing the executable leaves data in place.
+and backup together (or downgrade via
+`sudo apt install "./zctr_<old>_linux_<arch>.deb"`). `dpkg -r zctr` retains
+`/etc/apparmor.d/zctr`; `dpkg --purge zctr` removes it along with
+`/etc/apparmor.d/local/zctr`. Removing the executable leaves data in place.
 
 See [configuration](cli.md#defaults), [storage locations](usage.md#storage-and-locks),
 [recovery](troubleshooting.md) and the [release checklist](release.md).

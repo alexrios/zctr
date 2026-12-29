@@ -84,6 +84,7 @@ ZIG_GLOBAL_CACHE_DIR="$zig_cache" arbitre run runtime -e workflow_dispatch --san
 run = [
     "zig fmt --check build.zig build.zig.zon src",
     "arbitre --shellcheck=shellcheck",
+    "shellcheck scripts/install.sh tests/release.sh packaging/deb/postinst.sh packaging/deb/postrm.sh",
 ]
 
 [tasks.test-workloads]
