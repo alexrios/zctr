@@ -7,7 +7,7 @@ const mem = std.mem;
 const Bytes = []const u8;
 const files = @import("files.zig");
 
-pub fn signDetached(init: std.process.Init, key_id: Bytes, payload: Bytes) !Bytes {
+pub fn signDetached(init: std.process.Init, key_id: Bytes, homedir: ?Bytes, payload: Bytes) !Bytes {
     const arena = init.arena.allocator();
     const io = init.io;
     const rt = try files.base(init, .runtime);
@@ -23,8 +23,15 @@ pub fn signDetached(init: std.process.Init, key_id: Bytes, payload: Bytes) !Byte
     const in_path = try std.fs.path.join(arena, &.{ dir_path, "payload.json" });
     const out_path = try std.fs.path.join(arena, &.{ dir_path, "sig.asc" });
     try files.atomic(io, dir, "payload.json", payload);
+    var argv: std.ArrayList(Bytes) = .empty;
+    try argv.append(arena, "gpg");
+    if (homedir) |h| {
+        const hd = try Dir.cwd().realPathFileAlloc(io, h, arena);
+        try argv.appendSlice(arena, &.{ "--homedir", hd });
+    }
+    try argv.appendSlice(arena, &.{ "--batch", "--yes", "--armor", "--detach-sign", "-u", key_id, "-o", out_path, in_path });
     const res = std.process.run(arena, io, .{
-        .argv = &.{ "gpg", "--batch", "--yes", "--armor", "--detach-sign", "-u", key_id, "-o", out_path, in_path },
+        .argv = argv.items,
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(8192),
     }) catch |err| switch (err) {

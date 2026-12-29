@@ -14,15 +14,34 @@ const oid_san = [_]u8{ 0x55, 0x1d, 0x11 }; // 2.5.29.17
 const oid_fulcio_issuer_v1 = [_]u8{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x01 }; // 1.3.6.1.4.1.57264.1.1
 const oid_fulcio_issuer_v2 = [_]u8{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x08 }; // 1.3.6.1.4.1.57264.1.8
 
+pub const Identity = union(enum) {
+    exact: Bytes,
+    prefix: Bytes,
+};
+
 pub const Extensions = struct {
     san_uri: ?Bytes = null,
     san_email: ?Bytes = null,
     oidc_issuer: ?Bytes = null,
 
     pub fn matchesIdentity(self: Extensions, want: Bytes) bool {
-        if (self.san_uri) |u| if (eq(u, want)) return true;
-        if (self.san_email) |e| if (eq(e, want)) return true;
-        return false;
+        return self.matches(.{ .exact = want });
+    }
+
+    pub fn matches(self: Extensions, want: Identity) bool {
+        switch (want) {
+            .exact => |w| {
+                if (self.san_uri) |u| if (eq(u, w)) return true;
+                if (self.san_email) |e| if (eq(e, w)) return true;
+                return false;
+            },
+            .prefix => |p| {
+                if (p.len == 0) return false;
+                if (self.san_uri) |u| if (mem.startsWith(u8, u, p)) return true;
+                if (self.san_email) |e| if (mem.startsWith(u8, e, p)) return true;
+                return false;
+            },
+        }
     }
 };
 
@@ -130,7 +149,7 @@ pub fn verifyChainAndClaims(
     chain_pem: Bytes,
     ca_pem: Bytes,
     now_sec: i64,
-    want_identity: ?Bytes,
+    want_identity: ?Identity,
     want_issuer: ?Bytes,
 ) !Ecdsa.PublicKey {
     const leaves = try parsePemCerts(arena, leaf_pem);
@@ -190,7 +209,7 @@ pub fn verifyChainAndClaims(
         if (!eq(got, issuer)) return error.OidcIssuerMismatch;
     }
     if (want_identity) |ident| {
-        if (!exts.matchesIdentity(ident)) return error.CertificateIdentityMismatch;
+        if (!exts.matches(ident)) return error.CertificateIdentityMismatch;
     }
 
     switch (leaf_parsed.pub_key_algo) {
@@ -371,5 +390,8 @@ test "trust_x509 extracts SAN URI/email and Fulcio OIDC Issuer v1/v2 OIDs" {
 
     const got = try extractExtensions(&cert);
     try std.testing.expect(got.matchesIdentity(uri));
+    try std.testing.expect(got.matches(.{ .prefix = "https://github.com/alexrios/" }));
+    try std.testing.expect(!got.matches(.{ .prefix = "https://github.com/other/" }));
+    try std.testing.expect(!got.matches(.{ .prefix = "" }));
     try std.testing.expectEqualStrings(iss, got.oidc_issuer.?);
 }

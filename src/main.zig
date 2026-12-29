@@ -141,7 +141,25 @@ fn run(init: std.process.Init, cli: *Cli) !u8 {
         return runtime.control(target, .{ .stop = seconds });
     }
     if (eq(cmd, "images")) return catalog.run(init, .{ .images = try Listing.parse(arena, params, .images) });
-    if (eq(cmd, "rmi") and params.len == 1) return catalog.run(init, .{ .rmi = params[0] });
+    if (eq(cmd, "rmi")) {
+        var force = false;
+        var after_sep = false;
+        var targets: std.ArrayList(Bytes) = .empty;
+        for (params) |p| {
+            if (!after_sep and eq(p, "--")) {
+                after_sep = true;
+            } else if (!after_sep and (eq(p, "-f") or eq(p, "--force"))) {
+                force = true;
+            } else if (!after_sep and std.mem.startsWith(u8, p, "-")) {
+                return error.Usage;
+            } else {
+                if (targets.items.len >= 128) return error.Usage;
+                try targets.append(arena, p);
+            }
+        }
+        if (targets.items.len == 0) return error.Usage;
+        return catalog.run(init, .{ .rmi = .{ .names = targets.items, .force = force } });
+    }
     if (eq(cmd, "gc")) {
         if (params.len > 1 or (params.len == 1 and !eq(params[0], "--dry-run"))) return error.Usage;
         return catalog.run(init, .{ .gc = params.len == 1 });

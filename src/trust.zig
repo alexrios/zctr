@@ -40,9 +40,11 @@ pub const SignedIdentity = struct {
 
 pub const FulcioPolicy = struct {
     caPath: ?Bytes = null,
+    caData: ?Bytes = null,
     oidcIssuer: Bytes,
     subjectEmail: ?Bytes = null,
     subjectURI: ?Bytes = null,
+    subjectURIPrefix: ?Bytes = null,
 };
 
 pub const Rule = struct {
@@ -327,15 +329,41 @@ pub fn publishKeylessAttachment(
     return publishSingleKeyless(init, client, kp, cert_res.leaf_pem, cert_res.chain_pem, docker_ref, manifest_digest);
 }
 
+pub fn publishCertAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    kp: Ecdsa.KeyPair,
+    cert_pem: Bytes,
+    chain_pem: Bytes,
+    docker_ref: Bytes,
+    manifest_digest: Bytes,
+) !Bytes {
+    std.debug.assert(docker_ref.len > 0);
+    try Content.validate(manifest_digest);
+    const x509 = @import("trust_x509.zig");
+    if ((try x509.parsePemCerts(client.arena, cert_pem)).len == 0) return error.InvalidCertificatePem;
+    const fetched = try client.get(.manifests, manifest_digest, null, image.max_json);
+    if (!eq(&fetched.content.digest, manifest_digest)) return error.DigestMismatch;
+    const doc = std.json.parseFromSliceLeaky(image.Document, client.arena, fetched.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
+    if (doc.manifests) |entries| {
+        if (entries.len > max_index_entries) return error.TooManyManifests;
+        for (entries) |entry| {
+            _ = try publishSingleKeyless(init, client, kp, cert_pem, chain_pem, docker_ref, entry.digest);
+        }
+    }
+    return publishSingleKeyless(init, client, kp, cert_pem, chain_pem, docker_ref, manifest_digest);
+}
+
 fn publishSingleGpg(
     init: std.process.Init,
     client: *registry.Client,
     key_id: Bytes,
+    homedir: ?Bytes,
     docker_ref: Bytes,
     manifest_digest: Bytes,
 ) !Bytes {
     const payload = try buildSimpleSigningPayload(client.arena, docker_ref, manifest_digest);
-    const sig_asc = try @import("trust_gpg.zig").signDetached(init, key_id, payload);
+    const sig_asc = try @import("trust_gpg.zig").signDetached(init, key_id, homedir, payload);
     return appendAttachmentLayer(client, manifest_digest, payload, sig_asc, null, null);
 }
 
@@ -343,6 +371,7 @@ pub fn publishGpgAttachment(
     init: std.process.Init,
     client: *registry.Client,
     key_id: Bytes,
+    homedir: ?Bytes,
     docker_ref: Bytes,
     manifest_digest: Bytes,
 ) !Bytes {
@@ -354,10 +383,10 @@ pub fn publishGpgAttachment(
     if (doc.manifests) |entries| {
         if (entries.len > max_index_entries) return error.TooManyManifests;
         for (entries) |entry| {
-            _ = try publishSingleGpg(init, client, key_id, docker_ref, entry.digest);
+            _ = try publishSingleGpg(init, client, key_id, homedir, docker_ref, entry.digest);
         }
     }
-    return publishSingleGpg(init, client, key_id, docker_ref, manifest_digest);
+    return publishSingleGpg(init, client, key_id, homedir, docker_ref, manifest_digest);
 }
 
 fn verifySingleFulcioAttachment(
@@ -367,7 +396,7 @@ fn verifySingleFulcioAttachment(
     expected_digest: Bytes,
     cert_override: ?Bytes,
     chain_override: ?Bytes,
-    want_identity: ?Bytes,
+    want_identity: ?@import("trust_x509.zig").Identity,
     want_issuer: ?Bytes,
     identity: SignedIdentity,
     req_ref: registry.Reference,
@@ -426,12 +455,13 @@ pub fn verifyFulcioAttachment(
     cert_override: ?Bytes,
     chain_override: ?Bytes,
     ca_roots_path: ?Bytes,
-    want_identity: ?Bytes,
+    ca_pem_override: ?Bytes,
+    want_identity: ?@import("trust_x509.zig").Identity,
     want_issuer: ?Bytes,
     identity: SignedIdentity,
     req_ref: registry.Reference,
 ) !void {
-    return verifyFulcioAttachmentScoped(init, client, expected_digest, null, cert_override, chain_override, ca_roots_path, want_identity, want_issuer, identity, req_ref);
+    return verifyFulcioAttachmentScoped(init, client, expected_digest, null, cert_override, chain_override, ca_roots_path, ca_pem_override, want_identity, want_issuer, identity, req_ref);
 }
 
 pub fn verifyFulcioAttachmentScoped(
@@ -442,14 +472,15 @@ pub fn verifyFulcioAttachmentScoped(
     cert_override: ?Bytes,
     chain_override: ?Bytes,
     ca_roots_path: ?Bytes,
-    want_identity: ?Bytes,
+    ca_pem_override: ?Bytes,
+    want_identity: ?@import("trust_x509.zig").Identity,
     want_issuer: ?Bytes,
     identity: SignedIdentity,
     req_ref: registry.Reference,
 ) !void {
     const x509 = @import("trust_x509.zig");
     try Content.validate(expected_digest);
-    const ca_pem = try x509.loadCaBundle(init, ca_roots_path);
+    const ca_pem = ca_pem_override orelse try x509.loadCaBundle(init, ca_roots_path);
     const now_sec: i64 = @intCast(@divTrunc(files.now(init.io), 1000));
     if (verifySingleFulcioAttachment(client, ca_pem, now_sec, expected_digest, cert_override, chain_override, want_identity, want_issuer, identity, req_ref)) |_| {
         return;
@@ -898,10 +929,32 @@ pub fn verifyPolicy(
             const c = client orelse return error.PolicyRejectedImage;
             const r = ref orelse return error.PolicyRejectedImage;
             if (rule.fulcio) |fp| {
+                const x509 = @import("trust_x509.zig");
                 if (fp.oidcIssuer.len == 0) return error.InvalidTrustPolicy;
-                if (fp.subjectURI != null and fp.subjectEmail != null) return error.InvalidTrustPolicy;
-                const want_id = fp.subjectURI orelse fp.subjectEmail orelse return error.InvalidTrustPolicy;
-                try verifyFulcioAttachmentScoped(init, c, manifest_digest, selected_sub_digest, null, null, fp.caPath, want_id, fp.oidcIssuer, rule.signedIdentity orelse .{}, r);
+                if (fp.caPath != null and fp.caData != null) return error.InvalidTrustPolicy;
+                const ca_pem_override: ?Bytes = if (fp.caData) |raw_ca| blk: {
+                    const dec = std.base64.standard.Decoder;
+                    const len = dec.calcSizeForSlice(raw_ca) catch return error.InvalidTrustPolicy;
+                    const buf = try arena.alloc(u8, len);
+                    dec.decode(buf, raw_ca) catch return error.InvalidTrustPolicy;
+                    break :blk buf;
+                } else null;
+                var id_count: u8 = 0;
+                if (fp.subjectURI != null) id_count += 1;
+                if (fp.subjectEmail != null) id_count += 1;
+                if (fp.subjectURIPrefix != null) id_count += 1;
+                if (id_count != 1) return error.InvalidTrustPolicy;
+                const want_id: x509.Identity = if (fp.subjectURI) |u| blk: {
+                    if (u.len == 0) return error.InvalidTrustPolicy;
+                    break :blk .{ .exact = u };
+                } else if (fp.subjectEmail) |e| blk: {
+                    if (e.len == 0) return error.InvalidTrustPolicy;
+                    break :blk .{ .exact = e };
+                } else if (fp.subjectURIPrefix) |p| blk: {
+                    if (p.len == 0) return error.InvalidTrustPolicy;
+                    break :blk .{ .prefix = p };
+                } else unreachable;
+                try verifyFulcioAttachmentScoped(init, c, manifest_digest, selected_sub_digest, null, null, fp.caPath, ca_pem_override, want_id, fp.oidcIssuer, rule.signedIdentity orelse .{}, r);
                 continue;
             }
             const pem = if (rule.keyPath) |kp|

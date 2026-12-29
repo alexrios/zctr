@@ -1,6 +1,6 @@
 .{
     .name = .zctr,
-    .version = "0.7.0",
+    .version = "0.7.1",
     .fingerprint = 0x9a0f467f363d4726,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

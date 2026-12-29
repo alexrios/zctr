@@ -146,12 +146,17 @@ installing the script printed to stdout by `zctr generate docker-shim`, e.g.
 or `scripts/docker-shim.sh`) translates common Docker CLI idioms directly to
 native `zctr` commands without a daemon:
 
-- `docker buildx build` / `docker builder build`: maps to `build` (drops
-  `--load` and `--progress`; `--push` requires `-t`/`--tag` and runs `push`
-  for the tag after a successful build).
+- `docker build` / `docker buildx build` / `docker builder build`: maps to
+  `build` (drops `--load` and `--progress`; maps `--pull=true` to
+  `--pull=always` and `--pull=false` to `--pull=missing`; `--push` requires
+  `-t`/`--tag` and runs `push` for the last `-t` tag after a successful build).
+- `docker -v` / `docker --version`: maps to `version`.
 - `docker info` / `docker version`: maps `-f`/`--format` values containing
   `json` to `--json` (`docker info` routes to `system info`). Unrecognized
   flags on `version` are ignored; unrecognized flags on `info` are forwarded.
+- `rmi [-f|--force] IMAGE [IMAGE...]` (and `image rm`): removes one or more
+  local references (up to 128); `-f`/`--force` removes all references matching
+  a `sha256:` digest instead of failing with `AmbiguousImageDigest`.
 - Strips `--context NAME` (and `--context=NAME`), rewrites `-D` to `--debug`,
   accepts `-H unix:///var/run/docker.sock` (rejects any other `-H`/`--host`
   value, including other `unix://` paths), and passes through container, image,
