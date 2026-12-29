@@ -423,14 +423,82 @@ def bench_case_4(binary, samples):
     return results
 
 
+def bench_case_5(binary, samples):
+    results = {"case": "case-5-ci-trust", "samples": samples}
+    docker_ver = subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip()
+    zctr_ver = subprocess.check_output([binary, "version"], text=True).strip()
+    results["docker_version"] = docker_ver
+    results["zctr_version"] = zctr_ver
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        env = os.environ.copy()
+        for k, sub in (("RUNTIME_DIR", "run"), ("DATA_HOME", "data"), ("CACHE_HOME", "cache"), ("CONFIG_HOME", "config")):
+            p = root / sub
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env["XDG_" + k] = str(p)
+        env.pop("ZCTR_CONFIG", None)
+
+        shim = root / "docker"
+        shim.symlink_to(binary)
+        base_tar = root / "base.tar"
+        bb = Path(shutil.which("busybox")).read_bytes()
+        with tarfile.open(base_tar, "w") as tf:
+            ti = tarfile.TarInfo("bin/busybox")
+            ti.size = len(bb)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(bb))
+        tag = "local/bench-shim:v1"
+        subprocess.run([binary, "import", str(base_tar), tag], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "import", str(base_tar), tag], check=True, stdout=subprocess.DEVNULL)
+
+        ctx = root / "ctx"
+        ctx.mkdir()
+        (ctx / "Dockerfile").write_text(f"FROM {tag}\nLABEL bench=shim\n")
+        dk_env = os.environ.copy()
+        dk_env["DOCKER_BUILDKIT"] = "1"
+        try:
+            def z_ver():
+                subprocess.check_call([str(shim), "version", "--format", "{{json .}}"], env=env, stdout=subprocess.DEVNULL)
+
+            def d_ver():
+                subprocess.check_call(["docker", "version", "--format", "{{json .}}"], stdout=subprocess.DEVNULL)
+
+            def z_run():
+                subprocess.check_call([str(shim), "run", "--rm", "--network=none", "--pull=never", "--userns=single", tag, "/bin/busybox", "true"],
+                                      env=env, stdout=subprocess.DEVNULL)
+
+            def d_run():
+                subprocess.check_call(["docker", "run", "--rm", "--network=none", tag, "/bin/busybox", "true"], stdout=subprocess.DEVNULL)
+
+            def z_bx():
+                subprocess.check_call([str(shim), "buildx", "build", "--load", "--network=none", "-t", "local/bench-bx-z:v1", str(ctx)],
+                                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def d_bx():
+                subprocess.check_call(["docker", "buildx", "build", "--load", "--network=none", "--pull=false", "-t", "local/bench-bx-d:v1", str(ctx)],
+                                      env=dk_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            z_ver(); d_ver(); z_run(); d_run(); z_bx(); d_bx()
+            results["metrics"] = {
+                "shim_version_json": {"zctr_shim": timed(z_ver, samples), "docker": timed(d_ver, samples)},
+                "shim_run_rm_true": {"zctr_shim": timed(z_run, samples), "docker": timed(d_run, samples)},
+                "shim_buildx_build_cached": {"zctr_shim": timed(z_bx, min(samples, 7)), "docker_buildx": timed(d_bx, min(samples, 7))},
+            }
+        finally:
+            for t in ("local/bench-bx-d:v1", tag):
+                subprocess.run(["docker", "rmi", "-f", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["1", "2", "3", "4"], required=True)
+    parser.add_argument("--case", choices=["1", "2", "3", "4", "5"], required=True)
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    fn = {"1": bench_case_1, "2": bench_case_2, "3": bench_case_3, "4": bench_case_4}[args.case]
+    fn = {"1": bench_case_1, "2": bench_case_2, "3": bench_case_3, "4": bench_case_4, "5": bench_case_5}[args.case]
     res = fn(str(args.binary.resolve()), args.samples)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:

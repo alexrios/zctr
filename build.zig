@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     });
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip executable debug information");
-    const version = b.option([]const u8, "version", "Release version string") orelse "0.6.0-dev";
+    const version = b.option([]const u8, "version", "Release version string") orelse "0.7.0-dev";
     const linkage: ?std.builtin.LinkMode = b.option(std.builtin.LinkMode, "linkage", "Executable link mode") orelse
         if (target.result.abi.isMusl()) .static else null;
 
@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
     const smoke = b.addSystemCommand(&.{ "bash", "test.sh" });
     smoke.addArtifactArg(exe);
     tests.dependOn(&smoke.step);
-    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py", "tests/host_gateway.py", "tests/build.py", "tests/buildkit.py", "tests/buildah_parity.py", "tests/skopeo_parity.py", "tests/compose.py", "tests/compose_ergonomics.py", "tests/cli.py", "tests/recovery.py", "tests/api.py" }) |path| {
+    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py", "tests/host_gateway.py", "tests/build.py", "tests/buildkit.py", "tests/buildah_parity.py", "tests/skopeo_parity.py", "tests/trust_ci.py", "tests/compose.py", "tests/compose_ergonomics.py", "tests/cli.py", "tests/recovery.py", "tests/api.py" }) |path| {
         const integration = b.addSystemCommand(&.{ "python3", path });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);

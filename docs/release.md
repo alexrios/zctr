@@ -29,21 +29,27 @@ separate.
   Actions workflows + inline shell scripts via [`arbitre`](https://github.com/jdx/arbitre)
   using [`.github/arbitre.yaml`](../.github/arbitre.yaml)) and
   `mise run test-unit`. Exercise the GitHub Actions workflows locally before
-  pushing (`mise run ci:run`, `mise run ci:run:full` or
-  `mise run ci:run:runtime`), then check Linux CI on x86_64 and aarch64.
+  pushing (`mise run ci:run` sandboxed `ci.yml`, `mise run ci:run:full`
+  unsandboxed `ci.yml`, or `mise run ci:run:runtime` unsandboxed `runtime.yml`),
+  then check Linux CI on x86_64 and aarch64.
+  `.github/workflows/ci.yml` enables unprivileged user namespaces and
+  `/dev/net/tun` on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
+  `ubuntu-24.04-arm` (`aarch64`) runners to execute all 51 `zig build test`
+  steps (failing loudly if prerequisites are unavailable on hosted runners).
   Inspect skipped steps and record each host limitation.
   The [manual native runtime workflow](https://github.com/alexrios/zctr/actions/workflows/runtime.yml)
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
   without pasta. Run `mise run test` for the full offline suite (`test-unit`,
-  `test.sh` and 18 Python integration suites — 50 steps total), covering
-  concurrency, log rotation, interrupted transfers, runtime-loss restart,
-  dual-stack IPv4/IPv6 networks and `host-gateway` (`tests/host_gateway.py`),
-  BuildKit `RUN --mount` / secrets / SSH / `COPY --link` / registry cache
-  (`tests/buildkit.py`), Compose ergonomics and `compose watch`
-  (`tests/compose_ergonomics.py`), Docker Engine API (`tests/api.py`), Buildah
-  working-container and multi-platform `manifest` workflows
+  `test.sh` and 19 Python integration suites — 51 `zig build test` steps),
+  covering concurrency, log rotation, interrupted transfers, runtime-loss
+  restart, [keyless Fulcio/OIDC and GPG signing](images.md#signing-and-policyjson)
+  plus the [`docker` CLI shim](cli.md#docker-cli-shim) (`tests/trust_ci.py`), dual-stack IPv4/IPv6 networks and `host-gateway`
+  (`tests/host_gateway.py`), BuildKit `RUN --mount` / secrets / SSH /
+  `COPY --link` / registry cache (`tests/buildkit.py`), Compose ergonomics
+  and `compose watch` (`tests/compose_ergonomics.py`), Docker Engine API
+  (`tests/api.py`), Buildah working-container and multi-platform `manifest` workflows
   (`tests/buildah_parity.py`), and Skopeo remote inspection, cross-transport
   `copy`/`sync`, ECDSA P-256 sigstore `keygen`/`sign`/`verify`, `policy.json`
   enforcement and selective `image delete` (`tests/skopeo_parity.py`). Run
@@ -103,8 +109,8 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag v0.6.0
-  git push origin v0.6.0
+  git tag v0.7.0
+  git push origin v0.7.0
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published

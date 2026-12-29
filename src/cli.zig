@@ -13,6 +13,7 @@ json: bool = false,
 config: ?Bytes = null,
 command: ?Bytes = null,
 help_path: ?[]const Bytes = null,
+shim_push_tag: ?Bytes = null,
 
 pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     const arena = init.arena.allocator();
@@ -21,6 +22,15 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
     var argv = try arena.alloc(Bytes, raw.len + 1);
     for (raw, 0..) |arg, n| argv[n] = arg;
     var args = argv[1..raw.len];
+    if (eq(std.fs.path.basename(raw[0]), "docker")) {
+        const tr = try @import("docker_shim.zig").translate(arena, args);
+        self.shim_push_tag = tr.push_tag;
+        args = @constCast(tr.args);
+    } else if (args.len > 0 and eq(args[0], "docker")) {
+        const tr = try @import("docker_shim.zig").translate(arena, args[1..]);
+        self.shim_push_tag = tr.push_tag;
+        args = @constCast(tr.args);
+    }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];

@@ -237,9 +237,9 @@ zctr image delete docker://127.0.0.1:5000/mirror/app:v1
 | --- | --- |
 | `skopeo list-tags docker://REPO` | `zctr list-tags [-q\|--quiet] [--json] [docker://]REPO` (`--json` default, `-q` for plain tags; follows RFC 5988 `Link` pagination without fetching manifests or layers) |
 | `skopeo inspect [--raw\|--config] docker://IMAGE` | `zctr image inspect [--remote] [--raw] [--config] [--platform OS/ARCH] [--json] [docker://]IMAGE` (reads manifest and config JSON only; zero layer downloads) |
-| `skopeo copy [--all] [--preserve-digests] [-f oci\|v2s2] SRC DEST` | `zctr copy [-a\|--all] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--platform OS/ARCH] [--sign-key\|--sign-by-sigstore-private-key KEY] [--remove-signatures] [--policy FILE] SRC DEST` |
-| `skopeo sync [--all] [--scoped] -s TYPE -d TYPE SRC DEST` | `zctr sync [-a\|--all] [--scoped] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--sign-key\|--sign-by-sigstore-private-key KEY] [--remove-signatures] [--policy FILE] -s\|--src docker\|oci\|dir -d\|--dest docker\|oci\|dir SRC DEST` |
-| `skopeo generate-sigstore-key` / `--sign-by-sigstore-private-key` | `zctr image keygen -o\|--output-prefix PREFIX`, `zctr image sign -k\|--key PREFIX.key`, `zctr image verify -k\|--key PREFIX.pub`, or `copy`/`sync --sign-key PREFIX.key` |
+| `skopeo copy [--all] [--preserve-digests] [-f oci\|v2s2] SRC DEST` | `zctr copy [-a\|--all] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--platform OS/ARCH] [--sign-key\|--sign-by-sigstore-private-key KEY] [--sign-by GPG_KEY] [--remove-signatures] [--policy FILE] SRC DEST` |
+| `skopeo sync [--all] [--scoped] -s TYPE -d TYPE SRC DEST` | `zctr sync [-a\|--all] [--scoped] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--sign-key\|--sign-by-sigstore-private-key KEY] [--sign-by GPG_KEY] [--remove-signatures] [--policy FILE] -s\|--src docker\|oci\|dir -d\|--dest docker\|oci\|dir SRC DEST` |
+| `skopeo generate-sigstore-key` / `--sign-by-sigstore-private-key` | `zctr image keygen -o\|--output-prefix PREFIX`, `zctr image sign` and `zctr image verify` (see [Signing and policy.json](#signing-and-policyjson) for ECDSA, Fulcio/OIDC and GPG modes), or `copy`/`sync --sign-key PREFIX.key` / `--sign-by GPG_KEY` |
 | `skopeo delete docker://IMAGE` | `zctr image delete [--tag-only] [docker://]IMAGE` (`--tag-only` deletes only the tag entry on registries that support tag deletion; default deletes the resolved manifest digest in that repository) |
 
 Transport prefixes accepted by `copy` (and `docker`, `oci`, `dir` on `sync`):
@@ -247,8 +247,9 @@ Transport prefixes accepted by `copy` (and `docker`, `oci`, `dir` on `sync`):
 - `docker://HOST[:PORT]/REPO[:TAG|@sha256:HEX]`: remote OCI/Docker v2 registry
   reference. Registry-to-registry (`docker://` to `docker://`) copies
   automatically copy existing `sha256-<hex>.sig` attachments (up to 64
-  signature layers per manifest) unless `--remove-signatures` or `--sign-key`
-  is specified.
+  signature layers per manifest) unless `--remove-signatures`, `--sign-key` or
+  `--sign-by` is specified (`--sign-key` and `--sign-by` are mutually
+  exclusive).
 - `containers-storage:IMAGE` (or a bare reference without a prefix on `copy`):
   addresses **`zctr`'s own local cache** in `$XDG_CACHE_HOME/zctr` (or
   `$HOME/.cache/zctr`), **not** Podman, Buildah or Skopeo `containers/storage`
@@ -282,17 +283,51 @@ rejects any transfer that would rewrite a manifest or index digest
 
 ### Signing and policy.json
 
-`zctr` implements Cosign/Skopeo simple-signing registry attachments
-(`sha256-<manifest-hex>.sig`) with ECDSA P-256 SHA-256 keys. Public keys use
-standard SPKI PEM (`-----BEGIN PUBLIC KEY-----`) and interoperate directly
-with `Skopeo 1.13.3` (`sigstoreSigned` `keyPath` or base64 `keyData`).
-Multi-platform indexes sign each member manifest as well as the top-level
-index so both `Skopeo` and `zctr` verify multi-architecture copies.
+`zctr` implements Cosign/Skopeo [SimpleSigning](https://github.com/containers/image/blob/main/docs/containers-signature.5.md)
+registry attachments (`sha256-<manifest-hex>.sig`) with three modes (`image sign`
+requires a tag reference and rejects `@sha256:` digests with `TagRequired`):
 
-Trust policy rules follow `containers-policy.json` (`default` and per-transport
-`transports` scopes supporting `insecureAcceptAnything`, `reject`, and
-`sigstoreSigned` with `signedIdentity` types `matchRepoDigestOrExact`,
-`matchExact`, `matchRepository`, `exactReference` and `exactRepository`).
+1. **ECDSA P-256 key pairs:** Public keys use standard SubjectPublicKeyInfo
+   (SPKI) PEM (`-----BEGIN PUBLIC KEY-----`) and interoperate directly with
+   `Skopeo 1.13.3` (`sigstoreSigned` `keyPath` or base64 `keyData`).
+   Multi-platform indexes sign each member manifest as well as the top-level
+   index so both `Skopeo` and `zctr` verify multi-architecture copies.
+2. **Keyless OpenID Connect (OIDC) / Fulcio X.509 certificates:**
+   `zctr image sign --fulcio-url URL (--oidc-token-file FILE | --oidc-token TOKEN) [docker://]IMAGE`
+   (prefer `--oidc-token-file` to avoid exposing tokens in process arguments)
+   generates an ephemeral in-memory ECDSA P-256 key pair (never written to
+   disk, zeroed in memory on exit), proves possession over the JSON Web Token
+   (JWT) `sub` or `email` claim to Fulcio (`POST /api/v2/signingCert`), and
+   attaches `dev.sigstore.cosign/certificate` and `dev.sigstore.cosign/chain`
+   annotations on the `.sig` attachment layer. Verify with
+   `zctr image verify --cert-identity ID --cert-oidc-issuer URL [--ca-roots FILE] [--cert FILE] [--cert-chain FILE] [docker://]IMAGE`
+   (when `--cert` supplies a detached certificate, `--cert-identity` and
+   `--cert-oidc-issuer` are optional; omitting `--ca-roots` loads the system CA
+   bundle at `/etc/ssl/certs/ca-certificates.crt` or
+   `/etc/pki/tls/certs/ca-bundle.crt`). Verification checks the X.509 chain and
+   validity window, Subject Alternative Name (SAN, OID `2.5.29.17`) URI/email,
+   and Fulcio OIDC Issuer extensions (v1 OID `1.3.6.1.4.1.57264.1.1` raw or v2
+   OID `1.3.6.1.4.1.57264.1.8` UTF-8 string). In `policy.json`, use
+   `sigstoreSigned.fulcio` with required `oidcIssuer` and exactly one of
+   `subjectURI` or `subjectEmail` (plus optional `caPath`):
+   `{"type":"sigstoreSigned","fulcio":{"caPath":"/path/ca.crt","oidcIssuer":"https://token.actions.githubusercontent.com","subjectURI":"https://github.com/org/repo/.github/workflows/ci.yml@refs/heads/main"}}`.
+3. **Detached OpenPGP (GPG) signatures:** `zctr image sign --gpg-key ID [docker://]IMAGE`,
+   `zctr copy --sign-by ID` and `zctr sync --sign-by ID` attach an armored
+   detached GPG signature (`-----BEGIN PGP SIGNATURE-----`) over the
+   SimpleSigning payload. Verify with
+   `zctr image verify --gpg-keyring FILE [--gpg-id FINGERPRINT] [docker://]IMAGE`
+   or `policy.json` `signedBy: { keyType: "GPGKeys", keyPath | keyData, gpgIdentity? }`.
+   GPG verification accepts `cosign container image signature` and
+   `atomic container signature` payload types, always runs in a disposable
+   `0700` `--homedir`, checks GnuPG's `--status-fd` `VALIDSIG <fingerprint>`
+   line, and never reads or writes `~/.gnupg`.
+
+Trust policy rules follow
+[`containers-policy.json`](https://github.com/containers/image/blob/main/docs/containers-policy.json.5.md)
+(`default` and per-transport `transports` scopes supporting
+`insecureAcceptAnything`, `reject`, `sigstoreSigned` and `signedBy` with
+`signedIdentity` types `matchRepoDigestOrExact`, `matchExact`,
+`matchRepository`, `exactReference` and `exactRepository`).
 Policy is loaded from `--policy FILE` (on `pull`, `copy` and `sync`) or, when
 present, from `$XDG_CONFIG_HOME/zctr/policy.json` (`$HOME/.config/zctr/policy.json`
 when `XDG_CONFIG_HOME` is unset):
@@ -301,8 +336,8 @@ when `XDG_CONFIG_HOME` is unset):
   (`--pull=always` / `--pull`) registry resolutions across `pull`, `run`,
   `create`, `from`, `build`, `builder copy --from`, `compose pull`,
   `compose build` and `compose up`, and across all six transports on `copy`
-  and `sync` (`sigstoreSigned` requires `docker://` and rejects non-registry
-  sources with `PolicyRejectedImage`).
+  and `sync` (`sigstoreSigned` and `signedBy` both require `docker://` and
+  reject non-registry sources with `PolicyRejectedImage`).
 - **Not evaluated on local cache hits or archive loads:** when an image is
   already complete in `$XDG_CACHE_HOME/zctr` under the default `--pull=missing`
   policy, or when ingesting local archives via `zctr load` and `zctr import`,
@@ -324,10 +359,17 @@ with `EngineStorageWriteForbidden`), such as `$HOME/.config/containers/keys`.
   private key. Private keys do **not** interoperate between `zctr` and
   Skopeo/Cosign, while SPKI `.pub` public keys and registry `sha256-<hex>.sig`
   attachments interoperate in both directions.
-- Only ECDSA P-256 sigstore attachments on `docker://` registries are
-  supported; OpenPGP (`signedBy`), Fulcio/Rekor keyless OIDC, PKCS#11,
-  lookaside signature servers and `daemon:` / `ostree:` / `sif:` transports
-  are not implemented.
+- Signatures attach on `docker://` registries only. Rekor transparency-log
+  inclusion proofs (Signed Certificate Timestamp, SCT verification), PKCS#11
+  hardware signing, lookaside signature servers and `daemon:` / `ostree:` /
+  `sif:` transports are not implemented.
+- Keyless Fulcio certificates currently require ECDSA P-256 (`prime256v1`) leaf
+  keys and exact SAN/issuer matching (no regex matching).
+- GPG signing and verification both require the host `gpg` binary on `PATH`.
+  Signing reads the caller's `GNUPGHOME`; verification imports the keyring into
+  a disposable `0700` directory and `--gpg-id` checks case-insensitive exact or
+  suffix match against the `VALIDSIG` fingerprint (empty `--gpg-id` is
+  rejected).
 - Local format conversions emit uncompressed layer tars
   (`application/vnd.oci.image.layer.v1.tar`); compressed layers from remote
   registries and Skopeo copies are preserved when `--preserve-digests` is

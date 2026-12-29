@@ -35,11 +35,24 @@ jobs:
       - run: mise run test-unit
       - name: Build both targets and exercise the native package
         run: mise run test-release
+      - name: Enable rootless user namespaces on GitHub-hosted Ubuntu 24.04
+        if: env.GITHUB_ACTIONS == 'true'
+        run: |
+          if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            sudo chmod 0666 /dev/net/tun
+            if ! apt-cache show busybox-static passt >/dev/null 2>&1; then
+              sudo apt-get update
+            fi
+          fi
       - name: Check rootless prerequisites
         id: kernel
         run: |
           if unshare --user --map-root-user --mount --net true && test -w /dev/net/tun; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            echo "::error::GitHub-hosted runner lacks user, mount and network namespaces or a writable /dev/net/tun"
+            exit 1
           else
             echo "::notice::Integration tests require user, mount and network namespaces and a writable /dev/net/tun"
           fi

@@ -13,6 +13,7 @@ the image, root filesystem or exec target. Later arguments, including
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
 | [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` (`--version`) |
 | [Engine API](api.md) | `api serve`, `generate systemd-socket` |
+| [Docker CLI shim](#docker-cli-shim) | `generate docker-shim`, `docker` (or `argv[0] == "docker"`) |
 | [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
@@ -136,6 +137,27 @@ phase and elapsed time without printing arguments. `--diagnostics=text`
 the final engine error as a JSON object on the last line of stderr while
 earlier progress, runtime messages and application stderr remain text.
 `version --json` includes the architecture, compiler version and build mode.
+
+## `docker` CLI shim
+
+Invoking `zctr docker ...` or symlinking `zctr` as `docker` on `PATH` (or
+installing the script printed to stdout by `zctr generate docker-shim`, e.g.
+`zctr generate docker-shim > ~/.local/bin/docker && chmod +x ~/.local/bin/docker`,
+or `scripts/docker-shim.sh`) translates common Docker CLI idioms directly to
+native `zctr` commands without a daemon:
+
+- `docker buildx build` / `docker builder build`: maps to `build` (drops
+  `--load` and `--progress`; `--push` requires `-t`/`--tag` and runs `push`
+  for the tag after a successful build).
+- `docker info` / `docker version`: maps `-f`/`--format` values containing
+  `json` to `--json` (`docker info` routes to `system info`). Unrecognized
+  flags on `version` are ignored; unrecognized flags on `info` are forwarded.
+- Strips `--context NAME` (and `--context=NAME`), rewrites `-D` to `--debug`,
+  accepts `-H unix:///var/run/docker.sock` (rejects any other `-H`/`--host`
+  value, including other `unix://` paths), and passes through container, image,
+  volume, network, compose and manifest subcommands.
+
+## Exit codes
 
 A successful engine operation returns 0. Engine errors return 125.
 Foreground workloads and exec sessions propagate their command's exit

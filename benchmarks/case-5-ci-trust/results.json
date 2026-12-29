@@ -1,0 +1,56 @@
+{
+  "case": "case-5-ci-trust",
+  "samples": 15,
+  "docker_version": "29.8.1",
+  "zctr_version": "zctr 0.6.0-dev linux/x86_64 (Zig 0.17.1, safe)",
+  "metrics": {
+    "shim_version_json": {
+      "zctr_shim": {
+        "n": 15,
+        "median_ms": 0.488,
+        "p95_ms": 0.659,
+        "min_ms": 0.408,
+        "max_ms": 0.659
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 13.155,
+        "p95_ms": 15.338,
+        "min_ms": 11.662,
+        "max_ms": 15.338
+      }
+    },
+    "shim_run_rm_true": {
+      "zctr_shim": {
+        "n": 15,
+        "median_ms": 20.689,
+        "p95_ms": 25.035,
+        "min_ms": 17.572,
+        "max_ms": 25.035
+      },
+      "docker": {
+        "n": 15,
+        "median_ms": 100.783,
+        "p95_ms": 248.908,
+        "min_ms": 85.426,
+        "max_ms": 248.908
+      }
+    },
+    "shim_buildx_build_cached": {
+      "zctr_shim": {
+        "n": 7,
+        "median_ms": 5.678,
+        "p95_ms": 8.192,
+        "min_ms": 5.551,
+        "max_ms": 8.192
+      },
+      "docker_buildx": {
+        "n": 7,
+        "median_ms": 73.453,
+        "p95_ms": 94.493,
+        "min_ms": 69.611,
+        "max_ms": 94.493
+      }
+    }
+  }
+}

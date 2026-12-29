@@ -38,10 +38,20 @@ pub const SignedIdentity = struct {
     dockerRepository: ?Bytes = null,
 };
 
+pub const FulcioPolicy = struct {
+    caPath: ?Bytes = null,
+    oidcIssuer: Bytes,
+    subjectEmail: ?Bytes = null,
+    subjectURI: ?Bytes = null,
+};
+
 pub const Rule = struct {
     type: Bytes,
     keyPath: ?Bytes = null,
     keyData: ?Bytes = null,
+    keyType: ?Bytes = null,
+    gpgIdentity: ?Bytes = null,
+    fulcio: ?FulcioPolicy = null,
     signedIdentity: ?SignedIdentity = null,
 };
 
@@ -195,14 +205,26 @@ const SigLayer = struct {
     size: usize,
     annotations: ?struct {
         @"dev.cosignproject.cosign/signature": ?Bytes = null,
+        @"dev.sigstore.cosign/certificate": ?Bytes = null,
+        @"dev.sigstore.cosign/chain": ?Bytes = null,
     } = null,
 };
 
-fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_ref: Bytes, manifest_digest: Bytes) !Bytes {
-    std.debug.assert(docker_ref.len > 0);
+fn buildSimpleSigningPayload(arena: mem.Allocator, docker_ref: Bytes, manifest_digest: Bytes) !Bytes {
     try Content.validate(manifest_digest);
+    const payload_obj = .{
+        .critical = .{
+            .identity = .{ .@"docker-reference" = docker_ref },
+            .image = .{ .@"docker-manifest-digest" = manifest_digest },
+            .type = "cosign container image signature",
+        },
+        .optional = .{ .creator = "zctr" },
+    };
+    return std.json.Stringify.valueAlloc(arena, payload_obj, .{});
+}
+
+fn appendAttachmentLayer(client: *registry.Client, manifest_digest: Bytes, payload: Bytes, sig_value: Bytes, cert_pem: ?Bytes, chain_pem: ?Bytes) !Bytes {
     const arena = client.arena;
-    const signed = try signPayload(arena, client.process.io, kp, docker_ref, manifest_digest);
     const base = try arena.print("{s}/v2/{s}", .{ try client.cfg.url(arena), client.ref.repository });
     const sig_tag = try arena.print("sha256-{s}.sig", .{manifest_digest[7..]});
 
@@ -225,12 +247,16 @@ fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_r
         else => return err,
     }
 
-    const layer_blob = try uploadBytes(client, base, signed.payload);
+    const layer_blob = try uploadBytes(client, base, payload);
     try layers.append(arena, .{
         .mediaType = simplesigning_mime,
         .digest = layer_blob.digest,
         .size = layer_blob.size,
-        .annotations = .{ .@"dev.cosignproject.cosign/signature" = signed.signature_b64 },
+        .annotations = .{
+            .@"dev.cosignproject.cosign/signature" = sig_value,
+            .@"dev.sigstore.cosign/certificate" = cert_pem,
+            .@"dev.sigstore.cosign/chain" = chain_pem,
+        },
     });
     try diff_ids.append(arena, layer_blob.digest);
 
@@ -254,6 +280,313 @@ fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_r
     if (reply.status != .created) return error.RegistryManifestUploadFailed;
     if (reply.digest) |d| if (!eq(&att_digest, d)) return error.DigestMismatch;
     return arena.dupe(u8, &att_digest);
+}
+
+fn publishSingleAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_ref: Bytes, manifest_digest: Bytes) !Bytes {
+    std.debug.assert(docker_ref.len > 0);
+    const signed = try signPayload(client.arena, client.process.io, kp, docker_ref, manifest_digest);
+    return appendAttachmentLayer(client, manifest_digest, signed.payload, signed.signature_b64, null, null);
+}
+
+fn publishSingleKeyless(
+    init: std.process.Init,
+    client: *registry.Client,
+    kp: Ecdsa.KeyPair,
+    leaf_pem: Bytes,
+    chain_pem: Bytes,
+    docker_ref: Bytes,
+    manifest_digest: Bytes,
+) !Bytes {
+    const signed = try signPayload(client.arena, init.io, kp, docker_ref, manifest_digest);
+    return appendAttachmentLayer(client, manifest_digest, signed.payload, signed.signature_b64, leaf_pem, if (chain_pem.len > 0) chain_pem else null);
+}
+
+pub fn publishKeylessAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    fulcio_url: Bytes,
+    oidc_token: Bytes,
+    docker_ref: Bytes,
+    manifest_digest: Bytes,
+) !Bytes {
+    std.debug.assert(docker_ref.len > 0);
+    try Content.validate(manifest_digest);
+    const x509 = @import("trust_x509.zig");
+    var kp = Ecdsa.KeyPair.generate(init.io);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+    const cert_res = try x509.fetchFulcioCert(init, fulcio_url, oidc_token, kp);
+    const fetched = try client.get(.manifests, manifest_digest, null, image.max_json);
+    if (!eq(&fetched.content.digest, manifest_digest)) return error.DigestMismatch;
+    const doc = std.json.parseFromSliceLeaky(image.Document, client.arena, fetched.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
+    if (doc.manifests) |entries| {
+        if (entries.len > max_index_entries) return error.TooManyManifests;
+        for (entries) |entry| {
+            _ = try publishSingleKeyless(init, client, kp, cert_res.leaf_pem, cert_res.chain_pem, docker_ref, entry.digest);
+        }
+    }
+    return publishSingleKeyless(init, client, kp, cert_res.leaf_pem, cert_res.chain_pem, docker_ref, manifest_digest);
+}
+
+fn publishSingleGpg(
+    init: std.process.Init,
+    client: *registry.Client,
+    key_id: Bytes,
+    docker_ref: Bytes,
+    manifest_digest: Bytes,
+) !Bytes {
+    const payload = try buildSimpleSigningPayload(client.arena, docker_ref, manifest_digest);
+    const sig_asc = try @import("trust_gpg.zig").signDetached(init, key_id, payload);
+    return appendAttachmentLayer(client, manifest_digest, payload, sig_asc, null, null);
+}
+
+pub fn publishGpgAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    key_id: Bytes,
+    docker_ref: Bytes,
+    manifest_digest: Bytes,
+) !Bytes {
+    std.debug.assert(docker_ref.len > 0);
+    try Content.validate(manifest_digest);
+    const fetched = try client.get(.manifests, manifest_digest, null, image.max_json);
+    if (!eq(&fetched.content.digest, manifest_digest)) return error.DigestMismatch;
+    const doc = std.json.parseFromSliceLeaky(image.Document, client.arena, fetched.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
+    if (doc.manifests) |entries| {
+        if (entries.len > max_index_entries) return error.TooManyManifests;
+        for (entries) |entry| {
+            _ = try publishSingleGpg(init, client, key_id, docker_ref, entry.digest);
+        }
+    }
+    return publishSingleGpg(init, client, key_id, docker_ref, manifest_digest);
+}
+
+fn verifySingleFulcioAttachment(
+    client: *registry.Client,
+    ca_pem: Bytes,
+    now_sec: i64,
+    expected_digest: Bytes,
+    cert_override: ?Bytes,
+    chain_override: ?Bytes,
+    want_identity: ?Bytes,
+    want_issuer: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    const arena = client.arena;
+    const x509 = @import("trust_x509.zig");
+    try Content.validate(expected_digest);
+    try validateIdentityPolicy(arena, identity);
+    const sig_tag = try arena.print("sha256-{s}.sig", .{expected_digest[7..]});
+    const raw_att = client.get(.manifests, sig_tag, null, 256 * 1024) catch |err| switch (err) {
+        error.RegistryObjectNotFound => return error.SignatureRequired,
+        else => return err,
+    };
+    const doc = std.json.parseFromSliceLeaky(SigManifest, arena, raw_att.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidImageSignature;
+    if (doc.layers.len > max_sig_layers) return error.TooManySignatures;
+    var last_err: anyerror = error.SignatureRequired;
+    for (doc.layers) |l| {
+        if (!eq(l.mediaType, simplesigning_mime) or l.size > 65536) continue;
+        const ann = l.annotations orelse continue;
+        const sig_b64 = ann.@"dev.cosignproject.cosign/signature" orelse continue;
+        const leaf_pem = cert_override orelse ann.@"dev.sigstore.cosign/certificate" orelse {
+            last_err = error.CertificateRequired;
+            continue;
+        };
+        const chain_pem = chain_override orelse ann.@"dev.sigstore.cosign/chain" orelse "";
+        const pub_key = x509.verifyChainAndClaims(arena, leaf_pem, chain_pem, ca_pem, now_sec, want_identity, want_issuer) catch |err| {
+            last_err = err;
+            continue;
+        };
+        Content.validate(l.digest) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        const blob = client.get(.blobs, l.digest, null, 65536) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        blob.content.check(l.digest, l.size) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        if (verifyPayloadBytes(arena, pub_key, blob.data, sig_b64, expected_digest, identity, req_ref)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.InvalidTrustPolicy, error.UnsupportedIdentityPolicy => return err,
+            else => last_err = err,
+        }
+    }
+    return last_err;
+}
+
+pub fn verifyFulcioAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    expected_digest: Bytes,
+    cert_override: ?Bytes,
+    chain_override: ?Bytes,
+    ca_roots_path: ?Bytes,
+    want_identity: ?Bytes,
+    want_issuer: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    return verifyFulcioAttachmentScoped(init, client, expected_digest, null, cert_override, chain_override, ca_roots_path, want_identity, want_issuer, identity, req_ref);
+}
+
+pub fn verifyFulcioAttachmentScoped(
+    init: std.process.Init,
+    client: *registry.Client,
+    expected_digest: Bytes,
+    selected_sub_digest: ?Bytes,
+    cert_override: ?Bytes,
+    chain_override: ?Bytes,
+    ca_roots_path: ?Bytes,
+    want_identity: ?Bytes,
+    want_issuer: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    const x509 = @import("trust_x509.zig");
+    try Content.validate(expected_digest);
+    const ca_pem = try x509.loadCaBundle(init, ca_roots_path);
+    const now_sec: i64 = @intCast(@divTrunc(files.now(init.io), 1000));
+    if (verifySingleFulcioAttachment(client, ca_pem, now_sec, expected_digest, cert_override, chain_override, want_identity, want_issuer, identity, req_ref)) |_| {
+        return;
+    } else |top_err| {
+        switch (top_err) {
+            error.SignatureRequired, error.InvalidImageSignature, error.SignatureIdentityMismatch => {},
+            else => return top_err,
+        }
+        if (selected_sub_digest) |sub_digest| {
+            try verifySingleFulcioAttachment(client, ca_pem, now_sec, sub_digest, cert_override, chain_override, want_identity, want_issuer, identity, req_ref);
+            return;
+        }
+        const fetched = client.get(.manifests, expected_digest, null, image.max_json) catch return top_err;
+        if (!eq(&fetched.content.digest, expected_digest)) return error.DigestMismatch;
+        const doc = std.json.parseFromSliceLeaky(image.Document, client.arena, fetched.data, .{ .ignore_unknown_fields = true }) catch return top_err;
+        const entries = doc.manifests orelse return top_err;
+        if (entries.len == 0) return top_err;
+        if (entries.len > max_index_entries) return error.TooManyManifests;
+        for (entries) |entry| {
+            try verifySingleFulcioAttachment(client, ca_pem, now_sec, entry.digest, cert_override, chain_override, want_identity, want_issuer, identity, req_ref);
+        }
+    }
+}
+
+fn verifySingleGpgAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    expected_digest: Bytes,
+    keyring_path: ?Bytes,
+    key_data: ?Bytes,
+    expected_id: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    const arena = client.arena;
+    const gpg = @import("trust_gpg.zig");
+    try Content.validate(expected_digest);
+    try validateIdentityPolicy(arena, identity);
+    const sig_tag = try arena.print("sha256-{s}.sig", .{expected_digest[7..]});
+    const raw_att = client.get(.manifests, sig_tag, null, 256 * 1024) catch |err| switch (err) {
+        error.RegistryObjectNotFound => return error.SignatureRequired,
+        else => return err,
+    };
+    const doc = std.json.parseFromSliceLeaky(SigManifest, arena, raw_att.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidImageSignature;
+    if (doc.layers.len > max_sig_layers) return error.TooManySignatures;
+    var last_err: anyerror = error.SignatureRequired;
+    for (doc.layers) |l| {
+        if (!eq(l.mediaType, simplesigning_mime) or l.size > 65536) continue;
+        const ann = l.annotations orelse continue;
+        const sig_asc = ann.@"dev.cosignproject.cosign/signature" orelse continue;
+        if (!mem.startsWith(u8, mem.trimStart(u8, sig_asc, " \t\r\n"), "-----BEGIN PGP SIGNATURE-----")) continue;
+        Content.validate(l.digest) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        const blob = client.get(.blobs, l.digest, null, 65536) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        blob.content.check(l.digest, l.size) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        gpg.verifyDetached(init, keyring_path, key_data, expected_id, blob.data, sig_asc) catch |err| {
+            last_err = err;
+            continue;
+        };
+        const parsed = std.json.parseFromSliceLeaky(SimpleSigningDoc, arena, blob.data, .{ .ignore_unknown_fields = true }) catch {
+            last_err = error.InvalidImageSignature;
+            continue;
+        };
+        if (!eq(parsed.critical.type, "cosign container image signature") and !eq(parsed.critical.type, "atomic container signature")) {
+            last_err = error.InvalidImageSignature;
+            continue;
+        }
+        if (!eq(parsed.critical.image.@"docker-manifest-digest", expected_digest)) {
+            last_err = error.SignatureDigestMismatch;
+            continue;
+        }
+        checkSignedIdentity(arena, parsed.critical.identity.@"docker-reference", identity, req_ref) catch |err| switch (err) {
+            error.InvalidTrustPolicy, error.UnsupportedIdentityPolicy => return err,
+            else => {
+                last_err = err;
+                continue;
+            },
+        };
+        return;
+    }
+    return last_err;
+}
+
+pub fn verifyGpgAttachment(
+    init: std.process.Init,
+    client: *registry.Client,
+    expected_digest: Bytes,
+    keyring_path: ?Bytes,
+    key_data: ?Bytes,
+    expected_id: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    return verifyGpgAttachmentScoped(init, client, expected_digest, null, keyring_path, key_data, expected_id, identity, req_ref);
+}
+
+pub fn verifyGpgAttachmentScoped(
+    init: std.process.Init,
+    client: *registry.Client,
+    expected_digest: Bytes,
+    selected_sub_digest: ?Bytes,
+    keyring_path: ?Bytes,
+    key_data: ?Bytes,
+    expected_id: ?Bytes,
+    identity: SignedIdentity,
+    req_ref: registry.Reference,
+) !void {
+    try Content.validate(expected_digest);
+    if (verifySingleGpgAttachment(init, client, expected_digest, keyring_path, key_data, expected_id, identity, req_ref)) |_| {
+        return;
+    } else |top_err| {
+        switch (top_err) {
+            error.SignatureRequired, error.InvalidImageSignature, error.SignatureIdentityMismatch => {},
+            else => return top_err,
+        }
+        if (selected_sub_digest) |sub_digest| {
+            try verifySingleGpgAttachment(init, client, sub_digest, keyring_path, key_data, expected_id, identity, req_ref);
+            return;
+        }
+        const fetched = client.get(.manifests, expected_digest, null, image.max_json) catch return top_err;
+        if (!eq(&fetched.content.digest, expected_digest)) return error.DigestMismatch;
+        const doc = std.json.parseFromSliceLeaky(image.Document, client.arena, fetched.data, .{ .ignore_unknown_fields = true }) catch return top_err;
+        const entries = doc.manifests orelse return top_err;
+        if (entries.len == 0) return top_err;
+        if (entries.len > max_index_entries) return error.TooManyManifests;
+        for (entries) |entry| {
+            try verifySingleGpgAttachment(init, client, entry.digest, keyring_path, key_data, expected_id, identity, req_ref);
+        }
+    }
 }
 
 pub fn publishAttachment(client: *registry.Client, kp: Ecdsa.KeyPair, docker_ref: Bytes, manifest_digest: Bytes) !Bytes {
@@ -511,7 +844,7 @@ pub fn precheckPolicy(
     for (rules) |rule| {
         if (eq(rule.type, "insecureAcceptAnything")) continue;
         if (eq(rule.type, "reject")) return error.PolicyRejectedImage;
-        if (eq(rule.type, "sigstoreSigned")) {
+        if (eq(rule.type, "sigstoreSigned") or eq(rule.type, "signedBy")) {
             if (!eq(transport_name, "docker") or ref == null) return error.PolicyRejectedImage;
             need_signature = true;
             continue;
@@ -547,9 +880,30 @@ pub fn verifyPolicy(
     for (rules) |rule| {
         if (eq(rule.type, "insecureAcceptAnything")) continue;
         if (eq(rule.type, "reject")) return error.PolicyRejectedImage;
+        if (eq(rule.type, "signedBy")) {
+            const c = client orelse return error.PolicyRejectedImage;
+            const r = ref orelse return error.PolicyRejectedImage;
+            if (!eq(rule.keyType orelse "", "GPGKeys")) return error.UnsupportedTrustPolicyType;
+            const kd: ?Bytes = if (rule.keyData) |raw_kd| blk: {
+                const dec = std.base64.standard.Decoder;
+                const len = dec.calcSizeForSlice(raw_kd) catch return error.InvalidTrustPolicy;
+                const buf = try arena.alloc(u8, len);
+                dec.decode(buf, raw_kd) catch return error.InvalidTrustPolicy;
+                break :blk buf;
+            } else null;
+            try verifyGpgAttachmentScoped(init, c, manifest_digest, selected_sub_digest, rule.keyPath, kd, rule.gpgIdentity, rule.signedIdentity orelse .{}, r);
+            continue;
+        }
         if (eq(rule.type, "sigstoreSigned")) {
             const c = client orelse return error.PolicyRejectedImage;
             const r = ref orelse return error.PolicyRejectedImage;
+            if (rule.fulcio) |fp| {
+                if (fp.oidcIssuer.len == 0) return error.InvalidTrustPolicy;
+                if (fp.subjectURI != null and fp.subjectEmail != null) return error.InvalidTrustPolicy;
+                const want_id = fp.subjectURI orelse fp.subjectEmail orelse return error.InvalidTrustPolicy;
+                try verifyFulcioAttachmentScoped(init, c, manifest_digest, selected_sub_digest, null, null, fp.caPath, want_id, fp.oidcIssuer, rule.signedIdentity orelse .{}, r);
+                continue;
+            }
             const pem = if (rule.keyPath) |kp|
                 try files.readRegular(init, .cwd(), kp, 65536)
             else if (rule.keyData) |kd| blk: {
