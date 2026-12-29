@@ -93,13 +93,16 @@ sudo apparmor_parser -r /etc/apparmor.d/zctr
 ```
 
 On newer Ubuntu releases where `/etc/apparmor.d/usr.bin.pasta` runs `pasta` in
-`enforce` mode, `pasta` may reject signals from the named `zctr` profile
-(`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`). Allow
-`zctr` to terminate `pasta` by adding a local override:
+`enforce` mode (and may not include `<local/pasta>` by default), `pasta` can
+reject signals from the named `zctr` profile
+(`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`). Add the
+receive rule directly to `/etc/apparmor.d/usr.bin.pasta` (or include
+`<local/pasta>`) and reload it:
 
 ```sh
 sudo mkdir -p /etc/apparmor.d/local
-echo 'signal (receive) set=(term kill) peer=zctr,' | sudo tee -a /etc/apparmor.d/local/pasta >/dev/null
+echo 'signal (receive) set=(term kill) peer=zctr,' | sudo tee /etc/apparmor.d/local/pasta >/dev/null
+sudo sed -i '/^}$/i\  include if exists <local/pasta>' /etc/apparmor.d/usr.bin.pasta
 sudo apparmor_parser -r /etc/apparmor.d/usr.bin.pasta
 ```
 
