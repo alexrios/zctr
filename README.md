@@ -15,6 +15,10 @@ It also runs multi-service projects from a Compose file.
 ```sh
 # Homebrew on Linux (x86_64 and aarch64 static binary)
 brew install alexrios/tap/zctr
+
+# Or install the latest static binary from GitHub Releases
+curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
+
 zctr run --rm alpine cat /etc/alpine-release
 ```
 

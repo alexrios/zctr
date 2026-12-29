@@ -36,7 +36,19 @@ zctr system info
 Homebrew installs the static `zctr` executable and shell completions (`bash`,
 `zsh` and `fish`) from [`alexrios/homebrew-tap`](https://github.com/alexrios/homebrew-tap).
 
-### GitHub Releases
+### Install script (GitHub Releases)
+
+Download, verify SHA-256 against `checksums.txt` and atomically install the
+latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
+```
+
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.1.0`) to pin a release or
+`ZCTR_INSTALL_DIR` to change the target directory.
+
+### GitHub Releases (manual)
 
 Download the matching `zctr_<version>_linux_<amd64|arm64>.tar.gz` and
 `checksums.txt` from [GitHub Releases](https://github.com/alexrios/zctr/releases),
