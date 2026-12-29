@@ -22,15 +22,31 @@ pub const Destination = struct { path: Bytes, directory: bool };
 
 pub const mime = "application/vnd.oci.image.layer.v1.tar";
 
+pub const SecretPayload = struct {
+    target_idx: usize,
+    data: Bytes,
+};
+
 pub fn execute(init: std.process.Init, store: *image.Store, base: image.Image, spec_in: Options.Spec, op: Operation) !image.Descriptor {
-    const tar = try inRoot(init, store, base, spec_in, op);
+    return executeWithSecrets(init, store, base, spec_in, op, &.{});
+}
+
+pub fn executeWithSecrets(
+    init: std.process.Init,
+    store: *image.Store,
+    base: image.Image,
+    spec_in: Options.Spec,
+    op: Operation,
+    secrets: []const SecretPayload,
+) !image.Descriptor {
+    const tar = try inRoot(init, store, base, spec_in, op, secrets);
     defer tar.close(init.io);
     return store.putFile(mime, tar, image.max_compressed);
 }
 
 pub fn destination(init: std.process.Init, store: *image.Store, base: image.Image, plan: *Context.Plan) !void {
     if (base.layers.len == 0 or mem.eql(u8, plan.dest, "/")) return;
-    const out = try inRoot(init, store, base, .{ .network = "none" }, .{ .destination = plan.dest });
+    const out = try inRoot(init, store, base, .{ .network = "none" }, .{ .destination = plan.dest }, &.{});
     defer out.close(init.io);
     var buf: [Dir.max_path_bytes * 6 + 64]u8 = undefined;
     const n = try out.readPositionalAll(init.io, &buf, 0);
@@ -40,7 +56,7 @@ pub fn destination(init: std.process.Init, store: *image.Store, base: image.Imag
     plan.directory = plan.directory or result.directory;
 }
 
-fn inRoot(init: std.process.Init, store: *image.Store, base: image.Image, spec_in: Options.Spec, op: Operation) !Io.File {
+fn inRoot(init: std.process.Init, store: *image.Store, base: image.Image, spec_in: Options.Spec, op: Operation, secrets: []const SecretPayload) !Io.File {
     const io = init.io;
     const arena = store.arena;
     var spec = spec_in;
@@ -53,6 +69,36 @@ fn inRoot(init: std.process.Init, store: *image.Store, base: image.Image, spec_i
     defer bundle.close(&runtime, false);
     const layers = try unpacked.prepare(store, base, bundle.path, null);
     defer layers.close(io);
+    // Stage secret payloads inside the private 0700 bundle dir for RUN only and wipe on exit.
+    var staged_secrets = false;
+    defer if (staged_secrets) {
+        for (secrets) |sec| {
+            const rel = std.fmt.allocPrint(arena, "secrets/s{d}", .{sec.target_idx}) catch continue;
+            if (bundle.dir.openFile(io, rel, .{ .mode = .write_only, .follow_symlinks = false })) |f| {
+                const zeros = arena.alloc(u8, sec.data.len) catch null;
+                if (zeros) |z| {
+                    @memset(z, 0);
+                    f.writePositionalAll(io, z, 0) catch {};
+                }
+                f.close(io);
+            } else |_| {}
+        }
+        bundle.dir.deleteTree(io, "secrets") catch {};
+    };
+    if (secrets.len > 0) {
+        const sdir = try files.private(io, bundle.dir, "secrets");
+        defer sdir.close(io);
+        staged_secrets = true;
+        const mounts = try arena.dupe(@import("buildmounts.zig").Spec, spec.build_mounts);
+        for (secrets) |sec| {
+            const name = try arena.print("s{d}", .{sec.target_idx});
+            const f = try sdir.createFile(io, name, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, sec.data);
+            mounts[sec.target_idx].source = try arena.print("{s}/secrets/{s}", .{ bundle.path, name });
+        }
+        spec.build_mounts = mounts;
+    }
     try runtime.persist(bundle, spec);
     if (op == .run) {
         const code = try engine.startBundle(&runtime, bundle, layers, false);
@@ -121,6 +167,7 @@ pub fn pack(init: std.process.Init, args: []const Bytes) !u8 {
     }
     const upper = try Dir.cwd().openDir(io, "scratch/fs/upper", .{ .iterate = true, .follow_symlinks = false });
     defer upper.close(io);
+    if (def.spec.build_mounts.len > 0) @import("buildmounts.zig").cleanMountStubs(io, upper, def.spec.build_mounts);
     var out = try Pack.open(init, def.spec, .stdout());
     defer out.close();
     var changes = Changes{ .init = init, .writer = &out, .layers = 0 };

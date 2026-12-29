@@ -164,3 +164,17 @@ using an imported BusyBox image.
 | `GET /version` | 0.063 | 10.349 | 164.27× faster |
 | `docker -H ... version` | 28.015 | 51.857 | 1.85× faster |
 | CLI `run --rm --network=none /bin/busybox true` | 40.143 | 180.448 | 4.50× faster |
+
+## BuildKit-style builder vs Docker 29.8.1
+
+Measured with `zctr 0.3.0-dev` on local Linux 7.1.5 x86_64 (`ReleaseSafe`,
+`python3 tests/docker_parity_bench.py zig-out/bin/zctr --case 2 --samples 15`,
+raw data in [results.json](../benchmarks/case-2-buildkit/results.json)) against
+`DOCKER_BUILDKIT=1 docker build` on `Docker 29.8.1`. The recipe uses a
+two-stage BusyBox `Dockerfile` with `COPY --link --from=builder` and a `RUN`
+step mounting both `--mount=type=cache` and `--mount=type=secret`.
+
+| Operation | Samples | `zctr` median (ms) | `docker` BuildKit median (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Cold `--no-cache` build (`cache` + `secret` + `COPY --link`) | 7 | 149.983 | 275.525 | 1.84× faster |
+| Warm cached rebuild (`cache` + `secret` + `COPY --link`) | 15 | 39.323 | 191.656 | 4.87× faster |

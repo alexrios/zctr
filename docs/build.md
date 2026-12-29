@@ -1,6 +1,6 @@
 # Building an image
 
-`zctr build -t|--tag IMAGE [-f|--file FILE] [--format oci|docker] [--platform PLATFORM] [--build-arg NAME[=VALUE]] [--target STAGE] [--no-cache] [--pull[=missing|always|never]] [--network pasta|none] [-q|--quiet] CONTEXT`
+`zctr build -t|--tag IMAGE [-f|--file FILE] [--format oci|docker] [--platform PLATFORM] [--build-arg NAME[=VALUE]] [--secret SPEC] [--ssh SPEC] [--cache-from SPEC] [--cache-to SPEC] [--target STAGE] [--no-cache] [--pull[=missing|always|never]] [--network pasta|none] [-q|--quiet] CONTEXT`
 reads `Containerfile` or `Dockerfile` from a local context directory.
 Build trusted recipes and review the files sent to `COPY`.
 
@@ -35,9 +35,9 @@ The builder implements a subset of the
 | Instruction | Supported behavior |
 | --- | --- |
 | FROM | Image, `scratch` or previous stage, with optional `--platform=PLATFORM`. `AS` names the stage. |
-| RUN | Shell or JSON argv. Embedded `libcrun` executes the command in a disposable rootless container with pasta or `--network=none` on the native platform. |
-| COPY | Local paths, final-component globs, directory contents, JSON paths and `--from=STAGE_OR_IMAGE` by stage name, number or image reference. Numeric `--chown` and octal `--chmod`. Use a trailing slash to create a new directory. Existing directories and links are resolved inside the image with Linux openat2. Dangling destination links are rejected. |
-| ADD | Local non-archive files and directories only (`--chown` and `--chmod` supported). Remote URLs fail, and sources ending in `.tar`, `.tgz`, `.tar.gz`, `.tar.xz`, `.tar.bz2` or `.tar.zst` are rejected with `AddArchiveUnsupported` — use `COPY` to copy archive files without extraction. |
+| RUN | Shell or JSON argv, plus BuildKit-style `--network=none\|default\|host` and `--mount=type=cache\|secret\|ssh\|tmpfs\|bind` (up to 32 mounts per step). Executed in a disposable rootless container via embedded `libcrun` on the native platform. |
+| COPY | Local paths, final-component globs, directory contents, JSON paths, `--link` (independent rebaseable layer cached across base-image changes) and `--from=STAGE_OR_IMAGE` by stage name, number or image reference. Numeric `--chown` and octal `--chmod`. Use a trailing slash to create a new directory. Existing directories and links are resolved inside the image with Linux openat2. Dangling destination links are rejected. |
+| ADD | Local non-archive files and directories only (`--chown`, `--chmod` and `--link` supported). Remote URLs fail, and sources ending in `.tar`, `.tgz`, `.tar.gz`, `.tar.xz`, `.tar.bz2` or `.tar.zst` are rejected with `AddArchiveUnsupported` — use `COPY` to copy archive files without extraction. |
 | WORKDIR, USER | Absolute or relative working directory, named or numeric user. |
 | ENV, ARG, LABEL | Quoted words, assignments, variable expansion and build-only arguments. Declare an ARG again inside the stage to use a pre-FROM argument or predefined `TARGETPLATFORM`, `TARGETOS`, `TARGETARCH`, `TARGETVARIANT`, `BUILDPLATFORM`, `BUILDOS` and `BUILDARCH`. |
 | CMD, ENTRYPOINT, SHELL | Shell or JSON command forms. SHELL takes a JSON array. |
@@ -52,10 +52,37 @@ registry fetches evaluate [policy.json](images.md#signing-and-policyjson)
 before downloading layers. Built layers and images are subject to the same
 [image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
 (`128` layers, `512 MiB` compressed layer data, `1 GiB` uncompressed tar
-data). Cross-platform `RUN` execution, BuildKit mounts, secrets and heredocs
-are unsupported. A normal runtime mounts tmpfs on `/tmp`; build steps keep
-`/tmp` in the stage filesystem so later `COPY --from` steps can read files
-written there.
+data). Cross-platform `RUN` execution and heredocs are unsupported. A normal
+runtime mounts tmpfs on `/tmp`; build steps keep `/tmp` in the stage
+filesystem so later `COPY --from` steps can read files written there.
+
+## BuildKit-style mounts, secrets, SSH and registry cache
+
+`RUN` accepts `--network=none|default|host` (`default` resets to the build-level
+`--network` flag, `pasta` unless `--network=none` was passed) and up to 32
+`--mount=...` flags:
+
+| Mount type | Options and behavior |
+| --- | --- |
+| `cache` | `target=PATH`, `id=ID` (defaults to `target`), `sharing=shared\|private\|locked` (default `shared`), `ro\|rw`. Persisted under `$XDG_CACHE_HOME/zctr/build-mounts/<hex-sha256>` (falling back to `$HOME/.cache/zctr`) with `flock` locking (`shared` / exclusive `locked`) or disposable private dirs (`private`). Reported by text `builder du` (`build-mounts`) and removed by `builder prune`. |
+| `secret` | `id=ID`, `target=PATH`, `required=true\|false`, `uid=N`, `gid=N`, `mode=OCTAL` (default `0400`). Supplied via `--secret id=ID,src=FILE` (`source=FILE` alias) or `--secret id=ID,env=VAR`. Staged inside the private `0700` bundle dir for that `RUN` only, zeroed and deleted on exit, never written to container `definition.json`, `build-v1` records or image layers. Secret rotation invalidates cache via an unsalted domain-separated SHA-256 digest (`secret\x00<id>\x00<bytes>`). |
+| `ssh` | `id=ID` (default `default`), `target=PATH` (default `/run/buildkit/ssh_agent.0`), `required=true\|false`. Supplied via `--ssh ID[=SOCKET]` (defaults to `$SSH_AUTH_SOCK`). Verified to be a Unix domain socket, bind-mounted directly without changing host permissions, and exported via `SSH_AUTH_SOCK` inside `RUN`. |
+| `tmpfs` | `target=PATH`, `size=SIZE` (default `64m`), `mode=OCTAL` (default `0755`). Ephemeral per-step `tmpfs` (`nosuid,nodev`). |
+| `bind` | `target=PATH`, `source=PATH` (defaults to `.` for context or `/` for `from=`), optional `from=STAGE_OR_IMAGE`, `ro\|rw` (default `ro`). Omitting `from=` binds from the build context, rejecting `..` traversal and symlinks escaping the context (`UnsafeBuildBindSource`). Writable context binds (`rw`) run against a disposable copy so the host build context is never mutated. Content digest invalidates cache. |
+
+Empty mount stubs created in the upper layer for `RUN --mount` targets are
+stripped before archiving the step layer.
+
+`COPY --link` and `ADD --link` cache an independent single-layer image
+(`copy-link-v1`) keyed without the parent manifest digest so changing the
+base stage rebases the cached layer directly without re-running `--from`.
+
+Remote registry build cache uses `--cache-from [type=registry,ref=]REF`
+(repeatable) and `--cache-to [type=registry,ref=]REF[,mode=min|max]`:
+
+- `mode=min` (default) pushes cache records only for the final target stage.
+- `mode=max` pushes records for every executed stage, including intermediate stages.
+- On a cold store, `--cache-from` pulls missing layer blobs on demand, verifies digests and prints `CACHED (registry)` on hits.
 
 ## Context and cache
 
@@ -66,23 +93,31 @@ through symlinks and parent paths is rejected. Check the context for
 sensitive files. Build arguments are visible to build commands and are
 unsuitable for secrets.
 
-`builder ls [--json]` and `builder du [--json]` show cached steps in
-`build-v1` and the compressed size of each step's layer (which can overlap
-across shared blobs). `zctr gc` and `zctr system prune` retain all `build-v1`
-records; run `builder prune [-f|--force] [--json]` to delete cached build
-records and garbage-collect unreferenced build objects while keeping tagged
-images, pins and container leases intact. `--no-cache` forces a rebuild and
-updates cache entries.
+`builder ls [--json]` and `builder du [--json]` show cached steps stored in
+`$XDG_CACHE_HOME/zctr/build-v1` and the compressed size of each step's layer
+(which can overlap across shared blobs); text `builder du` also reports
+persistent `build-mounts` cache usage (omitted in `--json` output). `zctr gc`
+and `zctr system prune` retain all `build-v1` records; run
+`builder prune [-f|--force] [--json]` to delete cached build records and
+persistent `build-mounts` directories (text output reports both counts;
+`--json` lists removed `build-v1` keys), then garbage-collect unreferenced
+build objects while keeping tagged images, pins and container leases intact.
+`--no-cache` forces a rebuild and updates cache entries.
 
 Each step's cache key hashes the parent manifest digest, target `platform`
 (`os`, `architecture`, `variant`), instruction opcode and arguments, stage
-`ARG` map, `--network` mode (`pasta` or `none`), whether `CMD` is still
-inherited from the base stage (`inherited_cmd`), and the content digest of
-selected local files (or `--from` manifest digest and copy plan). A cache hit
-skips executing the step, though `COPY` and `ADD` still hash local inputs.
-Layers use sorted paths and normalized timestamps. Reproducible output
-requires pinned inputs and deterministic commands; wall clock, network
-responses and package indexes can still affect `RUN` output.
+`ARG` map, resolved `--network` mode (`pasta`, `none` or `host`), whether
+`CMD` is still inherited from the base stage (`inherited_cmd`), and inputs:
+selected local file digests (for `COPY`/`ADD`), `--from` manifest digest and
+copy plan, or `RUN --mount` hashes (`secret` domain-separated digest,
+`bind from=` manifest+subpath hash, or context `bind` archive digest).
+`COPY --link` and `ADD --link` also maintain a separate `copy-link-v1` key
+that omits the parent manifest digest, `ARG`, `--network` and `inherited_cmd`.
+A cache hit skips executing the step, though `COPY`, `ADD` and context
+`RUN --mount=type=bind` still hash local inputs. Layers use sorted paths and
+normalized timestamps. Reproducible output requires pinned inputs and
+deterministic commands; wall clock, network responses and package indexes can
+still affect `RUN` output.
 
 ## Scripted working containers and Buildah parity
 
@@ -134,7 +169,8 @@ zctr commit --format oci --squash --rm "$cid" local/app:amd64
 ```
 
 Limits relative to Buildah: cross-architecture `RUN` via user-mode QEMU,
-remote HTTP/Git `ADD` URLs, automatic tar unpacking in `ADD` and BuildKit
-`RUN --mount` secrets/caches are intentionally unsupported. Newly
-auto-created parent directories in `COPY --chown` remain root-owned
-(`0:0`), matching BuildKit/Dockerfile behavior unless created beforehand.
+remote HTTP/Git `ADD` URLs and automatic tar unpacking in `ADD` are
+intentionally unsupported. Newly auto-created parent directories in
+`COPY --chown` remain root-owned (`0:0`), matching BuildKit/Dockerfile
+behavior unless created beforehand. `RUN --mount` flags are currently
+supported in `zctr build` (`Containerfile`/`Dockerfile`), not `zctr builder run`.

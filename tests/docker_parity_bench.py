@@ -155,14 +155,100 @@ def bench_case_1(binary, samples):
     return results
 
 
+def bench_case_2(binary, samples):
+    results = {"case": "case-2-buildkit", "samples": samples}
+    docker_ver = subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip()
+    zctr_ver = subprocess.check_output([binary, "version"], text=True).strip()
+    results["docker_version"] = docker_ver
+    results["zctr_version"] = zctr_ver
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        env = os.environ.copy()
+        for k, sub in (("RUNTIME_DIR", "run"), ("DATA_HOME", "data"), ("CACHE_HOME", "cache"), ("CONFIG_HOME", "config")):
+            p = root / sub
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env["XDG_" + k] = str(p)
+        env.pop("ZCTR_CONFIG", None)
+
+        base_tar = root / "base.tar"
+        bb = Path(shutil.which("busybox")).read_bytes()
+        with tarfile.open(base_tar, "w") as tf:
+            ti = tarfile.TarInfo("bin/busybox")
+            ti.size = len(bb)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(bb))
+            for link in ("sh", "cat", "wc", "echo"):
+                sl = tarfile.TarInfo(f"bin/{link}")
+                sl.type = tarfile.SYMTYPE
+                sl.linkname = "busybox"
+                tf.addfile(sl)
+        base_tag = "local/bench-bk-base:v1"
+        subprocess.run([binary, "import", str(base_tar), base_tag], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "import", str(base_tar), base_tag], check=True, stdout=subprocess.DEVNULL)
+
+        ctx = root / "ctx"
+        ctx.mkdir()
+        (ctx / "app.txt").write_text("hello-buildkit\n")
+        secret_file = root / "sec.txt"
+        secret_file.write_text("bench-secret-payload")
+        (ctx / "Dockerfile").write_text(f"""FROM {base_tag} AS builder
+COPY app.txt /src/app.txt
+FROM {base_tag}
+COPY --link --from=builder /src/app.txt /app/app.txt
+RUN --network=none --mount=type=cache,target=/var/cache/bk,id=bench \
+    --mount=type=secret,id=tok,target=/run/secrets/tok \
+    sh -ec 'echo cached > /var/cache/bk/item && wc -c < /run/secrets/tok > /slen'
+""")
+        dk_env = os.environ.copy()
+        dk_env["DOCKER_BUILDKIT"] = "1"
+        z_tag = "local/bench-bk-z:v1"
+        d_tag = "local/bench-bk-d:v1"
+        try:
+            def z_cold():
+                subprocess.check_call(
+                    [binary, "build", "--no-cache", "--network=none", "--secret", f"id=tok,src={secret_file}", "-t", z_tag, str(ctx)],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            def d_cold():
+                subprocess.check_call(
+                    ["docker", "build", "--no-cache", "--network=none", "--pull=false", "--secret", f"id=tok,src={secret_file}", "-t", d_tag, str(ctx)],
+                    env=dk_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            def z_warm():
+                subprocess.check_call(
+                    [binary, "build", "--network=none", "--secret", f"id=tok,src={secret_file}", "-t", z_tag, str(ctx)],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            def d_warm():
+                subprocess.check_call(
+                    ["docker", "build", "--network=none", "--pull=false", "--secret", f"id=tok,src={secret_file}", "-t", d_tag, str(ctx)],
+                    env=dk_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+            # Warm once so Docker has imported base layers in buildkit cache
+            z_cold(); d_cold(); z_warm(); d_warm()
+            results["metrics"] = {
+                "build_cold_nocache_secret_cache": {"zctr": timed(z_cold, min(samples, 7)), "docker_buildkit": timed(d_cold, min(samples, 7))},
+                "build_warm_cached_link_secret": {"zctr": timed(z_warm, samples), "docker_buildkit": timed(d_warm, samples)},
+            }
+        finally:
+            for t in (d_tag, base_tag):
+                subprocess.run(["docker", "rmi", "-f", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=["1"], required=True)
+    parser.add_argument("--case", choices=["1", "2"], required=True)
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    res = bench_case_1(str(args.binary.resolve()), args.samples)
+    res = bench_case_1(str(args.binary.resolve()), args.samples) if args.case == "1" else bench_case_2(str(args.binary.resolve()), args.samples)
     text = json.dumps(res, indent=2) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

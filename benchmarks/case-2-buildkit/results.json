@@ -1,0 +1,40 @@
+{
+  "case": "case-2-buildkit",
+  "samples": 15,
+  "docker_version": "29.8.1",
+  "zctr_version": "zctr 0.3.0-dev linux/x86_64 (Zig 0.17.1, safe)",
+  "metrics": {
+    "build_cold_nocache_secret_cache": {
+      "zctr": {
+        "n": 7,
+        "median_ms": 149.983,
+        "p95_ms": 165.979,
+        "min_ms": 45.998,
+        "max_ms": 165.979
+      },
+      "docker_buildkit": {
+        "n": 7,
+        "median_ms": 275.525,
+        "p95_ms": 316.127,
+        "min_ms": 186.968,
+        "max_ms": 316.127
+      }
+    },
+    "build_warm_cached_link_secret": {
+      "zctr": {
+        "n": 15,
+        "median_ms": 39.323,
+        "p95_ms": 57.124,
+        "min_ms": 22.442,
+        "max_ms": 57.124
+      },
+      "docker_buildkit": {
+        "n": 15,
+        "median_ms": 191.656,
+        "p95_ms": 264.231,
+        "min_ms": 103.31,
+        "max_ms": 264.231
+      }
+    }
+  }
+}
