@@ -7,9 +7,17 @@ the [compatibility matrix](../ROADMAP.md).
 ## Build and test
 
 Use a disposable checkout, a regular account and the [host prerequisites](install.md).
-The offline suite needs Python 3.11 or newer, Bash, a static BusyBox, crun,
-pasta, libarchive, libyaml and unprivileged namespaces. It uses private XDG
-directories. External image tests are separate.
+The offline suite (`mise run test`) requires Python 3.11 or newer, Bash,
+`util-linux` `unshare`, a static `busybox`, `crun`, `pasta` (from `passt`)
+with writable `/dev/net/tun`, `libarchive.so.13`, `libyaml-0.so.2` and
+unprivileged user, mount and network namespaces. Installing `zstd` enables
+the zstd layer fixture. Side-by-side external parity checks in `mise run test`
+also exercise **Buildah 1.33.7** (`tests/buildah_parity.py`, skipped when
+`buildah` is absent or `NoNewPrivs` is active) and **Skopeo 1.13.3**
+(`tests/skopeo_parity.py`, using `skopeo` on `PATH` or fetching an
+unprivileged package copy when `ZCTR_FETCH_SKOPEO=1` is set). All offline
+suites run in disposable XDG directories; live public-registry tests are
+separate.
 
 - [ ] Review the version in `src/system.zig`, the pinned Zig version, license,
   compatibility notes, CLI help and upgrade procedure.
@@ -19,9 +27,15 @@ directories. External image tests are separate.
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces. It builds against the runner's C library.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
-  without pasta. Run `mise run test` for the full offline suite. Include
-  concurrency, log rotation, interrupted transfers and restart after loss of
-  the runtime directory. Verify clean teardown even on failure.
+  without pasta. Run `mise run test` for the full 20-step offline suite,
+  covering concurrency, log rotation, interrupted transfers, runtime-loss
+  restart, Buildah working-container and multi-platform `manifest` workflows
+  (`tests/buildah_parity.py`) and Skopeo remote inspection, cross-transport
+  `copy`/`sync`, ECDSA P-256 sigstore `keygen`/`sign`/`verify`, `policy.json`
+  enforcement and selective `image delete` (`tests/skopeo_parity.py`). Run
+  once in a normal session with `buildah` and `skopeo` (or
+  `ZCTR_FETCH_SKOPEO=1`) so live reference-tool comparisons are not skipped,
+  and verify clean teardown even on failure.
 - [ ] Run `mise run test-alpine` for public pulls, rootless networking and
   immutable layers. Try `zctr run --rm -it alpine sh` in an actual terminal.
   Resize, interrupt a command and exit. Verify that the terminal is restored.
@@ -34,23 +48,28 @@ directories. External image tests are separate.
 - [ ] Run `mise run test-compose` for the three-service application. Check
   DNS, health ordering, persistent counters and cleanup. Verify the native
   multi-stage HTTP build and cache reuse in the offline build test.
-- [ ] Run `mise run test-registry` with Distribution v2 and htpasswd on PATH.
-  It pulls Alpine and pushes only to a disposable loopback registry. Check
-  retry, authentication, reuse of existing blobs and logout.
+- [ ] Run `mise run test-registry` with `docker-registry` (Distribution v2)
+  and `htpasswd` on `PATH`. It pulls Alpine and pushes only to a disposable
+  loopback registry. Check retry, authentication, reuse of existing blobs
+  and logout.
 - [ ] Inspect test process lifetimes, mount points, volume references and
   cgroup cleanup. Compare [benchmarks](performance.md) on the same host.
 
 ## Packaging
 
-- [ ] Run `mise run test-release`. Check the native package on each available
-  architecture. This smoke test covers image import, save, load and Compose
-  parsing. Track container execution separately from package checks.
+- [ ] Run `mise run release` to build `zctr-linux-x86_64.tar.gz`,
+  `zctr-linux-aarch64.tar.gz` and `SHA256SUMS` under `zig-out/release`, and
+  `mise run test-release` to run the native package smoke test on each
+  available architecture (covering image `import`, `save`, `load` and Compose
+  parsing). Track container execution separately from package checks.
 - [ ] Export the same revision twice into empty directories, use independent
   Zig caches and compare both tarballs byte for byte. The build script fixes
   the CPU baseline, glibc target, archive ordering, timestamps and ownership.
 - [ ] Check `sha256sum --check SHA256SUMS` inside each output directory.
   Verify that the tarballs contain the executable, license and documentation.
-  Review a fresh install and an upgrade using disposable data.
+  `SHA256SUMS` verifies archive integrity only; publisher authenticity
+  requires an external signature distributed out-of-band. Review a fresh
+  install and an upgrade using disposable data.
 - [ ] Review the exact revision, checksums, limitations and source availability
   before distribution. Packaging and CI leave the binaries local to the build.
 

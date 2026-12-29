@@ -7,20 +7,104 @@ alone do not identify the publisher.
 
 ```sh
 zctr pull alpine
+zctr pull -q --platform linux/arm64 --policy ./policy.json alpine
 zctr image inspect alpine
 zctr history --json alpine
 zctr tag alpine local/base:v1
-zctr pull --platform linux/arm64 alpine
 zctr save -o arm64.tar alpine
 zctr pull alpine
 ```
 
-The selected foreign manifest takes the local tag. Tag the previous image
-first to keep both. A native pull restores the native tag. Foreign images
-can be stored, inspected and transferred. Execution requires a matching
-Linux architecture. The CLI does not configure emulation. Image inspection
-shows environment keys. Published image history, command lines and labels
-are public image metadata, so keep credentials out of them.
+`pull [-q|--quiet] [--json] [--platform OS/ARCH] [--policy FILE] [docker://]IMAGE`
+prints the pinned `host/repository@sha256:...` reference (or `{reference, digest, platform}`
+with `--json`; place `-q`/`--quiet` before `pull` or immediately after `pull`).
+`push [--format oci|docker] [--platform OS/ARCH] [--json] IMAGE`
+publishes a local single-platform image or multi-platform manifest list under
+its tag. Passing `--platform` to a multi-platform pull assigns the local tag
+to that foreign manifest; tag the previous image first to keep both, and pull
+without `--platform` to restore the native tag. Foreign images can be stored,
+inspected and transferred, while execution requires a matching Linux
+architecture (no automatic binfmt/QEMU setup).
+
+Local `zctr image inspect [--platform OS/ARCH] IMAGE` emits lowercase JSON
+keys (`reference`, `digest`, `manifest_digest`, `config_digest`, `platform`,
+`created`, `config`, `environment_keys`, `layers`, `diff_ids`), whereas
+remote inspection (`--remote` or `docker://IMAGE`) replaces `created` with
+`Created` and adds Skopeo-compatible capitalized fields (`Name`, `Digest`,
+`Architecture`, `Os`, `Labels`). Both modes redact `config.Env` values to key names
+in `environment_keys`. Passing `image inspect --config` prints the raw OCI
+or Docker configuration JSON blob unredacted, **including full `Env` values**.
+Published image history, command lines and labels are public metadata, so
+keep secrets out of them.
+
+## Local catalog and garbage collection
+
+```sh
+zctr images
+zctr tag alpine:latest local/alpine:pinned
+zctr rmi alpine:latest
+zctr builder prune -f
+zctr gc --dry-run
+zctr gc
+```
+
+Local image storage lives in `$XDG_CACHE_HOME/zctr` (or `$HOME/.cache/zctr`
+when `XDG_CACHE_HOME` is unset).
+
+- `images [-q|--json] [--filter name=PAT|digest=PAT] [--sort name|digest|layers|size]`
+  (alias `image ls`) lists each cached reference with its full digest, layer
+  count and compressed layer bytes. Shared layers are counted in each row;
+  use `gc --dry-run` to measure reclaimable bytes.
+- `tag IMAGE NEW_NAME` (alias `image tag`) records an additional local tag
+  for an existing cached image or manifest list.
+- `rmi IMAGE` (alias `image rm`) deletes one local reference by tag,
+  `repository@sha256:...` pin, unique `sha256:...` digest (`AmbiguousImageDigest`
+  if multiple references share that digest), or legacy `ref@<hash>`. Tags and
+  digest pins (`refs/*`) are independent: pulling or running by `@sha256:...`
+  records a separate pin that survives removing a tag.
+- `gc [--dry-run]` (alias `image prune`) acquires an exclusive cache lock and
+  removes unreachable blobs, unpacked layers, interrupted `.part` downloads,
+  `.partial` staging directories and expired container leases.
+
+`gc` (and `zctr system prune`) retains every object reachable from:
+
+1. Any local tag or untagged digest pin in `refs/*`.
+2. Any saved container definition or active container lease (`leases/*`,
+   re-checking live runtime state if a supervisor exited early).
+3. Any cached build step in `build-v1` — run `zctr builder prune` first to
+   release intermediate build layers before running `gc`.
+4. For multi-platform image indexes, **all cached member manifests, configs,
+   layer blobs and unpacked `layers/v1` DiffIDs** present in the store, not
+   only the host architecture.
+
+Caches created before commit `c96e563` display unmigrated tags as `ref@<hash>`
+until resolved again (`rmi` accepts either form) and have no `refs/*` record
+for older digest-only pulls; finish runs from older binaries and re-pull
+needed `repository@sha256:...` pins before running `gc`.
+
+On first container start or filesystem inspection, each missing layer is
+extracted once into `layers/v1/<hex-DiffID>/rootfs` (keyed by the SHA-256
+DiffID of the uncompressed tar), converting OCI `.wh.` whiteouts into
+`user.overlay.*` extended attributes and publishing by atomic rename. Plain,
+gzip and zstd tar layers are supported, restoring regular files, directories,
+symlinks, intra-layer hard links to earlier regular files, and `user.*`
+extended attributes (excluding `user.overlay.*`) while rejecting device nodes,
+parent/symlink path traversal (`UnsafeLayerPath`) and stripping setuid/setgid
+bits. If `InvalidLayerCache` is reported, stop containers using the cache and
+remove the affected `layers/v1/<hex>` directory (or `layers/v1` entirely);
+the next run rebuilds it from cached blobs even with `--pull=never`.
+
+Per-image and archive limits enforced during pull, build, load and import:
+
+- At most **128 layers** per image (`TooManyLayers`) and **4 MiB** per
+  manifest or config JSON document (`ContentTooLarge`).
+- At most **512 MiB** of compressed/stored layer data per image or single
+  layer (`ImageTooLarge` / `ContentTooLarge`), plus one temporary uncompressed
+  tar file in `blobs/sha256` per concurrent compressed-layer writer.
+- At most **1 GiB** of uncompressed tar data and **500,000** tar entries per
+  layer (`ContentTooLarge` / `TooManyEntries`).
+- At most **1100 MiB** and **4,096** outer tar entries when reading `load` or
+  `import` archives (`ExpectedTarFile` / `ContentTooLarge` / `TooManyEntries`).
 
 ## Authentication
 
@@ -39,7 +123,8 @@ object, zctr restarts that download. It hashes the entire result before
 publication. `gc` can remove abandoned partial transfers.
 
 The default registry is Docker Hub. A private `$XDG_CONFIG_HOME/zctr`
-directory, or `~/.config/zctr`, holds registry settings. Set mode 0700.
+directory (or `$HOME/.config/zctr` when `XDG_CONFIG_HOME` is unset) holds
+registry settings. Set mode 0700.
 Without a helper, a successful login saves the username and password in
 a per-registry **plaintext** file with mode 0600. Logout deletes the entry.
 No credentials are read from another engine's configuration.
@@ -76,15 +161,49 @@ zctr load < docker.tar
 zctr import rootfs.tar local/rootfs:latest
 ```
 
-The default tar contains an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md).
-An OCI directory must be new. OCI layouts and OCI tar archives preserve
-multi-platform image indexes when the referenced image is a manifest list.
-The Docker format uses manifest.json, a configuration JSON and uncompressed
-layer tars for a single image per archive. Save and load preserve image
-settings. Import treats a tar as a flat filesystem and supplies a default
-shell command. All paths, file types, descriptors and layers are checked
-before assigning a tag. Use `-` for stdin or stdout. Tar output to a
-terminal is refused.
+`save [-o|--output PATH] [--format oci|oci-dir|docker] [--platform linux/ARCH] IMAGE`
+writes an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md)
+tar archive by default (`--format oci`). `save --format oci-dir -o DIR`
+requires a **new** destination directory (staged and renamed atomically);
+use `zctr copy ... oci:DIR[:TAG]` instead to merge or update tags inside an
+existing OCI layout. OCI layouts and OCI tar archives preserve multi-platform
+image indexes when all member manifests are cached and `--platform` is
+omitted. `--format docker` writes `manifest.json`, a config JSON and
+uncompressed layer tars for a single image.
+
+`load [-i|--input PATH] [--name IMAGE] [--platform linux/ARCH] [PATH]` and
+`import [-i|--input PATH] [--platform linux/ARCH] TAR IMAGE` validate all
+archive paths, descriptors and layer digests before assigning a tag (`1100 MiB`
+and `4,096` outer entries max), and do **not** evaluate `policy.json`.
+`import` wraps a flat root filesystem tar (plain, gzip or zstd) with `/bin/sh`
+and a default `PATH`. Use `-` for stdin or stdout; tar output to a terminal is
+refused (`RefuseBinaryTerminal`).
+
+## Multi-platform manifests
+
+```sh
+zctr manifest create registry.example.org/team/app:v1 \
+  local/app:amd64 local/app:arm64
+zctr manifest add --os linux --arch arm64 --variant v8 \
+  registry.example.org/team/app:v1 local/app:arm64
+zctr manifest inspect registry.example.org/team/app:v1
+zctr manifest push --format oci registry.example.org/team/app:v1
+```
+
+- `manifest create LIST [IMAGE...]` creates a local OCI image index under
+  `LIST` (a tag is required) containing up to **128** member descriptors
+  (`TooManyManifests` above 128).
+- `manifest add [--os linux] [--arch ARCH] [--variant VARIANT] LIST IMAGE`
+  appends a local image (or members of another local index) to `LIST`,
+  replacing any existing entry with the same digest or `os`/`architecture`/`variant`.
+- `manifest remove LIST DIGEST` (alias `manifest rm`) removes one `sha256:...`
+  member descriptor from `LIST` (`ManifestEntryNotFound` if absent).
+- `manifest inspect [--remote] [--json] [docker://]LIST` prints the raw local
+  or remote index/manifest JSON without downloading layers.
+- `manifest push [--format oci|docker] [--json] LIST [DESTINATION]` uploads
+  missing member blobs, configs and manifests, then publishes the OCI index
+  (`oci`, default) or Docker v2 manifest list (`docker`) to `DESTINATION`
+  (defaulting to `LIST`).
 
 ## Remote operations, transport copy and trust policy (Skopeo parity)
 
@@ -98,16 +217,17 @@ zctr image inspect --config --platform linux/arm64 docker://registry.example.org
 
 zctr copy --all --preserve-digests \
   docker://registry.example.org/team/app:v1 \
-  oci:./app-oci
-zctr copy --format docker oci:./app-oci docker://127.0.0.1:5000/mirror/app:v1
+  oci:./app-oci:v1
+zctr copy --format docker oci:./app-oci:v1 docker://127.0.0.1:5000/mirror/app:v1
 zctr sync --all --src docker --dest oci registry.example.org/team/app ./mirror-dir
 
-zctr image keygen -o ./cosign-key
-zctr image sign --key ./cosign-key.key docker://127.0.0.1:5000/mirror/app:v1
-zctr image verify --key ./cosign-key.pub docker://127.0.0.1:5000/mirror/app:v1
+mkdir -m 0700 -p "$HOME/.config/containers/keys"
+zctr image keygen -o "$HOME/.config/containers/keys/cosign"
+zctr image sign -k "$HOME/.config/containers/keys/cosign.key" docker://127.0.0.1:5000/mirror/app:v1
+zctr image verify -k "$HOME/.config/containers/keys/cosign.pub" docker://127.0.0.1:5000/mirror/app:v1
 zctr copy --all --policy ./policy.json \
   docker://127.0.0.1:5000/mirror/app:v1 \
-  oci-archive:./verified.tar
+  oci-archive:./verified.tar:v1
 
 zctr image delete --tag-only docker://127.0.0.1:5000/mirror/app:old-tag
 zctr image delete docker://127.0.0.1:5000/mirror/app:v1
@@ -115,44 +235,95 @@ zctr image delete docker://127.0.0.1:5000/mirror/app:v1
 
 | Skopeo 1.13.3 workflow | zctr command |
 | --- | --- |
-| `skopeo list-tags docker://REPO` | `zctr list-tags [docker://]REPO` (`--json` default, `-q` for plain tags; follows RFC 5988 `Link` pagination without fetching manifests or layers) |
-| `skopeo inspect [--raw\|--config] docker://IMAGE` | `zctr image inspect [--remote] [--raw] [--config] [--platform OS/ARCH] [docker://]IMAGE` (reads manifest and config JSON only; zero layer downloads) |
-| `skopeo copy [--all] [--preserve-digests] [-f oci\|v2s2] SRC DEST` | `zctr copy [-a\|--all] [--preserve-digests] [--format oci\|docker] [--platform OS/ARCH] [--sign-key KEY] [--remove-signatures] [--policy FILE] SRC DEST` |
-| `skopeo sync [--all] [--scoped] -s TYPE -d TYPE SRC DEST` | `zctr sync [-a\|--all] [--scoped] [--preserve-digests] [--format oci\|docker] [--sign-key KEY] [--policy FILE] --src docker\|oci\|dir --dest docker\|oci\|dir SRC DEST` |
-| `skopeo generate-sigstore-key` / `--sign-by-sigstore-private-key` | `zctr image keygen -o PREFIX`, `zctr image sign --key PREFIX.key`, `zctr image verify --key PREFIX.pub`, or `zctr copy --sign-key PREFIX.key` |
+| `skopeo list-tags docker://REPO` | `zctr list-tags [-q\|--quiet] [--json] [docker://]REPO` (`--json` default, `-q` for plain tags; follows RFC 5988 `Link` pagination without fetching manifests or layers) |
+| `skopeo inspect [--raw\|--config] docker://IMAGE` | `zctr image inspect [--remote] [--raw] [--config] [--platform OS/ARCH] [--json] [docker://]IMAGE` (reads manifest and config JSON only; zero layer downloads) |
+| `skopeo copy [--all] [--preserve-digests] [-f oci\|v2s2] SRC DEST` | `zctr copy [-a\|--all] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--platform OS/ARCH] [--sign-key\|--sign-by-sigstore-private-key KEY] [--remove-signatures] [--policy FILE] SRC DEST` |
+| `skopeo sync [--all] [--scoped] -s TYPE -d TYPE SRC DEST` | `zctr sync [-a\|--all] [--scoped] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--sign-key\|--sign-by-sigstore-private-key KEY] [--remove-signatures] [--policy FILE] -s\|--src docker\|oci\|dir -d\|--dest docker\|oci\|dir SRC DEST` |
+| `skopeo generate-sigstore-key` / `--sign-by-sigstore-private-key` | `zctr image keygen -o\|--output-prefix PREFIX`, `zctr image sign -k\|--key PREFIX.key`, `zctr image verify -k\|--key PREFIX.pub`, or `copy`/`sync --sign-key PREFIX.key` |
 | `skopeo delete docker://IMAGE` | `zctr image delete [--tag-only] [docker://]IMAGE` (`--tag-only` deletes only the tag entry on registries that support tag deletion; default deletes the resolved manifest digest in that repository) |
 
-Supported transport prefixes on `copy` are `docker://`, `oci:`,
-`oci-archive:`, `docker-archive:`, `dir:` and `containers-storage:`.
-Transfers that do not mention `containers-storage:` use a disposable staging
-directory under `$XDG_RUNTIME_DIR/zctr` and leave the local image store
-unchanged. `--preserve-digests` rejects any transfer that would rewrite a
-manifest or index digest.
+Transport prefixes accepted by `copy` (and `docker`, `oci`, `dir` on `sync`):
 
-### Signing and `policy.json`
+- `docker://HOST[:PORT]/REPO[:TAG|@sha256:HEX]`: remote OCI/Docker v2 registry
+  reference. Registry-to-registry (`docker://` to `docker://`) copies
+  automatically copy existing `sha256-<hex>.sig` attachments (up to 64
+  signature layers per manifest) unless `--remove-signatures` or `--sign-key`
+  is specified.
+- `containers-storage:IMAGE` (or a bare reference without a prefix on `copy`):
+  addresses **`zctr`'s own local cache** in `$XDG_CACHE_HOME/zctr` (or
+  `$HOME/.cache/zctr`), **not** Podman, Buildah or Skopeo `containers/storage`
+  (`/var/lib/containers/storage` or `~/.local/share/containers/storage`).
+  Exchange images with Podman or Buildah through `oci:`, `oci-archive:`,
+  `docker-archive:` or a registry.
+- `oci:PATH[:TAG]`: OCI image layout directory (`oci-layout` `1.0.0`,
+  `index.json`, `blobs/sha256/*`). Creates `PATH` if absent, or merges into an
+  existing OCI layout by adding or replacing the `org.opencontainers.image.ref.name`
+  entry matching `TAG` while preserving other tags.
+- `oci-archive:PATH[:TAG]`: tar archive containing an OCI image layout,
+  optionally recording or selecting `TAG`.
+- `docker-archive:PATH[:TAG]`: single-image Docker `manifest.json` tar archive
+  (rejects `--all` multi-platform index copies).
+- `dir:PATH`: Skopeo flat directory layout (`version` `1.1`, `manifest.json`,
+  `<hex>.manifest.json` for index members, and `<hex>` blobs; no `:TAG`
+  suffix). Replaces an existing `dir:` directory or empty directory atomically,
+  while refusing non-empty non-`dir:` directories (`PathAlreadyExists`),
+  current working directory ancestors (`InvalidHostPath`), and engine XDG
+  directories (`EngineStorageWriteForbidden`).
+
+`copy` and `sync` transfers that do not reference `containers-storage:` stage
+blobs and layer verification inside a disposable `0700` directory under
+`$XDG_RUNTIME_DIR/zctr` (falling back to `/tmp/zctr-runtime-<UID>` when
+`XDG_RUNTIME_DIR` is unset), leaving `$XDG_CACHE_HOME/zctr` unchanged. Under
+`systemd-logind`, `$XDG_RUNTIME_DIR` is a `tmpfs` (typically 10% of RAM), so
+stateless transfers must fit within available `tmpfs` space. Local `dir` and
+`oci` directory `sync` operations cap at **4,096** images. `--preserve-digests`
+rejects any transfer that would rewrite a manifest or index digest
+(`CannotPreserveDigest`).
+
+### Signing and policy.json
 
 `zctr` implements Cosign/Skopeo simple-signing registry attachments
 (`sha256-<manifest-hex>.sig`) with ECDSA P-256 SHA-256 keys. Public keys use
 standard SPKI PEM (`-----BEGIN PUBLIC KEY-----`) and interoperate directly
-with `Skopeo 1.13.3` (`sigstoreSigned` `keyPath` or base64 `keyData`). Multi-platform
-indexes sign each member manifest as well as the top-level index so both
-`Skopeo` and `zctr` verify multi-architecture copies.
+with `Skopeo 1.13.3` (`sigstoreSigned` `keyPath` or base64 `keyData`).
+Multi-platform indexes sign each member manifest as well as the top-level
+index so both `Skopeo` and `zctr` verify multi-architecture copies.
 
-When `--policy FILE` is passed to `pull`, `copy` or `sync` (or when
-`$XDG_CONFIG_HOME/zctr/policy.json` exists during any registry pull,
-including `run`, `create`, `from`, `build`, `compose up`, `pull`, `copy`
-and `sync`), `zctr` evaluates `containers-policy.json` rules
-(`insecureAcceptAnything`, `reject`, and `sigstoreSigned` with
-`signedIdentity` types `matchRepoDigestOrExact`, `matchExact`,
-`matchRepository`, `exactReference` and `exactRepository`) before
-downloading image layers.
+Trust policy rules follow `containers-policy.json` (`default` and per-transport
+`transports` scopes supporting `insecureAcceptAnything`, `reject`, and
+`sigstoreSigned` with `signedIdentity` types `matchRepoDigestOrExact`,
+`matchExact`, `matchRepository`, `exactReference` and `exactRepository`).
+Policy is loaded from `--policy FILE` (on `pull`, `copy` and `sync`) or, when
+present, from `$XDG_CONFIG_HOME/zctr/policy.json` (`$HOME/.config/zctr/policy.json`
+when `XDG_CONFIG_HOME` is unset):
+
+- **Evaluated before network layer downloads** on uncached or forced
+  (`--pull=always` / `--pull`) registry resolutions across `pull`, `run`,
+  `create`, `from`, `build`, `builder copy --from`, `compose pull`,
+  `compose build` and `compose up`, and across all six transports on `copy`
+  and `sync` (`sigstoreSigned` requires `docker://` and rejects non-registry
+  sources with `PolicyRejectedImage`).
+- **Not evaluated on local cache hits or archive loads:** when an image is
+  already complete in `$XDG_CACHE_HOME/zctr` under the default `--pull=missing`
+  policy, or when ingesting local archives via `zctr load` and `zctr import`,
+  `policy.json` is bypassed. Pass `--pull=always` (or set `"pull": "always"` in
+  [config.json](cli.md#defaults)) to re-verify registry signatures on launch,
+  or ingest archives through `zctr copy --policy FILE oci-archive:... containers-storage:...`.
+
+`policy.json` and key files are opened with `O_NOFOLLOW` regular-file checks
+without automatic `0600` mode or UID enforcement. Store private keys in a
+dedicated `0700` directory outside project build contexts/bind mounts **and**
+outside `$XDG_CONFIG_HOME/zctr` (where `zctr image keygen -o` rejects writes
+with `EngineStorageWriteForbidden`), such as `$HOME/.config/containers/keys`.
 
 ### Current limits
 
-- `zctr image keygen` writes an unencrypted `0600` private key (`PREFIX.key`),
-  whereas `skopeo generate-sigstore-key` writes a passphrase-encrypted
-  scrypt private key; public keys and registry `.sig` attachments are
-  interoperable in both directions.
+- `zctr image keygen` writes an unencrypted `0600` private key (`PREFIX.key`)
+  using a `zctr`-specific PEM header (`-----BEGIN ZCTR ECDSA P256 PRIVATE KEY-----`),
+  whereas `skopeo generate-sigstore-key` writes a passphrase-encrypted scrypt
+  private key. Private keys do **not** interoperate between `zctr` and
+  Skopeo/Cosign, while SPKI `.pub` public keys and registry `sha256-<hex>.sig`
+  attachments interoperate in both directions.
 - Only ECDSA P-256 sigstore attachments on `docker://` registries are
   supported; OpenPGP (`signedBy`), Fulcio/Rekor keyless OIDC, PKCS#11,
   lookaside signature servers and `daemon:` / `ostree:` / `sif:` transports
@@ -162,11 +333,6 @@ downloading image layers.
   registries and Skopeo copies are preserved when `--preserve-digests` is
   used and unpacked normally on pull or load.
 
-Run `mise run test-registry` with docker-registry and htpasswd on PATH.
-It pulls public Alpine and uses a temporary authenticated registry on
-IPv4 loopback for uploads. `tests/skopeo_parity.py` exercises zero-layer
-inspection, paginated tag listing, multi-platform `copy`/`sync`, sigstore
-policy enforcement and selective deletion (set `ZCTR_FETCH_SKOPEO=1` when
-`skopeo` is not installed globally to compare directly against a disposable
-`Skopeo 1.13.3` binary). The offline suite also covers interrupted transfers,
-one-use bearer tokens, a disposable helper and archive corruption.
+See the [Release checklist](release.md) for running `mise run test-registry`
+and `tests/skopeo_parity.py` (with `ZCTR_FETCH_SKOPEO=1` when `skopeo` is not
+installed globally).

@@ -1,5 +1,59 @@
 # Operations
 
+## Logs and resource views
+
+```sh
+zctr run -d --name worker --log-max-size 1MiB --log-max-files 2 alpine \
+  sh -ec 'echo ready; sleep 30'
+zctr logs --tail 50 --timestamps worker
+zctr logs --since 15m --stream stderr --json worker
+zctr stats --no-stream --json worker
+zctr top worker
+zctr rm -f worker
+```
+
+`logs [-f|--follow] [-n|--tail N|all] [-t|--timestamps] [--since TIME] [--until TIME] [--stream stdout|stderr|tty|combined] [--json] CONTAINER`
+reads output captured by `--log-driver=local` (the detached default).
+Foreground runs and `--log-driver=none` containers discard log files and
+return `LogsUnavailable`. Logs persist across `stop` and workload exit until
+`zctr rm`.
+
+- Time filters accept UTC RFC 3339 timestamps (`...Z`), Unix seconds (including
+  fractions), or relative durations (`ms`, `s`, `m`, `h`, `d`). `--since` is
+  **inclusive** and `--until` is **exclusive** (unlike `events --until`, which
+  is inclusive); `-f` stops once `--until` is reached. `--tail N` counts lines
+  in the selected output (`--tail all` replays all retained lines).
+- Plain `logs` writes raw captured bytes in order without added newlines.
+  `--json` emits JSON Lines with UTC `time`, `stream` (`stdout`, `stderr`,
+  `tty` or `combined`), `log`, `encoding` (`utf-8` or `base64` for non-UTF-8
+  bytes) and `partial` (`true` when a capture or rotation split a line).
+- Each detached container keeps up to **30 MiB** by default across **three
+  10 MiB** files (`--log-max-size`, `--log-max-files`), reusing files in place
+  so stalled followers cannot retain extra disk generations (an overtaken
+  follower reports skipped bytes on stderr and resumes at the oldest retained
+  byte). A circular index (`8 + 32 * capacity` bytes) caps at **65,536**
+  captures or the byte budget; older unindexed bytes remain readable as
+  `combined` raw output and are skipped by time filters. If disk writes fail,
+  `zctr-watch` drains and discards subsequent output so the workload does not
+  block, and `logs` reports `LogWriteFailed`. Containers started with the
+  pre-`c96e563` single-file logger remain readable; recreate them to enable
+  rotation.
+- **Detached stdio-hold behavior:** the `zctr-watch` subreaper polls container
+  `stdout`/`stderr` pipes (or PTY master) until EOF before reaping the
+  container init process, recording exit status, or triggering `--restart`.
+  Background children inside the container that keep inherited `stdout` or
+  `stderr` descriptors open after PID 1 exits delay container exit and restart
+  until those descriptors close or `zctr stop` terminates the container; redirect
+  background daemons to `/dev/null` or files when detaching inside a workload.
+
+`stats [--no-stream] [--json] CONTAINER` samples point-in-time cgroup v2
+counters (`cpu_usec`, `memory_bytes`, `pids`, `oom_kills`; `--no-stream` is a
+no-op compatibility flag because `stats` always emits one snapshot).
+`top [--json] CONTAINER` lists host PIDs and `/proc/<pid>/comm` names in the
+container's `payload/cgroup.procs`. Both require a running container and
+delegated user-session cgroup v2 controllers (`CgroupDelegationUnavailable`
+otherwise); see [Resource limits](usage.md#resource-limits).
+
 ## Health
 
 ```sh
@@ -21,11 +75,18 @@ before the first success do not count. The start period defaults to
 zero. `--health-start-interval` defaults to 5 seconds. Use integer
 durations such as `250ms`, `10s`, `5m` or `1h`, up to one day.
 
-A per-container timer runs only for a configured check. The manual
-command returns 0 on success, 1 on probe failure and 125 on an engine
-error. Timeout is recorded as 124. Status includes the last check time
-and failure count. The engine discards probe output. Use short,
-foreground checks. Probes should never spawn persistent background work.
+A per-container `zctr-health` timer runs only for a configured check. The
+manual `healthcheck run` command returns 0 on success, 1 on probe failure and
+125 on an engine error; timeouts record exit code `124`. The engine discards
+probe output and updates `health.json` (`status`, `failing_streak`,
+`checked_at_ms`, `exit_code`, `timed_out`). Probes run via `crun exec` inside
+the container's PID and mount namespaces: on timeout `zctr` kills direct
+descendants of the probe process, **but processes that double-fork detach from
+the probe tree, reparent to container PID 1, and survive timeout cleanup**,
+counting against `--pids-limit` (`pids.max`) and leaving zombies if PID 1 does
+not reap children. Use short, single-process foreground probes, and check
+`checked_at_ms` freshness alongside `status` in `zctr inspect` because
+`zctr-health` is not automatically restarted if killed externally.
 
 ## Restart and shutdown
 
@@ -71,13 +132,19 @@ through the CLI. Use `zctr start` to resume it.
 ## History and storage
 
 `events [--json] [--container ID_OR_NAME] [--since TIME] [--until TIME]`
-reads the last two 1 MiB generations of lifecycle events. Use an ID to
-follow events across a rename. The JSON form emits one object per line.
+reads the last two 1 MiB generations (`events.jsonl` and `events.1.jsonl`) of
+lifecycle events. Unlike `logs --until` (exclusive), both `--since` and
+`--until` on `events` are **inclusive**. Pass a container ID (or prefix) to
+follow events across a rename; `--json` emits one JSON object per line.
 
-`system info`, `system df` and `version` accept `--json`. Disk usage
-counts allocated blocks and counts hard links once. The skipped column
-indicates inaccessible paths such as subordinate-owned directories.
-Sizes can change during the scan. `system prune --dry-run` previews
-unreachable image objects. `system prune` retains tagged images,
-containers and their writable data. `--volumes` also deletes unreferenced
-volumes, including named volumes, and cannot be combined with dry run.
+`system info`, `system df` and `version` accept `--json`. Disk usage counts
+allocated 512-byte blocks (`statx`) and counts hard links once; `skipped`
+counts entries unreadable from the host user namespace (such as
+subordinate-UID directories). Sizes can change during a live scan.
+`system prune [-f|--force] [--dry-run|--volumes]` runs
+[local image garbage collection](images.md#local-catalog-and-garbage-collection):
+it retains tagged images, untagged digest pins (`refs/*`), saved containers and
+their writable data/leases, **and cached build steps (`build-v1`) until
+`zctr builder prune` is run**. Passing `--volumes` also deletes unreferenced
+anonymous and named volumes (`VolumePruneDryRunUnsupported` if combined with
+`--dry-run`).

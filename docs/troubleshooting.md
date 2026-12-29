@@ -23,12 +23,17 @@ A foreground process returns its exit code. CLI and setup errors return 125.
 | --- | --- |
 | RequiresUnprivilegedUser | Use a regular account with a nonzero real and effective UID. |
 | UserNamespaceUnavailable or PrivateMountsUnavailable | Check `unshare --user --map-root-user --mount true` in the intended session. Consult the host administrator about available user namespaces. |
-| MissingSubordinateIds, MissingMapHelpers or UnmappedImageUser | Check both subordinate ranges, `command -v newuidmap newgidmap` and the image's user. Single-ID mode only represents container root. |
-| MapHelpersBlockedByNoNewPrivileges | The launching session prevents map helpers from changing IDs. Use a regular user session that permits the installed helpers. |
-| ContainerStartFailed | Read the earlier error on stderr. Check crun, the image entrypoint, the working directory and required mounts. Try a foreground run with disposable data. |
+| MissingSubordinateIds, MissingMapHelpers or UnmappedImageUser | Check `/etc/passwd` (or numeric UID entries in `/etc/subuid` and `/etc/subgid`), verify `/usr/bin/newuidmap` and `/usr/bin/newgidmap` exist at those exact paths, and check the image's `User`. Single-ID mode only represents container root. |
+| InsufficientSubordinateIds | `--userns=keep-id` requires `UID < subuid_count` and `0 < GID < subgid_count` in `/etc/subuid` and `/etc/subgid`; layer extraction and `chown` also fail if an archive UID/GID exceeds the mapped range. |
+| MapHelpersBlockedByNoNewPrivileges | The launching session has `NoNewPrivs` set, preventing `/usr/bin/newuidmap` and `/usr/bin/newgidmap` from changing IDs. Use a regular login session or `--userns=single`. |
+| RootfsMustBeOwnedByCaller or RootfsChanged | `--rootfs DIR` must be a non-`/` directory owned by the calling UID whose device and inode remain unchanged during startup. |
+| ContainerStartFailed | Read the earlier error on stderr. Check `crun`, the image entrypoint, the working directory and required mounts. Try a foreground run with disposable data. |
 | NoMatchingPlatform | Check `zctr image inspect IMAGE`. A previous platform-specific pull may have moved the local tag. Pull the native platform or select another reference. |
+| ImageTooLarge, ContentTooLarge or TooManyLayers | Per-image limits are `128` layers, `512 MiB` per compressed layer blob, `1 GiB` uncompressed tar data, `4 MiB` JSON metadata and `1100 MiB` (`4096` entries) for `load`, `import` and archive transports. |
+| PolicyRejectedImage, SignatureRequired, InvalidImageSignature or SignatureIdentityMismatch | Check `--policy` or `$XDG_CONFIG_HOME/zctr/policy.json`, the public key and `signedIdentity`. Cached `--pull=missing` hits and `load` or `import` archives skip `policy.json`; pass `--pull=always` to re-verify against the registry. See [signing and policy.json](images.md#signing-and-policyjson). |
+| EngineStorageBindForbidden, EngineStorageBuildForbidden or EngineStorageWriteForbidden | Bind mounts, build contexts and output files (`save`, `export`, `cp`, `copy`, `image keygen`) cannot point inside or enclose the engine's XDG config, cache, data or runtime directories. |
 | OverlaySetupFailed or OverlayWhiteoutsUnsupported | Verify support for rootless OverlayFS, user xattrs and whiteouts on the cache and data filesystems. |
-| UnsafeRuntimeDirectory | Check the owner and modes of the zctr directories under the XDG paths. Use a separate private directory for each account. |
+| UnsafeRuntimeDirectory | Check the owner (`UID`) and `0700` mode of the `zctr` directories under `$XDG_CONFIG_HOME`, `$XDG_CACHE_HOME`, `$XDG_DATA_HOME` and `$XDG_RUNTIME_DIR` (or `/tmp/zctr-runtime-<UID>`). |
 
 ## Network and resources
 
@@ -62,12 +67,14 @@ field from `inspect` and the memory counters in `stats` while running.
   protected. Avoid deleting runtime files while a workload is live.
 - Runtime directory loss removes ephemeral logs. Keep the persistent
   definition, volume data, private image cache and image leases. Start
-  the saved container by name or full ID. Legacy runtime-only containers
-  need to be recreated from their launch options.
+  the saved container by name or full ID. Pre-`c96e563` runtime-only
+  containers have no persistent definition (`LegacyContainerNotRestartable`)
+  and must be recreated from their launch options.
 - For a failed pull, retry the same reference. Partial downloads can resume
-  if the registry supports ranges. For a digest or cache mismatch, stop
-  using the affected content, verify the trusted source and pull the pinned
-  digest again. See [cache recovery](usage.md#images-and-cache).
+  if the registry supports ranges. For a digest or cache mismatch
+  (`InvalidLayerCache`), stop using the affected content, verify the trusted
+  source and pull the pinned digest again. See
+  [cache recovery](images.md#local-catalog-and-garbage-collection).
 - Use `zctr system df` and `zctr gc --dry-run` before reclaiming space.
   `zctr volume prune` deletes unreferenced named volumes too. A failed
   Compose project can have persistent data even after all services stop.

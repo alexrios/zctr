@@ -8,16 +8,19 @@ with disposable data before relying on the engine for a service.
 | Workload | Prerequisites |
 | --- | --- |
 | CLI and packaged binary | Linux x86_64 or aarch64, glibc 2.36 or newer and a writable user home. Source builds use the host C library. |
-| Containers | crun on PATH with seccomp, unprivileged user and mount namespaces, pidfds, close_range and openat2. |
-| OCI images | libarchive.so.13, OverlayFS with userxattr and whiteout support, and a local filesystem with user extended attributes. Public HTTPS registries require CA certificates. |
-| Default network | pasta from passt, network namespaces and access to /dev/net/tun. Use `--network=none` for offline runs. |
-| Multiple identities | Matching subordinate ranges in /etc/subuid and /etc/subgid, installed newuidmap and newgidmap helpers, and a session that permits them. |
+| Containers | [crun](https://github.com/containers/crun) on `PATH` with seccomp, unprivileged user and mount namespaces, pidfds, `close_range` and `openat2`. |
+| OCI images | `libarchive.so.13`, OverlayFS with `userxattr` and whiteout support, and a local filesystem with user extended attributes. Public HTTPS registries require CA certificates. |
+| Default network | `pasta` from [passt](https://passt.top/) on `PATH`, network namespaces and access to `/dev/net/tun`. Use `--network=none` for offline runs. |
+| Multiple identities | Subordinate ranges in `/etc/subuid` and `/etc/subgid` matching the account name in `/etc/passwd` (or the numeric UID when absent from `/etc/passwd`), executable `/usr/bin/newuidmap` and `/usr/bin/newgidmap`, and a session without `NoNewPrivs`. `--userns=keep-id` also requires `UID < subuid_count` and `0 < GID < subgid_count`. |
 | Resource limits, pause and stats | A delegated cgroup v2 subtree with the requested controllers. |
-| Compose | libyaml-0.so.2. See [supported fields](compose.md#supported-fields). |
+| Compose | `libyaml-0.so.2`. See [supported fields](compose.md#supported-fields). |
 
 The developer workstation used Linux 7.1.5, ext4, crun 1.14.1, passt
 20240220, libarchive 3.7.2 and libyaml 0.2.5. An older kernel or different
 distribution may lack specific features. zctr does not change host policy.
+`zctr` ships as a single executable; internal helpers such as the detached
+subreaper (`zctr-watch`) and health monitor (`zctr-health`) re-exec
+`/proc/self/exe` rather than installing separate binaries.
 
 ## Build from source
 
@@ -64,8 +67,9 @@ tar -xzf "zctr-linux-$(uname -m).tar.gz"
 Each archive contains a stripped ReleaseSafe binary for the baseline CPU,
 the license and documentation. To install from that directory, substitute
 `"zctr-linux-$(uname -m)/bin/zctr"` for the source in the install command.
-Verify the source and the origin of the checksums before using any archive
-from another machine. No dependency is bundled with the executable.
+`SHA256SUMS` checks archive integrity against corruption; verify publisher
+authenticity out-of-band before using any archive from another machine.
+No dependency is bundled with the executable.
 
 ## Upgrade
 
@@ -87,12 +91,13 @@ from another machine. No dependency is bundled with the executable.
    after a physical reboot requires `loginctl` lingering configured on the
    host.
 
-The engine can read older references, layers and raw logs. Legacy runtime-only
-containers lack persistent definitions and cannot be restarted after losing
-runtime state. Recreate them from the original image and launch options.
-Experimental formats may change. If a rollback is necessary, stop the newer
-version and restore the matching binary and backup together. Removing the
-executable leaves data in place.
+The engine reads older image references, layers and single-file pre-rotation
+logs. Containers created before commit `c96e563` (runtime-only records without
+`$XDG_DATA_HOME/zctr/containers/<id>` definitions) can be stopped and removed,
+but return `LegacyContainerNotRestartable` on `start`; recreate them from the
+original image and launch options. Experimental formats may change. If a
+rollback is necessary, stop the newer version and restore the matching binary
+and backup together. Removing the executable leaves data in place.
 
-See [configuration](cli.md#defaults), [storage locations](usage.md#lifecycle),
+See [configuration](cli.md#defaults), [storage locations](usage.md#storage-and-locks),
 [recovery](troubleshooting.md) and the [release checklist](release.md).

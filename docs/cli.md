@@ -11,18 +11,25 @@ the image, root filesystem or exec target. Later arguments, including
 | Task | Commands |
 | --- | --- |
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
-| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` |
-| [Manage images](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `sign`, `verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `add`, `remove`, `inspect`, `push` |
+| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `generate systemd`, `version` (`--version`) |
+| [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
-| [Keep data](usage.md) | `volume create`, `ls`, `inspect`, `rm`, `prune` |
-| [Connect containers](networks.md) | `port`, `network create`, `ls`, `inspect`, `connect`, `disconnect`, `rm`, `prune` |
-| [Build](build.md) | `build`, `from`, `builder from`, `copy`, `add`, `run`, `config`, `ls`, `du`, `prune` |
-| [Compose](compose.md) | `compose config`, `pull`, `build`, `up`, `ps`, `logs`, `exec`, `stop`, `start`, `restart`, `down` |
+| [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
+| [Connect containers](networks.md) | `port`, `network create`, `network ls`, `network inspect`, `network connect`, `network disconnect`, `network rm`, `network prune` |
+| [Build](build.md) | `build`, `from`, `builder from`, `builder copy`, `builder add`, `builder run`, `builder config`, `builder ls`, `builder du`, `builder prune` |
+| [Compose](compose.md) | `compose config`, `compose pull`, `compose build`, `compose up`, `compose ps`, `compose logs`, `compose exec`, `compose stop`, `compose start`, `compose restart`, `compose down` |
+| [Configure and complete CLI](#defaults) | `config path`, `config show`, `completion`, `help` |
 
-Use `zctr container ls` for `zctr ps` and `zctr image ls` for `zctr images`.
-`container` accepts the lifecycle commands above. `image rm` removes a
-reference, `image prune` collects unused image data. `image inspect`
-addresses images, while `inspect` and `container inspect` address containers.
+`zctr container` groups 25 container and filesystem subcommands: `run`,
+`create`, `start`, `ls` (alias for `ps`), `exec`, `attach`, `inspect`,
+`rename`, `logs`, `port`, `stats`, `top`, `pause`, `unpause`, `restart`,
+`stop`, `kill`, `wait`, `rm`, `cp`, `diff`, `commit`, `mount`, `unmount`
+and `export`. `zctr image` groups 19 subcommands: 14 aliases (`ls` for
+`images`, `rm` for `rmi`, `prune` for `gc`, `pull`, `push`, `tag`,
+`history`, `save`, `load`, `import`, `build`, `copy`, `sync` and
+`list-tags`) plus `inspect`, `delete`, `keygen`, `sign` and `verify`.
+`image inspect` addresses local or remote images, while `inspect` and
+`container inspect` address containers.
 
 ## Defaults
 
@@ -34,8 +41,8 @@ path must exist. Use a regular file owned by the current user, without
 group or other write permission. Mode 0600 is recommended. The maximum
 size is 128 KiB. Unknown keys and duplicate keys fail validation.
 
-`zctr config show` validates the file and prints effective defaults with
-environment values redacted. An example for offline work follows.
+`zctr config show [--json]` validates the file and prints effective defaults
+as JSON with environment values redacted. An example for offline work follows.
 
 ```json
 {
@@ -71,29 +78,38 @@ in order, with later sources overriding earlier values.
 
 A bare variable name in an environment file or `-e` inherits it from the
 calling environment or removes it if absent. An explicit empty value is
-kept. Supply environment files as regular files. Other explicit runtime
-options override the file. Existing definitions keep their resolved
-settings. `exec` starts from the saved environment and accepts its own
-overrides. Build and Compose have their own configuration. See
-[registry settings](images.md) for authentication. Keep secrets out of
-command arguments, recipes and shared files.
+kept. Each `--env-file` must be a regular non-symlink file up to 1 MiB;
+leading spaces and tabs and trailing `\r` are stripped, and blank or `#`
+lines are skipped. If the image sets no `Env`, `zctr` defaults to
+`PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and `-t` (`--tty`)
+sets `TERM=xterm` before `--env-file` and `-e` overrides when `TERM` is
+unset. Other explicit runtime options override `config.json`. Existing
+definitions keep their resolved settings, and `exec` starts from that saved
+environment. Build and Compose have their own configuration. See
+[authentication](images.md#authentication) for registry credentials and
+[signing and policy.json](images.md#signing-and-policyjson) for trust policy
+(evaluated on uncached `missing` pulls, `always` pulls, `copy` and `sync`).
+Keep secrets out of command arguments, recipes and shared files.
 
 ## Scripts and output
 
 ```sh
-zctr ps -a --filter name=web --sort=-created --json
+zctr ps -a -f name=web --sort=-created --json
 zctr container ls --filter=status=stopped -q
-zctr images --sort=-size --filter=name=alpine
+zctr ps -aq
+zctr images --sort=-size --filter=name=alpine --format=json
 zctr volume ls --filter=dangling=true --json
 zctr --diagnostics=json inspect web
 zctr --debug version --json
 ```
 
-Use `--json` to get an array from each list and `-q` to get only IDs,
-image digests or volume names. Repeat `--filter` to require all matches.
-Names and image references use case-sensitive substring matching. IDs
-and digests use prefixes. Other values use exact matches. Sorts are
-ascending by default. Prefix a field with `-` to reverse it.
+Use `--json` (or `--format=json` on `ps`, `images` and `volume ls`) for a
+JSON array and `-q` (`--quiet`) for IDs, image digests or names (`-aq` or
+`-qa` combines `--all` and `--quiet` on `ps`). Repeat `-f` or `--filter`
+(up to 32 filters) to require all matches. Names and image references use
+case-sensitive substring matching. IDs and digests use prefixes. Other
+values use exact matches. Sorts are ascending by default; prefix a field
+with `-` to reverse it. `network ls` accepts `-q` and `--json`.
 
 | List | Filters | Sort fields |
 | --- | --- | --- |
@@ -101,17 +117,21 @@ ascending by default. Prefix a field with `-` to reverse it.
 | `images` | `name`, `digest` | `name`, `digest`, `size`, `layers` |
 | `volume ls` | `name`, `dangling=true` or `false` | `name`, `references` |
 
-`ps` shows active containers unless `-a` or a status filter is present.
-The original table groups a manual stop under `exited`. JSON and status
-filters distinguish `created`, `starting`, `running`, `paused`,
+`ps` shows active containers unless `-a` (`--all`) or a `status` filter is
+present. In the human-readable table, a manual `stop` is grouped under
+`exited` only when no `--filter` is passed; passing any `--filter` or
+`--json` distinguishes `created`, `starting`, `running`, `paused`,
 `restarting`, `stopped` and `exited`.
 
-Global `--quiet` suppresses engine pull and build progress and selects
-identifier output in the lists above. Program output remains visible.
-`--debug` reports the public command, execution phase and elapsed time
-without printing arguments. `--diagnostics=json` writes the final engine
-error as a JSON object on the last line of stderr. Earlier progress,
-runtime messages and application stderr may still be text.
+Global `-q` (`--quiet`) sets `ZCTR_QUIET=1`, suppresses pull and build
+progress, and selects identifier-only output in `ps`, `images`,
+`volume ls`, `network ls` and `list-tags` (`ZCTR_QUIET=1` in the calling
+environment has the same effect on progress and `list-tags`). Program
+output remains visible. `--debug` reports the public command, execution
+phase and elapsed time without printing arguments. `--diagnostics=text`
+(default) or `--diagnostics=json` selects error formatting; `json` writes
+the final engine error as a JSON object on the last line of stderr while
+earlier progress, runtime messages and application stderr remain text.
 `version --json` includes the architecture, compiler version and build mode.
 
 A successful engine operation returns 0. Engine errors return 125.

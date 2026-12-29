@@ -13,11 +13,11 @@ for matching candidates. In a separate `strace -f -c` run, a full-ID inspect
 went from 497 to 22 openat calls and from 1,673 to 137 total syscalls.
 
 A build verifies each unchanged layer once per invocation. A cached COPY
-followed by RUN read 168 full 64 KiB blocks from the blob store instead of
-504. The next build verifies the bytes again. Concurrent publishers retain
-an existing valid inode. The extraction of an uncompressed layer now uses
-the same read-only file descriptor for hashing and unpacking. Tracing the
-fixture import showed zero temporary tar writes, down from 11,048,960 bytes.
+followed by RUN read 168 full 64 KiB blocks from the blob store instead of 504.
+The next build verifies the bytes again. Concurrent publishers retain an
+existing valid inode. The extraction of an uncompressed layer now uses the
+same read-only file descriptor for hashing and unpacking. Tracing the fixture
+import showed zero temporary tar writes, down from 11,048,960 bytes.
 Compressed layers still need a seekable temporary tar for whiteout handling.
 
 ## Results
@@ -56,12 +56,16 @@ Capture including startup reached 117 MiB/s and replay reached 1,811 MiB/s
 at the measured medians. The original `c96e563` rootfs command also ran in
 each round. Its median was 4.806 ms during the three after rounds.
 
-### Detached memory
+### Detached memory (commit `92f2394` snapshot)
 
-Median of three snapshots with a sleeping BusyBox. Values in KiB from
-`/proc/PID/smaps_rollup`, or status for RSS when access was restricted.
-RSS includes shared mappings. PSS charges each process a proportional share.
-These are snapshots of one container, not incremental or peak costs.
+Historical snapshot recorded at commit `92f2394` (before switching detached
+launches to `crun run --detach` and dropping startup text pages; see
+[Follow-up on detached supervisor memory](#follow-up-on-detached-supervisor-memory)
+below, where `crun` exits after startup and `zctr-watch` drops to `1,210 KiB`
+PSS). Median of three snapshots with a sleeping BusyBox, in KiB from
+`/proc/PID/smaps_rollup` (or `status` for RSS when restricted). RSS includes
+shared mappings; PSS charges each process a proportional share. These are
+snapshots of one container, not incremental or peak costs.
 
 | Process | Network none RSS / PSS | Pasta RSS / PSS |
 | --- | ---: | ---: |
@@ -92,11 +96,11 @@ This single short-lived process does not predict application throughput.
 
 The host was an Intel Core i9-14900K, 32 logical CPUs, powersave governor,
 Linux 7.1.5, ext4, crun 1.14.1, static BusyBox 1.36.1, libarchive 3.7.2,
-passt 20240220 and Distribution 2.8.2. Use Python 3.11 or later. The tar
-contains BusyBox, an 8 MiB file and 512 small files. Its size and SHA-256
-depend on the BusyBox binary. Cold means empty application storage. The
-kernel page cache was left alone. The main series used single-ID mapping
-in a session with NoNewPrivs set. Each run gets fresh XDG directories.
+passt 20240220 and Distribution 2.8.2 (`docker-registry`). Use Python 3.11 or
+later. The tar contains BusyBox, an 8 MiB file and 512 small files. Its size
+and SHA-256 depend on the BusyBox binary. Cold means empty application
+storage. The kernel page cache was left alone. The main series used single-ID
+mapping in a session with NoNewPrivs set. Each run gets fresh XDG directories.
 
 ```sh
 mise run build
@@ -105,8 +109,9 @@ taskset --cpu-list 6,8,10,12 python3 tests/benchmark.py zig-out/bin/zctr \
 ```
 
 Choose CPUs available on the test machine. Remove `--registry` to skip the
-local transfer test, which requires docker-registry and htpasswd. Pass
-`--baseline /path/to/original/zctr` for the legacy rootfs measurement.
+local transfer test, which requires `docker-registry` (Distribution v2) and
+`htpasswd`. Pass `--baseline /path/to/original/zctr` for the legacy rootfs
+measurement.
 Build each revision from a separate `git archive` export using
 `zig build -Doptimize=ReleaseSafe` and run the same benchmark script against
 both binaries. The order was before, after, after, before, before, after.

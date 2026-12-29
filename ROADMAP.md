@@ -28,10 +28,13 @@ The status and evidence below form the feature compatibility matrix.
 
 ## Release evidence
 
-The engine sources in [92f2394](https://github.com/alexrios/zctr/commit/92f2394)
-were tested on 2026-12-28. The local host used an unprivileged account on
-Linux 7.1.5 x86_64, ext4, Zig 0.17.1 and crun 1.14.1. The full test and
-Alpine build completed 20/20 steps with 15/15 Zig tests. The extracted
+This section records the Milestone 18 verification snapshot for commit
+[92f2394](https://github.com/alexrios/zctr/commit/92f2394), tested on
+2026-12-28. The local host used an unprivileged account on Linux 7.1.5
+x86_64, ext4, Zig 0.17.1 and crun 1.14.1. At `92f2394`, the full test and
+Alpine build completed 20/20 steps with 15/15 Zig tests; current `HEAD`
+adds Milestones 19 and 20 (`tests/buildah_parity.py`, `tests/skopeo_parity.py`
+and 18 Zig unit tests across 20 `zig build test` steps). The extracted
 x86_64 ReleaseSafe binary also passed the offline suite, Alpine, the
 loopback registry and the service tests in isolated XDG directories.
 
@@ -68,25 +71,16 @@ and the baseline CPU for each architecture. No binary release was uploaded.
   layer with the same inode and ctime, read the old log, stopped the
   running container and removed it.
 
-## Backlog after the initial release
+## Buildah and Skopeo parity
 
-Start this work only after completing milestones 1–18, including release.
-Aim for functional parity with [Buildah](https://github.com/containers/buildah)
-and [Skopeo](https://github.com/containers/skopeo). For each tool, pin a
-reference version and map its workflows to zctr commands and acceptance
-tests. Reuse the coverage from distribution, filesystems and builds
-(milestones 9, 12 and 14). Track remaining gaps until verified.
+Milestones 19 and 20 extend the initial 1–18 baseline to cover scripted
+image construction, multi-platform manifest lists, cross-transport copying
+and repository signing against pinned reference versions of
+[Buildah](https://github.com/containers/buildah) (1.33.7) and
+[Skopeo](https://github.com/containers/skopeo) (1.13.3), building on
+distribution, filesystems and builds (milestones 9, 12 and 14).
 
 | Milestone | Status | Acceptance test | Progress and evidence |
 | --- | --- | --- | --- |
 | 19. Buildah image builds | Verified | Build from scratch and from a base image, both with a Containerfile and through scripted working-container operations. Mount, copy files, run commands, configure metadata, commit and publish OCI and Docker images. Compare files, ownership, configuration and runtime behavior with Buildah. Verify multi-platform manifests and cleanup after failure. | Pinned against **Buildah 1.33.7** in [docs/build.md](docs/build.md) and `tests/buildah_parity.py`. Verified `from` (`scratch` and base image), writable `mount`/`umount`, `builder copy`/`add` (globs, `--chown`, `--chmod`, `--from`), `builder run`, `builder config` (set/unset), `commit` (`--format oci\|docker`, `--squash`, `--rm`), `build --format docker`, side-by-side file/ownership (`1001:1002`)/config/runtime parity with Buildah 1.33.7, `manifest create/add/remove/inspect/push` (`amd64`+`arm64` OCI index and Docker manifest list, read back by Buildah), GC preservation and failure cleanup. |
 | 20. Skopeo image operations | Verified | Inspect remote manifests and list tags without downloading layers. Copy and sync multi-platform images between disposable registries, OCI layouts and archives. Compare results with Skopeo, verify digest preservation and format conversion, test signing and trust-policy rejection, and confirm remote deletion affects only the selected image. | Pinned against **Skopeo 1.13.3** in [docs/images.md](docs/images.md) and `tests/skopeo_parity.py`. Verified zero-layer remote `image inspect` (`--remote`, `--raw`, `--config`, `--platform`) and RFC 5988 paginated `list-tags` with zero layer GETs; stateless single- and multi-platform `copy` and `sync` across `docker://`, `oci:`, `oci-archive:`, `docker-archive:`, `dir:` and `containers-storage:`; `--preserve-digests` and `--format oci\|docker` conversion; ECDSA P-256 sigstore `keygen`/`sign`/`verify` and `containers-policy.json` enforcement (`reject`, `insecureAcceptAnything`, `sigstoreSigned` + `signedIdentity`) before layer downloads; selective remote `image delete` (`--tag-only` and digest); failure cleanup; and side-by-side tag, manifest, sync and bidirectional signature verification against Skopeo 1.13.3. |
-
-## Baseline
-
-On Linux x86_64, Linux 7.1.5, Zig 0.17.1 and crun 1.14.1, an unprivileged
-account passed `zig build test` (7/7 build steps), the ReleaseSafe build and
-`zig build test-alpine -Doptimize=ReleaseSafe` (Alpine 3.25.1). Fresh private
-caches also received Alpine, nginx:alpine, postgres:17, redis:alpine,
-debian:stable-slim and Ubuntu. A successful pull alone establishes no workload
-compatibility.

@@ -25,31 +25,46 @@ zctr compose up --wait
 zctr compose ps --json
 zctr port hello-web-1 80
 zctr compose exec -T web nginx -v
+printf 'GET / HTTP/1.0\r\n\r\n' | zctr compose exec -i -T web nc 127.0.0.1 80
 zctr compose logs --tail 20 web
 zctr compose down
 ```
 
+`127.0.0.1::80` binds an ephemeral loopback host port to container port 80
+(`zctr port hello-web-1 80` prints the assigned address).
+
 ## Commands
 
-Use `zctr compose [-f FILE] [-p PROJECT] COMMAND`. The default file is
-`compose.yaml` or `compose.yml` in the current directory. Relative paths
-start at the file's parent directory. The project name comes from `-p`,
-`COMPOSE_PROJECT_NAME`, `name` or the directory basename, in that order.
-The directory and project name together identify the owner. Assign distinct
-names when projects would otherwise use the same resources.
+Use `zctr compose [-f|--file FILE] [-p|--project-name PROJECT] COMMAND`.
+The default file is `compose.yaml` or `compose.yml` in the current directory,
+and relative paths resolve from that file's parent directory. Project name
+precedence is:
+
+1. `-p` / `--project-name`
+2. `COMPOSE_PROJECT_NAME` in the caller's environment
+3. `COMPOSE_PROJECT_NAME` in `.env` next to the Compose file (overrides top-level `name:`)
+4. Top-level `name:` in the Compose file
+5. The Compose directory basename
+
+The resolved parent directory and project name together form the durable
+project owner key. Assign distinct project names when sharing resources from
+different files in the same directory. Uncached or forced (`pull_policy: always`)
+registry pulls during `compose pull`, `compose build` and `compose up`
+evaluate `$XDG_CONFIG_HOME/zctr/policy.json` (see
+[Signing and policy.json](images.md#signing-and-policyjson)).
 
 | Command | Behavior |
 | --- | --- |
-| `config [--json]` | Validate the file and print interpolated JSON. Environment and build argument values are redacted. Other fields, including commands, are visible. Use `-q` to validate silently or `--services` for dependency order. |
+| `config [--json\|--format=json] [-q\|--quiet] [--services]` | Validate the file and print interpolated JSON with `environment` and `build.args` values redacted. `-q` validates silently; `--services` prints services in dependency order. |
 | `pull [SERVICE...]` | Pull explicit image references, skipping build-only services. |
-| `build [--no-cache] [SERVICE...]` | Run the native builder for services with build definitions. |
-| `up [-d] [--build\|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]` | Include dependencies, pull missing images, build missing local images and start the project. Run attached to logs by default. Interrupting the foreground client stops the selected services. |
-| `up --wait [--wait-timeout SECONDS]` | Return after startup and configured health checks. The default timeout is 60 seconds per condition. The services continue running. |
-| `ps [-q\|--json] [SERVICE...]` | Inspect project definitions including stopped services. JSON includes published ports. |
-| `logs [-f] [--tail N] [SERVICE...]` | Replay or follow each selected log. Output from multiple services can interleave. |
-| `exec [-T\|-it] SERVICE COMMAND [ARG...]` | Run a command with the service's user and environment. A terminal is allocated by default for terminal input. |
-| `start\|stop\|restart [SERVICE...]` | Use existing definitions. Start dependencies first and stop services in reverse order. |
-| `down [-v] [--remove-orphans]` | Stop and remove declared containers and unused project networks. Keep named volumes by default. `-v` also removes unreferenced project volumes. |
+| `build [--no-cache] [SERVICE...]` | Run the native builder for services with `build` definitions. |
+| `up [-d\|--detach] [--build\|--no-build] [--force-recreate] [--remove-orphans] [SERVICE...]` | Include dependencies, pull missing images, build missing local images and start the project. Runs attached to logs by default; interrupting an attached `up` stops the selected services and exits with `128 + signal`. |
+| `up --wait [--wait-timeout SECONDS]` | Detach and return once selected services satisfy startup/health conditions. `--wait-timeout` accepts `1..86400` seconds (default `60`) and also bounds `depends_on` readiness waits on `up` without `--wait`. |
+| `ps [-q\|--quiet] [--json\|--format=json] [SERVICE...]` | Inspect project definitions including stopped services. JSON includes published ports. |
+| `logs [-f\|--follow] [--tail N] [SERVICE...]` | Replay or follow each selected service log (exiting with `128 + signal` if interrupted). Output from multiple services can interleave. |
+| `exec [-i] [-T\|-t\|-it] SERVICE COMMAND [ARG...]` | Run a command with the service's user and environment. When host stdin is a terminal, `-i` and `-t` default on; when stdin is a pipe or file (`!isatty`), pass `-i -T` to forward stdin without a PTY (`-T` alone disables TTY allocation without enabling stdin). |
+| `start\|stop\|restart [SERVICE...]` | Use existing definitions. Start dependencies first (bounded by `60`s per `depends_on` condition) and stop services in reverse order. |
+| `down [-v\|--volumes] [--remove-orphans]` | Stop and remove declared containers and unused project networks. Keeps named volumes unless `-v`/`--volumes` is passed. |
 
 `up` reuses matching containers. A changed service definition, environment
 file or image digest triggers replacement. Use `--build` after editing
@@ -76,10 +91,19 @@ on a resource name.
   `read_only` and `tmpfs`. A string command is split into arguments.
   Specify a shell explicitly for shell expansion.
 - `environment` as a list or mapping and `env_file` as one path or a
-  list. Service variables override environment files. Interpolation uses
-  the shell first and then a single-line `.env` next to the Compose file.
-  Use `$NAME`, `${NAME:-fallback}`, `${NAME:?required}` and `$$` for a literal
-  dollar sign. The file does not automatically populate the container.
+  list. Service variables override environment files. YAML interpolation
+  consults the caller's environment first and then an optional `.env` file
+  (`<= 1 MiB`) next to the Compose file. Supported `.env` lines include `#`
+  comments, optional `export ` prefixes, unquoted values with ` #` inline
+  comments, `'single-quoted'` literal strings (no `$` expansion), and
+  `"double-quoted"` expanded strings. Supported expressions are `$NAME`,
+  `${NAME}`, `${NAME:-fallback}` (unset or empty), `${NAME-fallback}`
+  (unset only), `${NAME:?error}` (required non-empty; fails with
+  `MissingComposeVariable`), `${NAME?error}` (required set),
+  `${NAME:+replacement}` (when non-empty), `${NAME+replacement}` (when set)
+  and `$$` for a literal dollar sign. `.env` feeds YAML interpolation only and
+  is not automatically injected into container environments unless referenced
+  through `env_file` or `environment`.
 - `volumes` in short syntax or maps with `type`, `source`, `target` and
   `read_only`. Declare named volumes at the top level. Bind sources must
   exist. Use `./` for relative paths.
