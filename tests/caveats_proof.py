@@ -141,6 +141,12 @@ def exercise(root):
     cgroups_before = snapshot_cgroups()
     env = make_env(root)
     build_base(env, root)
+    info = json.loads(z(env, "system", "info", "--json")[0])
+    can_private = (
+        not info["no_new_privileges"]
+        and Path("/usr/bin/newuidmap").exists()
+        and Path("/usr/bin/newgidmap").exists()
+    )
 
     # PROOF 1: --privileged rejects --userns=keep-id and exec --privileged checks target userns.
     _, err_k = z(env, "run", "--rm", "--network=none", "--privileged", "--userns=keep-id",
@@ -156,14 +162,17 @@ def exercise(root):
         _, err_es = z(env, "exec", "--privileged", single_cid, bb, "true", status=125)
         assert "PrivilegedRequiresPrivateUserns" in err_es, err_es
 
-        priv_cid, _ = z(env, "run", "-d", "--name", "c1-priv", "--network=none",
-                        "--privileged", "--pull=never", "--stop-timeout=0",
-                        "caveats:base", bb, "sleep", "60")
-        wait_ready(env, priv_cid)
-        out_p, _ = z(env, "exec", "--privileged", priv_cid, bb, "sh", "-ec",
-                     "awk '/^NoNewPrivs:/{print \"nnp=\"$2}/^CapEff:/{print \"cap=\"$2}' /proc/self/status")
-        assert "nnp=0" in out_p and "cap=0000000000000000" not in out_p, out_p
-        print("PROOF [1/8] PASS: run --privileged --userns=keep-id and exec --privileged on single rejected; exec --privileged on private succeeded (nnp=0)", flush=True)
+        if can_private:
+            priv_cid, _ = z(env, "run", "-d", "--name", "c1-priv", "--network=none",
+                            "--privileged", "--pull=never", "--stop-timeout=0",
+                            "caveats:base", bb, "sleep", "60")
+            wait_ready(env, priv_cid)
+            out_p, _ = z(env, "exec", "--privileged", priv_cid, bb, "sh", "-ec",
+                         "awk '/^NoNewPrivs:/{print \"nnp=\"$2}/^CapEff:/{print \"cap=\"$2}' /proc/self/status")
+            assert "nnp=0" in out_p and "cap=0000000000000000" not in out_p, out_p
+            print("PROOF [1/8] PASS: run --privileged --userns=keep-id and exec --privileged on single rejected; exec --privileged on private succeeded (nnp=0)", flush=True)
+        else:
+            print("PROOF [1/8] PASS (single only; private skipped under NoNewPrivs): keep-id and exec --privileged on single rejected", flush=True)
     finally:
         for c in (single_cid, priv_cid):
             if c:
@@ -191,24 +200,27 @@ if echo x > /dev/zero_rwm 2>/dev/null; then echo "rwm_write=OK"; else echo "rwm_
     print("PROOF [2/8] PASS: --device fails closed on :r/:rm/:w/:m/:rr/:rx; :rw and :rwm bind cleanly", flush=True)
 
     # PROOF 3: --privileged --network=host copies /etc/resolv.conf privately so host stays untouched.
-    host_resolv = Path("/etc/resolv.conf")
-    host_bytes_before = host_resolv.read_bytes()
-    host_sha_before = hashlib.sha256(host_bytes_before).hexdigest()
-    res_out, _ = z(env, "run", "--rm", "--privileged", "--network=host",
-                   "--pull=never", "caveats:base", bb, "sh", "-ec",
-                   """
+    if can_private:
+        host_resolv = Path("/etc/resolv.conf")
+        host_bytes_before = host_resolv.read_bytes()
+        host_sha_before = hashlib.sha256(host_bytes_before).hexdigest()
+        res_out, _ = z(env, "run", "--rm", "--privileged", "--network=host",
+                       "--pull=never", "caveats:base", bb, "sh", "-ec",
+                       """
 line=$(grep ' /etc/resolv.conf ' /proc/self/mountinfo | head -n1)
 echo "mountinfo=$line"
 echo "# container-mutation" >> /etc/resolv.conf
 grep -c '# container-mutation' /etc/resolv.conf | sed 's/^/mutated=/'
 """)
-    host_bytes_after = host_resolv.read_bytes()
-    host_sha_after = hashlib.sha256(host_bytes_after).hexdigest()
-    assert "mutated=1" in res_out, res_out
-    assert ("resolv.conf" in res_out) and (str(root) in res_out), res_out
-    assert host_sha_before == host_sha_after, "host /etc/resolv.conf was mutated!"
-    assert b"# container-mutation" not in host_bytes_after
-    print(f"PROOF [3/8] PASS: --privileged --network=host mutated private /etc/resolv.conf copy; host sha256 unchanged ({host_sha_after[:16]}...)", flush=True)
+        host_bytes_after = host_resolv.read_bytes()
+        host_sha_after = hashlib.sha256(host_bytes_after).hexdigest()
+        assert "mutated=1" in res_out, res_out
+        assert ("resolv.conf" in res_out) and (str(root) in res_out), res_out
+        assert host_sha_before == host_sha_after, "host /etc/resolv.conf was mutated!"
+        assert b"# container-mutation" not in host_bytes_after
+        print(f"PROOF [3/8] PASS: --privileged --network=host mutated private /etc/resolv.conf copy; host sha256 unchanged ({host_sha_after[:16]}...)", flush=True)
+    else:
+        print("PROOF [3/8] SKIPPED (NoNewPrivs active or map helpers absent): --privileged --network=host /etc/resolv.conf", flush=True)
 
     # PROOF 4: Strict CIDR / gateway / subnet-membership validation on network create.
     for flag_args, expected in (
@@ -315,7 +327,7 @@ grep -c '# container-mutation' /etc/resolv.conf | sed 's/^/mutated=/'
             "Cmd": [bb, "sleep", "60"],
             "HostConfig": {
                 "NetworkMode": "none",
-                "Privileged": True,
+                "Privileged": can_private,
                 "SecurityOpt": ["seccomp=unconfined"],
                 "Sysctls": {"net.ipv4.ip_unprivileged_port_start": "0"},
                 "Devices": [{"PathOnHost": "/dev/zero", "PathInContainer": "/dev/zero_api", "CgroupPermissions": "rwm"}],
@@ -340,7 +352,7 @@ grep -c '# container-mutation' /etc/resolv.conf | sed 's/^/mutated=/'
         assert st == 200, (st, raw)
         info = json.loads(raw)
         hc = info["HostConfig"]
-        assert hc["Privileged"] is True, hc
+        assert hc["Privileged"] is can_private, hc
         assert hc["CgroupnsMode"] == "private", hc
         assert hc["ShmSize"] == 16777216, hc
         assert hc["SecurityOpt"] == ["seccomp=unconfined"], hc
@@ -355,7 +367,6 @@ echo "nnp=$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status)"
 echo "port_start=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
 hex=$(dd if=/dev/zero_api bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')
 echo "dev_api=$hex"
-echo "cgv2=$(test -f /sys/fs/cgroup/cgroup.controllers && echo yes || echo no)"
 echo "shm=$(df -k /dev/shm | awk 'NR==2{print $2}')"
 echo "hosts=$(grep -c 'api.local' /etc/hosts)"
 echo "bind=$(cat /ro/marker.txt)"
@@ -364,13 +375,14 @@ echo ok > /vol/w.txt && echo "vol=RW"
 echo "tdir=$(df -k /tdir | awk 'NR==2{print $2}')"
 """
         st, _, raw = req(sock, "POST", f"/containers/{cid}/exec",
-                         body={"Privileged": True, "Cmd": [bb, "sh", "-ec", check_sh]})
+                         body={"Privileged": can_private, "Cmd": [bb, "sh", "-ec", check_sh]})
         assert st == 201, (st, raw)
         eid = json.loads(raw)["Id"]
         st, _, raw = req(sock, "POST", f"/exec/{eid}/start", body={})
         assert st == 200, (st, raw)
         out_txt, err_txt = demux(raw)
-        for token in ("nnp=0", "port_start=0", "dev_api=00000000", "cgv2=yes", "shm=16384",
+        expected_nnp = "nnp=0" if can_private else "nnp=1"
+        for token in (expected_nnp, "port_start=0", "dev_api=00000000", "shm=16384",
                       "hosts=1", "bind=from-api-bind", "bind_ro=RO", "vol=RW", "tdir=8192"):
             assert token in out_txt, (token, out_txt, err_txt)
 

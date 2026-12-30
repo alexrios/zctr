@@ -413,6 +413,29 @@ to reset forwarded `docker0` → `pasta` TCP connections from nested containers
 `iptables -t raw -A PREROUTING -p tcp --tcp-flags ALL NONE -j DROP` inside the
 DinD container; see [Troubleshooting](troubleshooting.md#network-and-resources).
 
+### Known limits (DinD and `kind`)
+
+- **Multi-node `kind` (`worker` + `haproxy`):** untested end-to-end. The
+  named-network TUN switch drops packets outside `10.231.<prefix>.0/24` and
+  `fd7a:6374:7200:<prefix>::/64`, so unencapsulated cross-node Pod routing
+  (`kindnet`) requires an encapsulating CNI (VXLAN/Geneve) or routed-subnet
+  support.
+- **Mount suffixes (`extraMounts`):** `-v` / `--mount` accepts `ro`, `rw` and
+  `nocopy` (`volume-nocopy`); propagation (`:rshared`, `:rslave`, `:rprivate`)
+  and SELinux relabel (`:z`, `:Z`) suffixes are unsupported.
+- **`kind` provider:** use `KIND_EXPERIMENTAL_PROVIDER=docker` with a
+  `docker -> zctr` symlink (`kind`'s `podman` provider rejects `0.x` versions
+  because it requires `>= 1.8.0`).
+- **Untested secondary flows:** `kind export logs`, `kind load image-archive`,
+  `extraPortMappings`, `kube-proxy` `nftables` mode, nested `docker compose`
+  inside `docker:dind`, and physical host reboot recovery.
+- **DNS between outbound `--privileged` containers:** outbound `--privileged`
+  containers use `pasta` DNS (`169.254.1.1`) rather than `127.0.0.11` to avoid
+  conflicting with `systemd`/`kubelet`/`dockerd`, so alias lookup between two
+  outbound `--privileged` containers does not use `127.0.0.11`.
+- **`--init=true`:** rejected (`125`); `zctr` does not inject an in-container
+  PID 1 reaper (`tini`/`docker-init`).
+
 ## Logs, image cache and tests
 
 - **Detached logs and monitoring**: Each detached container captures up to

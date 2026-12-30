@@ -99,7 +99,8 @@ exchanges IPv4/IPv6 packets (up to `65536` bytes) over Unix datagram sockets
 (`<slot>.sock`) and flock-locked `<slot>.member` files under
 `$XDG_RUNTIME_DIR/zctr/links/<network-key>/` (or `/tmp/zctr-runtime-<UID>`
 mode `0700` when `XDG_RUNTIME_DIR` is unset), dropping spoofed or
-out-of-subnet packets.
+out-of-subnet packets (meaning multi-node Kubernetes Pod CIDRs require an
+encapsulating CNI unless routed subnets are added).
 There is no shared network daemon, host bridge, firewall rule or persistent
 interface. The helper watches its owner and releases interfaces and locks on
 exit.

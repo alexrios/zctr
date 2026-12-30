@@ -37,7 +37,7 @@ with a newer release tag when available). Download
 SHA-256 checksum and install with `apt`:
 
 ```sh
-VERSION=0.8.1
+VERSION=0.9.0
 ARCH=$(dpkg --print-architecture)
 curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v${VERSION}/zctr_${VERSION}_linux_${ARCH}.deb"
 curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v${VERSION}/checksums.txt"
@@ -92,7 +92,7 @@ latest static Linux binary (`x86_64` or `aarch64`) into `$HOME/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/alexrios/zctr/main/scripts/install.sh | sh
 ```
 
-Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.8.1`) to pin a release or
+Set `ZCTR_VERSION` (for example `ZCTR_VERSION=0.9.0`) to pin a release or
 `ZCTR_INSTALL_DIR` to change the target directory.
 
 ### GitHub Releases (manual)

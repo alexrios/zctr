@@ -56,6 +56,11 @@ def exercise(root):
     build_base(env, root)
     info = json.loads(z(env, "system", "info", "--json")[0])
     cg_delegated = info["cgroup_delegated"]
+    can_private = (
+        not info["no_new_privileges"]
+        and Path("/usr/bin/newuidmap").exists()
+        and Path("/usr/bin/newgidmap").exists()
+    )
 
     # 1. Validation checks
     z(env, "run", "--rm", "--network=none", "--privileged", "--userns=single",
@@ -82,6 +87,11 @@ echo "nnp=$nnp cap=$cap"
     assert "UNSHARE_BLOCKED" in out_def, out_def
     assert "PROCSYS_RO" in out_def, out_def
     assert "nnp=1 cap=0000000000000000" in out_def, out_def
+
+    if not can_private:
+        print("Privileged userns=private checks skipped (NoNewPrivs active or map helpers absent)", flush=True)
+        print("Privileged rootless profile validation and default isolation passed")
+        return
 
     # 3. --privileged rootless system container
     cid = ""
