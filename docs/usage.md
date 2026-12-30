@@ -327,8 +327,12 @@ accepted on `exec`):
 - `--device PATH[:CONTAINER_PATH[:PERM]]` (up to **32** entries,
   `TooManyDevices`): bind-mounts safe character devices (`/dev/fuse`,
   `/dev/net/tun`, `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
-  `/dev/urandom`, `/dev/tty`). Any `:PERM` suffix (`r`, `w`, `m`) is currently
-  syntax-validated and discarded; devices are always mounted `rw`.
+  `/dev/urandom`, `/dev/tty`). `:PERM` accepts only masks containing both `r`
+  and `w` (e.g., `rw`, `wr`, `rwm`) and **fails closed** with
+  `UnsupportedDevice` (exit `125`) on `:r`, `:rm`, `:w`, `:m`, duplicates or
+  unknown characters, because Linux `may_open()` ignores `MS_RDONLY` on
+  character device nodes (`S_ISCHR`) and unprivileged user namespaces cannot
+  load cgroup v2 eBPF device filters.
 - `--init=false`: accepted as a compatibility no-op (`--init` and
   `--init=true` fail with exit status `125`). `zctr-watch` runs outside the
   container PID namespace and does **not** inject an in-container PID 1 init
@@ -339,17 +343,18 @@ accepted on `exec`):
 Docker-in-Docker (`DinD`) and Kubernetes-in-Docker (`kind`) rely on
 `--privileged`, which remains **strictly rootless**: `zctr` still rejects host
 `UID 0` and promotes `--userns=auto` to `private` (requiring `/etc/subuid` and
-`/etc/subgid`; `--privileged` combined with `--userns=single` fails with exit
-status `125` on `run`/`create`, while `--userns=keep-id` is not rejected by
-that check). `exec --privileged` currently applies the privileged profile
-without re-checking the target container's original `--userns=single` mode.
+`/etc/subgid`; `--privileged` combined with `--userns=single` or
+`--userns=keep-id` fails with `PrivilegedRequiresPrivateUserns`, exit status
+`125`). `exec --privileged` likewise checks the target container's persisted
+`userns` mode and rejects non-`private` containers with
+`PrivilegedRequiresPrivateUserns`.
 
 Within the private user namespace, `--privileged` changes these defaults:
 
 - **Capabilities & seccomp:** all 41 Linux capabilities (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`), `noNewPrivileges: false`, and `linux.seccomp` omitted.
 - **Paths & propagation:** `maskedPaths` and `readonlyPaths` cleared; `rootfsPropagation: "rshared"` (recursive shared mount propagation needed for `mount --make-rshared /` inside `dockerd`/`systemd`).
 - **Mounts:** `/proc` read-write, `/sys` (`sysfs`, read-only), `/sys/fs/cgroup` (`cgroup2`, read-write), `--cgroupns=private` by default, and host `/dev/fuse` and `/dev/net/tun` bind-mounted when present.
-- **Private `/etc/*` files:** bundle-generated `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` mount read-write unless `--read-only` is set (explicit bind mounts on `/etc/hostname` are preserved). **Caution:** with `--privileged --network=host`, the **host's** `/etc/resolv.conf` is bind-mounted with `rw` options (still subject to host file permissions).
+- **Private `/etc/*` files:** bundle-generated `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` mount read-write unless `--read-only` is set (explicit bind mounts on `/etc/hostname` are preserved). Under `--privileged --network=host`, `zctr` copies host `/etc/resolv.conf` into the private bundle directory instead of bind-mounting the host file read-write.
 - **Console persistence:** detached `--tty` runs keep the PTY slave open in `zctr-watch` until PID 1 exits so `systemd` containers can close and reopen `/dev/console` without losing logs.
 
 For Docker CLI compatibility, `docker run` / `docker create` translates

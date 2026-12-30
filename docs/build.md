@@ -51,8 +51,7 @@ images, and `--pull=never` requires cached images; uncached or `--pull`
 registry fetches evaluate [policy.json](images.md#signing-and-policyjson)
 before downloading layers. Built layers and images follow the
 [image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
-(`128` layers, `2 GiB` compressed, `4 GiB` uncompressed); tar packing for
-individual built step layers is capped at `1 GiB`. Cross-platform `RUN`
+(`128` layers, `2 GiB` compressed, `4 GiB` uncompressed). Cross-platform `RUN`
 execution and heredocs are unsupported. A normal
 runtime mounts tmpfs on `/tmp`; build steps keep `/tmp` in the stage
 filesystem so later `COPY --from` steps can read files written there.

@@ -32,11 +32,15 @@ modes and `--rootfs` containers cannot join a named network.
   **254** named networks, `NetworkLimit`). `-d`/`--driver` accepts `bridge` or
   `zctr` (`UnsupportedNetworkDriver` otherwise). `-o`/`--opt` (up to **32**
   entries, `InvalidNetworkOption`) persists options such as
-  `com.docker.network.driver.mtu` for Docker-view `Options`. `--subnet` and
-  `--gateway` are **compatibility no-ops**: non-empty values are silently
-  discarded without CIDR validation while `zctr` allocates its own subnet
-  range. Avoid overlapping host routes. Each network supports up to **253**
-  container endpoints (`.2` through `.254`, `NetworkFull`).
+  `com.docker.network.driver.mtu` for both native and Docker-view `options`.
+  `--subnet` and `--gateway` (up to **8** each) are validated strictly for
+  IPv4 (`0..32`) / IPv6 (`0..128`) CIDR syntax (`InvalidSubnet`), IP literal
+  syntax (`InvalidGateway`), and gateway-in-subnet membership when a matching
+  address family is given (`GatewayOutsideSubnet`); `zctr` still allocates
+  container addresses from its `10.231.<prefix>.0/24` and
+  `fd7a:6374:7200:<prefix>::/64` pools. Avoid overlapping host routes. Each
+  network supports up to **253** container endpoints (`.2` through `.254`,
+  `NetworkFull`).
 - Repeat `--network NAME` (or alias `--net NAME`) up to **eight** times per
   container (`NetworkLimit`). Each `--network` accepts up to **16**
   `--network-alias` names (`InvalidNetworkAlias`). `network connect [--alias NAME] NETWORK CONTAINER`
@@ -47,13 +51,14 @@ modes and `--rootfs` containers cannot join a named network.
   networks. Global `-q` applies unless `-q`/`--quiet`, `--json`, `--format`, or
   `--format=...` is present. `--filter` supports `name=...` (leading `^` /
   trailing `$` anchor matching, not general regexes) and `driver=bridge|zctr`.
-- Native `network ls --json` and `network inspect NAME` show `ipv6`,
-  `ipv6_subnet` (or `null`), and member IDs, names, aliases, IPv4/IPv6
-  addresses and active state (**not** `options`). Native `network inspect`
-  reads only the first `NAME`; pass `--format` or invoke via the `docker` shim
-  to inspect multiple networks or read Docker-view `Options`. Stopped containers
-  keep their address reservations; `network rm NAME` (`NetworkInUse`) and
-  `network prune` skip networks with saved or running members.
+- Native `network ls --json` and `network inspect NAME [NAME...]` show `ipv6`,
+  `ipv6_subnet` (or `null`), `options`, and member IDs, names, aliases,
+  IPv4/IPv6 addresses and active state. Single-target `network inspect NAME`
+  returns one JSON object; multiple targets validate every name and return a
+  JSON array (or a Docker-compatible array/Go-template view when invoked via the
+  `docker` shim or with `--format`). Stopped containers keep their address
+  reservations; `network rm NAME` (`NetworkInUse`) and `network prune` skip
+  networks with saved or running members.
 - For port publishing (`-p` / `--publish`), `HOST_IP:CONTAINER_PORT` and
   `[IPV6]:CONTAINER_PORT` (case-insensitive `/tcp` or `/udp`) allocate an
   ephemeral host port (`0`); see [Networking](usage.md#networking).

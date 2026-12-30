@@ -42,8 +42,8 @@ separate.
   unprivileged user namespaces,
   `/dev/net/tun` and a delegated cgroup v2 subtree (`cpu`, `cpuset`, `io`,
   `memory`, `pids`) on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
-  `ubuntu-24.04-arm` (`aarch64`) runners to execute all `23` `zig build test`
-  build steps (`31` Zig unit tests, `test.sh`, and `21` Python suites = `53`
+  `ubuntu-24.04-arm` (`aarch64`) runners to execute all `24` `zig build test`
+  build steps (`32` Zig unit tests, `test.sh`, and `22` Python suites = `55`
   total checks; failing loudly if prerequisites are unavailable on hosted
   runners).
   Inspect skipped steps and record each host limitation.
@@ -51,9 +51,9 @@ separate.
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
-  without pasta. Run `mise run test` for the full offline suite (`23`
-  `zig build test` build steps: `31` Zig unit tests, `test.sh`, and `21` Python
-  suites = `53` total checks). See [ROADMAP.md](../ROADMAP.md) for per-suite
+  without pasta. Run `mise run test` for the full offline suite (`24`
+  `zig build test` build steps: `32` Zig unit tests, `test.sh`, and `22` Python
+  suites = `55` total checks). See [ROADMAP.md](../ROADMAP.md) for per-suite
   coverage including Buildah/Skopeo parity, Engine API, BuildKit, Compose,
   dual-stack IPv6, signing, `docker` shim, rootless `--privileged`, and Go
   templates. Run once in a normal session with `buildah` and `skopeo` (or

@@ -194,10 +194,9 @@ or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
   for images). Only the `docker` flavor (not `podman`/`nerdctl`) enables these
   array views automatically without `--format`.
 - `docker network inspect`: returns a Docker array and synthesizes a virtual
-  `bridge` entry with default MTU `"1500"`. (Flags `-d`/`--driver`, `-o`/`--opt`,
-  `--subnet`, `--gateway` and `--filter` are native; see
-  [Named networks](networks.md) for `--subnet`/`--gateway` compatibility no-op
-  behavior.)
+  `bridge` entry with default MTU `"1500"`. (Native `network create` accepts
+  `-d`/`--driver`, `-o`/`--opt`, and validated `--subnet`/`--gateway`; native
+  `network ls` accepts `--filter`; see [Named networks](networks.md).)
 - `context inspect` (also available natively as `zctr context inspect`):
   returns Docker context metadata pointing to `unix:///var/run/docker.sock`.
 - `docker save`: defaults to `--format=docker` (emitting `manifest.json` and

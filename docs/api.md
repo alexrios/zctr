@@ -76,7 +76,9 @@ routing. The server advertises API version `1.47` (`MinAPIVersion: 1.24`).
 - Containers: `GET /containers/json` (`all`, `limit`, `filters`: `id`, `name`,
   `status`, `label`; unknown `status` values are ignored),
   `POST /containers/create` (`name`, `Labels`, `HostConfig` including
-  `AutoRemove`, `ReadonlyRootfs`, `NetworkMode` ignoring `"default"`/`"bridge"`,
+  `AutoRemove`, `ReadonlyRootfs`, `Privileged`, `SecurityOpt`, `Sysctls`,
+  `Devices`, `CgroupnsMode`, `ShmSize`, `ExtraHosts`, `Mounts` for
+  `bind`/`volume`/`tmpfs`, `NetworkMode` ignoring `"default"`/`"bridge"`,
   `PortBindings`, `PublishAllPorts`, `Binds`, `Tmpfs`, `CapAdd`, `CapDrop`,
   `Memory`, `NanoCpus`, `CpuShares`, `CpusetCpus`, `PidsLimit`, `RestartPolicy`),
   `GET /containers/{id}/json`,
@@ -84,8 +86,9 @@ routing. The server advertises API version `1.47` (`MinAPIVersion: 1.24`).
   `DELETE /containers/{id}`, `GET /containers/{id}/logs` (`stdout` defaults to
   `true`, `stderr` defaults to `false`; 8-byte Docker multiplexed framing when
   `tty` is false)
-- Exec & archives: `POST /containers/{id}/exec`, `POST /exec/{id}/start`,
-  `GET /exec/{id}/json`, `GET|PUT /containers/{id}/archive`
+- Exec & archives: `POST /containers/{id}/exec` (supports `Privileged`),
+  `POST /exec/{id}/start`, `GET /exec/{id}/json`,
+  `GET|PUT /containers/{id}/archive`
 - Volumes & networks: `GET /volumes`, `POST /volumes/create`,
   `GET|DELETE /volumes/{name}`, `POST /volumes/prune`, `GET /networks`,
   `POST /networks/create`, `GET|DELETE /networks/{id}`,
@@ -110,9 +113,6 @@ and are removed automatically after they start and exit.
   run the real cleanup commands but currently return empty deleted arrays and
   `SpaceReclaimed: 0`.
 - `GET /containers/{id}/archive` buffers the response tarball up to `64 MiB`.
-- `POST /containers/create` maps `HostConfig.Binds` and `PortBindings`; it does
-  not yet translate `HostConfig.Mounts`, `Privileged`, `SecurityOpt`, `Sysctls`,
-  `Devices`, `CgroupnsMode`, `ShmSize` or `ExtraHosts`.
 - `SecurityOptions` reports `name=seccomp,profile=default` for compatibility,
   reflecting `zctr`'s fixed seccomp denylist rather than Docker's allowlist or
   per-container `--privileged`/`seccomp=unconfined` overrides.

@@ -40,14 +40,13 @@ zctr rm demo
   a single flattened layer with `--squash`), applying any metadata set
   through `zctr builder config` and enforcing the standard
   [image layer ceilings](images.md#local-catalog-and-garbage-collection)
-  (`2 GiB` stored / `4 GiB` uncompressed; tar packing capped at `1 GiB`). `--rm`
-  removes the stopped
+  (`2 GiB` stored / `4 GiB` uncompressed). `--rm` removes the stopped
   container after publication. The default tag is `local/snapshot:<short-id>`.
   Runtime environment overrides and mounted volumes are excluded. Files
   written by applications can contain secrets; inspect changes before
   distributing a snapshot.
 - `export [-o|--output FILE] CONTAINER` flattens the merged tree (up to
-  `1 GiB`, `ContentTooLarge`) into a tar stream without image configuration.
+  `4 GiB`, `ContentTooLarge`) into a tar stream without image configuration.
   Omitting `-o` (or passing `-o -`) writes to stdout and refuses a terminal
   (`RefuseBinaryTerminal`). `save` preserves the image and its layers.
   Snapshots preserve `user.*` extended attributes (except `user.overlay.*`)
