@@ -119,9 +119,14 @@ Tested on `Linux 7.1.5 x86_64` (delegated `cpuset cpu io memory pids`):
   verbatim `kind v0.33.0` Go templates, and `tests/caveats_proof.py` covering
   all 8 resolved caveats).
 - **Docker-in-Docker (`tests/dind.py`):** `zctr`-in-`zctr`
-  (`INNER_ZCTR_OK:Linux:3.25.1`) and `docker:27-dind`
-  (`docker run --rm alpine:latest uname -s` -> `Linux`), both with `0`
-  orphaned processes, mounts, volumes or cgroups.
+  (`INNER_ZCTR_OK:Linux:3.25.1`), `docker:27-dind` over published loopback TCP
+  `2375` (host `/usr/bin/docker` external `pull alpine:3.21`, nested outbound
+  HTTPS to `https://example.com`, `docker load`, and `run` -> `Linux`), and
+  `docker:27-dind` over mTLS TCP `2376` (unauthenticated client rejected; mTLS
+  `pull alpine:3.21` and `run` -> `3.21.10`), all with `0` orphans. On host
+  `passt 0.0~git20240220` (Ubuntu 24.04), `tests/dind.py` applies a conditional
+  `raw PREROUTING` drop for the upstream `flags=0x00` TCP bug (see
+  [Troubleshooting](docs/troubleshooting.md#network-and-resources)).
 - **Kubernetes-in-Docker (`tests/kind.py`):** `kind v0.33.0` +
   `kindest/node:v1.37.0` (`create`, node `Ready`, `docker build` +
   `kind load docker-image`, `Pod` + `Service` `ClusterIP` HTTP `zctr-kind-ok`,

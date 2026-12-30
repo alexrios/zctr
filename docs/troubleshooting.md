@@ -43,7 +43,13 @@ loopback port with `-p 127.0.0.1::80`. Check `pasta --version`, access to
 `/dev/net/tun` and host DNS. If `pasta` rejects signals from the named `zctr`
 AppArmor profile (`apparmor="DENIED" operation="signal" profile="pasta" peer="zctr"`),
 including after installing the `.deb` package, see the
-[`local/pasta` note](install.md#ubuntu-apparmor-user-namespaces). Compare with a cached image launched using
+[`local/pasta` note](install.md#ubuntu-apparmor-user-namespaces). If nested
+containers inside `docker:dind` time out on outbound TCP while `dockerd` pulls
+and `--network=host` succeed under `passt 0.0~git20240220` (Ubuntu 24.04),
+`pasta` emits a spurious `flags=0x00` TCP frame that makes `nf_conntrack` reset
+forwarded `docker0` → `pasta` flows; upgrade `passt` or apply
+`iptables -t raw -A PREROUTING -p tcp --tcp-flags ALL NONE -j DROP` inside the
+DinD container. Compare with a cached image launched using
 `--network=none --pull=never` to isolate networking. Named private networks
 use [dual-stack networks and scoped DNS](networks.md).
 

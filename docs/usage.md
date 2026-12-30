@@ -378,10 +378,24 @@ Host prerequisites for nested engines and `kind`:
 zctr run --rm --privileged --network=none \
   -v "$(command -v zctr):/usr/local/bin/zctr:ro" alpine:latest sh
 
-# docker:27-dind via the docker CLI shim (DOCKER_TLS_CERTDIR= disables TLS)
-zctr docker run -d --privileged --name dind -e DOCKER_TLS_CERTDIR= docker:27-dind
-zctr docker exec dind docker run --rm alpine:latest uname -s
+# docker:27-dind over loopback TCP 2375 (plaintext; DOCKER_TLS_CERTDIR= disables TLS)
+zctr docker run -d --privileged --name dind -e DOCKER_TLS_CERTDIR= \
+  -p 127.0.0.1::2375 docker:27-dind
+addr=$(zctr port dind 2375/tcp)
+DOCKER_HOST="tcp://$addr" docker pull alpine:3.21
+DOCKER_HOST="tcp://$addr" docker run --rm alpine:3.21 uname -s
 zctr docker rm -fv dind
+
+# docker:27-dind over loopback mTLS TCP 2376
+mkdir -p "$PWD/certs"
+zctr docker run -d --privileged --name dind-tls -e DOCKER_TLS_CERTDIR=/certs \
+  -v "$PWD/certs:/certs" -p 127.0.0.1::2376 docker:27-dind
+tls_addr=$(zctr port dind-tls 2376/tcp)
+DOCKER_HOST="tcp://$tls_addr" DOCKER_TLS_VERIFY=1 \
+  DOCKER_CERT_PATH="$PWD/certs/client" docker pull alpine:3.21
+DOCKER_HOST="tcp://$tls_addr" DOCKER_TLS_VERIFY=1 \
+  DOCKER_CERT_PATH="$PWD/certs/client" docker run --rm alpine:3.21 uname -s
+zctr docker rm -fv dind-tls
 
 # kind (installed separately; verified with v0.33.0) using a docker -> zctr symlink
 mkdir -p ~/.local/share/zctr-kind-bin
@@ -390,6 +404,14 @@ PATH="$HOME/.local/share/zctr-kind-bin:$PATH" \
   KIND_EXPERIMENTAL_PROVIDER=docker \
   kind create cluster --name zctr-kind --wait 180s
 ```
+
+On Ubuntu 24.04 hosts shipping `passt 0.0~git20240220`, an upstream bug emits a
+spurious zero-flags (`0x00`) TCP packet after `PSH+ACK`, causing `nf_conntrack`
+to reset forwarded `docker0` → `pasta` TCP connections from nested containers
+(while `dockerd` itself and `--network=host` remain unaffected). Upgrade
+`passt` or run
+`iptables -t raw -A PREROUTING -p tcp --tcp-flags ALL NONE -j DROP` inside the
+DinD container; see [Troubleshooting](troubleshooting.md#network-and-resources).
 
 ## Logs, image cache and tests
 
