@@ -194,7 +194,7 @@ def exercise(root):
             "#define _GNU_SOURCE\n#include <pthread.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
             "static void *worker(void *a){(void)a;for(;;)pause();return 0;}\n"
             "int main(void){pthread_t t;pthread_create(&t,0,worker,0);pthread_detach(t);"
-            "usleep(120000);syscall(SYS_exit,0);}\n"
+            "usleep(500000);syscall(SYS_exit,0);}\n"
         )
         mt_bin = root / "mt_init"
         arch = "aarch64" if os.uname().machine in ("aarch64", "arm64") else "x86_64"

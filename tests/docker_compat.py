@@ -109,6 +109,16 @@ def exercise(root):
         assert "local/compat" in repos and "v1" in repos["local/compat"], repos
 
     # 6. Container inspect, ps templates, host-IP ephemeral port, anonymous volume + rm -fv
+    nnp_active = "NoNewPrivs:\t1" in Path("/proc/self/status").read_text()
+    can_private = (
+        not nnp_active
+        and Path("/usr/bin/newuidmap").exists()
+        and Path("/usr/bin/newgidmap").exists()
+    )
+    if not can_private:
+        _, herr = d("create", "--userns=host", "--pull=never", "local/compat:v1", "/bin/busybox", "true", code=125)
+        assert "MapHelpersBlockedByNoNewPrivileges" in herr, herr
+    userns_flag = "--userns=host" if can_private else "--userns=single"
     cid = ""
     try:
         cid, _ = d("create", "--name", "probe-cp",
@@ -116,7 +126,7 @@ def exercise(root):
                    "--publish=127.0.0.1:6443/TCP",
                    "--label", "io.x-k8s.kind.cluster=probe",
                    "--label", "io.x-k8s.kind.role=control-plane",
-                   "--userns=host",
+                   userns_flag,
                    "--volume", "/var",
                    "--pull=never",
                    "local/compat:v1", "/bin/busybox", "sleep", "30")
