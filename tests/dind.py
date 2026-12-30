@@ -325,7 +325,12 @@ echo "INNER_ZCTR_OK:$out:$rel"
     time.sleep(0.3)
     leaked = snapshot_pids() - before
     assert not leaked, f"leaked processes: {leaked}"
-    print("DinD tests (zctr-in-zctr + docker:27-dind TCP 2375 + mTLS 2376) passed with 0 orphans")
+    cases = (
+        "zctr-in-zctr + docker:27-dind TCP 2375 + mTLS 2376"
+        if host_docker
+        else "zctr-in-zctr + docker:27-dind TCP 2375; mTLS 2376 skipped (no host docker CLI)"
+    )
+    print(f"DinD tests ({cases}) passed with 0 orphans")
 
 
 with tempfile.TemporaryDirectory() as tmp:

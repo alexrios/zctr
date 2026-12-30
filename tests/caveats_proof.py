@@ -215,7 +215,12 @@ grep -c '# container-mutation' /etc/resolv.conf | sed 's/^/mutated=/'
         host_bytes_after = host_resolv.read_bytes()
         host_sha_after = hashlib.sha256(host_bytes_after).hexdigest()
         assert "mutated=1" in res_out, res_out
-        assert ("resolv.conf" in res_out) and (str(root) in res_out), res_out
+        mountinfo_lines = [ln.removeprefix("mountinfo=") for ln in res_out.splitlines() if ln.startswith("mountinfo=")]
+        assert len(mountinfo_lines) == 1, res_out
+        mi_fields = mountinfo_lines[0].split()
+        # Column 4 is relative to the backing mountpoint (e.g. omits /tmp when /tmp is its own tmpfs).
+        assert len(mi_fields) >= 5 and mi_fields[4] == "/etc/resolv.conf", res_out
+        assert f"{root.name}/run/zctr/containers/" in mi_fields[3] and mi_fields[3].endswith("/resolv.conf"), res_out
         assert host_sha_before == host_sha_after, "host /etc/resolv.conf was mutated!"
         assert b"# container-mutation" not in host_bytes_after
         print(f"PROOF [3/8] PASS: --privileged --network=host mutated private /etc/resolv.conf copy; host sha256 unchanged ({host_sha_after[:16]}...)", flush=True)
