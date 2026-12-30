@@ -22,6 +22,7 @@ pub const ExecRecord = struct {
     user: ?Bytes = null,
     cwd: ?Bytes = null,
     tty: bool = false,
+    privileged: bool = false,
     exit_code: ?i64 = null,
     running: bool = false,
 };
@@ -260,7 +261,50 @@ pub fn inspectContainer(srv: *Server, arena: mem.Allocator, fd: linux.fd_t, id: 
     try host_cfg.put(arena, "NetworkMode", .{ .string = net_mode });
     try host_cfg.put(arena, "AutoRemove", .{ .bool = jsonBool(o, "auto_remove") });
     try host_cfg.put(arena, "ReadonlyRootfs", .{ .bool = jsonBool(o, "read_only") });
+    try host_cfg.put(arena, "Privileged", .{ .bool = jsonBool(o, "privileged") });
+    if (jsonStr(o, "cgroupns")) |cgm| {
+        try host_cfg.put(arena, "CgroupnsMode", .{ .string = cgm });
+    }
+    if (jsonStr(o, "shm_size")) |shm| {
+        if (std.fmt.parseInt(i64, shm, 10)) |n| {
+            try host_cfg.put(arena, "ShmSize", .{ .integer = n });
+        } else |_| {}
+    }
+    if (jsonBool(o, "seccomp_unconfined")) {
+        var so = json.Array.init(arena);
+        try so.append(.{ .string = "seccomp=unconfined" });
+        try host_cfg.put(arena, "SecurityOpt", .{ .array = so });
+    }
+    if (o.get("sysctls")) |sv| if (sv == .array and sv.array.items.len > 0) {
+        var sm = json.ObjectMap.empty;
+        for (sv.array.items) |it| {
+            if (it != .string) continue;
+            const pair = mem.cutScalar(u8, it.string, '=') orelse continue;
+            try sm.put(arena, pair[0], .{ .string = pair[1] });
+        }
+        try host_cfg.put(arena, "Sysctls", .{ .object = sm });
+    };
+    if (o.get("devices")) |dv| if (dv == .array and dv.array.items.len > 0) {
+        var da = json.Array.init(arena);
+        for (dv.array.items) |it| {
+            if (it != .string) continue;
+            const pair = mem.cutScalar(u8, it.string, ':') orelse continue;
+            var dobj = json.ObjectMap.empty;
+            try dobj.put(arena, "PathOnHost", .{ .string = pair[0] });
+            try dobj.put(arena, "PathInContainer", .{ .string = pair[1] });
+            try dobj.put(arena, "CgroupPermissions", .{ .string = "rwm" });
+            try da.append(.{ .object = dobj });
+        }
+        try host_cfg.put(arena, "Devices", .{ .array = da });
+    };
+    if (o.get("extra_hosts")) |ev| if (ev == .array and ev.array.items.len > 0) {
+        try host_cfg.put(arena, "ExtraHosts", ev);
+    };
     try host_cfg.put(arena, "PortBindings", .{ .object = ports_map });
+    const mounts_val: json.Value = if (o.get("mounts")) |mv|
+        if (mv == .array) mv else .{ .array = json.Array.init(arena) }
+    else
+        .{ .array = json.Array.init(arena) };
     var state = json.ObjectMap.empty;
     try state.put(arena, "Status", .{ .string = status });
     try state.put(arena, "Running", .{ .bool = running });
@@ -279,6 +323,7 @@ pub fn inspectContainer(srv: *Server, arena: mem.Allocator, fd: linux.fd_t, id: 
     try resp.put(arena, "State", .{ .object = state });
     try resp.put(arena, "Config", .{ .object = cfg });
     try resp.put(arena, "HostConfig", .{ .object = host_cfg });
+    try resp.put(arena, "Mounts", mounts_val);
     try resp.put(arena, "NetworkSettings", .{ .object = net_settings });
     return http.sendJson(arena, fd, 200, json.Value{ .object = resp });
 }
@@ -332,6 +377,42 @@ pub fn createContainer(srv: *Server, arena: mem.Allocator, fd: linux.fd_t, req: 
 fn appendHostConfig(arena: mem.Allocator, args: *List, hc: json.ObjectMap, exposed: ?json.Value) !void {
     if (jsonBool(hc, "AutoRemove")) try args.append(arena, "--rm");
     if (jsonBool(hc, "ReadonlyRootfs")) try args.append(arena, "--read-only");
+    if (jsonBool(hc, "Privileged")) try args.append(arena, "--privileged");
+    if (jsonStr(hc, "CgroupnsMode")) |cgm| {
+        if (cgm.len > 0) try args.appendSlice(arena, &.{ "--cgroupns", cgm });
+    }
+    if (jsonInt(hc, "ShmSize")) |sz| {
+        if (sz > 0) try args.appendSlice(arena, &.{ "--shm-size", try arena.print("{d}", .{sz}) });
+    }
+    if (hc.get("SecurityOpt")) |sv| if (sv == .array) {
+        for (sv.array.items) |s| {
+            if (s == .string) try args.appendSlice(arena, &.{ "--security-opt", s.string });
+        }
+    };
+    if (hc.get("Sysctls")) |sv| if (sv == .object) {
+        for (sv.object.keys(), sv.object.values()) |k, v| {
+            if (v == .string) {
+                try args.appendSlice(arena, &.{ "--sysctl", try arena.print("{s}={s}", .{ k, v.string }) });
+            }
+        }
+    };
+    if (hc.get("Devices")) |dv| if (dv == .array) {
+        for (dv.array.items) |d| {
+            if (d != .object) continue;
+            const host = jsonStr(d.object, "PathOnHost") orelse continue;
+            const dst = jsonStr(d.object, "PathInContainer") orelse host;
+            const perm = jsonStr(d.object, "CgroupPermissions") orelse "rwm";
+            try args.appendSlice(arena, &.{ "--device", try arena.print("{s}:{s}:{s}", .{ host, dst, perm }) });
+        }
+    };
+    if (hc.get("ExtraHosts")) |ev| if (ev == .array) {
+        for (ev.array.items) |e| {
+            if (e == .string) try args.appendSlice(arena, &.{ "--add-host", e.string });
+        }
+    };
+    if (hc.get("Mounts")) |mv| if (mv == .array) {
+        try appendApiMounts(arena, args, mv.array.items);
+    };
     if (jsonStr(hc, "NetworkMode")) |nm| {
         if (!eq(nm, "default") and !eq(nm, "bridge")) try args.appendSlice(arena, &.{ "--network", nm });
     }
@@ -391,6 +472,49 @@ fn appendHostConfig(arena: mem.Allocator, args: *List, hc: json.ObjectMap, expos
                 }
             }
         }
+    }
+}
+
+fn appendApiMounts(arena: mem.Allocator, args: *List, mounts: []const json.Value) !void {
+    std.debug.assert(mounts.len <= 1024);
+    for (mounts) |mv| {
+        if (mv != .object) continue;
+        const m = mv.object;
+        const mtype = jsonStr(m, "Type") orelse "volume";
+        const target = jsonStr(m, "Target") orelse continue;
+        if (eq(mtype, "tmpfs")) {
+            var opts: List = .empty;
+            if (jsonBool(m, "ReadOnly")) try opts.append(arena, "ro");
+            if (m.get("TmpfsOptions")) |tv| if (tv == .object) {
+                if (jsonInt(tv.object, "SizeBytes")) |sz| {
+                    if (sz > 0) try opts.append(arena, try arena.print("size={d}", .{sz}));
+                }
+                if (jsonInt(tv.object, "Mode")) |mode| {
+                    if (mode >= 0 and mode <= 0o7777) {
+                        try opts.append(arena, try arena.print("mode={o}", .{@as(u16, @intCast(mode))}));
+                    }
+                }
+            };
+            const spec = if (opts.items.len > 0)
+                try arena.print("{s}:{s}", .{ target, try mem.join(arena, ",", opts.items) })
+            else
+                target;
+            try args.appendSlice(arena, &.{ "--tmpfs", spec });
+            continue;
+        }
+        var parts: List = .empty;
+        try parts.append(arena, try arena.print("type={s}", .{mtype}));
+        if (jsonStr(m, "Source")) |src| {
+            if (src.len > 0) try parts.append(arena, try arena.print("src={s}", .{src}));
+        }
+        try parts.append(arena, try arena.print("dst={s}", .{target}));
+        if (jsonBool(m, "ReadOnly")) try parts.append(arena, "ro");
+        if (eq(mtype, "volume")) {
+            if (m.get("VolumeOptions")) |vv| if (vv == .object and jsonBool(vv.object, "NoCopy")) {
+                try parts.append(arena, "volume-nocopy");
+            };
+        }
+        try args.appendSlice(arena, &.{ "--mount", try mem.join(arena, ",", parts.items) });
     }
 }
 
@@ -465,6 +589,7 @@ pub fn createExec(srv: *Server, arena: mem.Allocator, fd: linux.fd_t, req: http.
         .user = if (jsonStr(parsed.object, "User")) |u| try ea.dupe(u8, u) else null,
         .cwd = if (jsonStr(parsed.object, "WorkingDir")) |w| try ea.dupe(u8, w) else null,
         .tty = jsonBool(parsed.object, "Tty"),
+        .privileged = jsonBool(parsed.object, "Privileged"),
     });
     return http.sendJson(arena, fd, 201, .{ .Id = eid });
 }
@@ -479,6 +604,7 @@ pub fn startExec(srv: *Server, arena: mem.Allocator, fd: linux.fd_t, req: http.R
     var args = List.empty;
     try args.appendSlice(arena, &.{ "--diagnostics=json", "exec" });
     if (detach) try args.append(arena, "-d");
+    if (rec.privileged) try args.append(arena, "--privileged");
     if (rec.user) |u| try args.appendSlice(arena, &.{ "-u", u });
     if (rec.cwd) |w| try args.appendSlice(arena, &.{ "-w", w });
     for (rec.env) |e| try args.appendSlice(arena, &.{ "-e", e });

@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
     const smoke = b.addSystemCommand(&.{ "bash", "test.sh" });
     smoke.addArtifactArg(exe);
     tests.dependOn(&smoke.step);
-    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py", "tests/host_gateway.py", "tests/privileged.py", "tests/docker_compat.py", "tests/build.py", "tests/buildkit.py", "tests/buildah_parity.py", "tests/skopeo_parity.py", "tests/trust_ci.py", "tests/compose.py", "tests/compose_ergonomics.py", "tests/cli.py", "tests/recovery.py", "tests/api.py" }) |path| {
+    for ([_][]const u8{ "tests/images.py", "tests/lifecycle.py", "tests/sessions.py", "tests/distribution.py", "tests/transfer.py", "tests/filesystem.py", "tests/operations.py", "tests/networks.py", "tests/host_gateway.py", "tests/privileged.py", "tests/docker_compat.py", "tests/caveats_proof.py", "tests/build.py", "tests/buildkit.py", "tests/buildah_parity.py", "tests/skopeo_parity.py", "tests/trust_ci.py", "tests/compose.py", "tests/compose_ergonomics.py", "tests/cli.py", "tests/recovery.py", "tests/api.py" }) |path| {
         const integration = b.addSystemCommand(&.{ "python3", path });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);

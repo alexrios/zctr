@@ -21,5 +21,8 @@ test {
     _ = @import("layer.zig");
     _ = @import("image.zig");
     _ = @import("network.zig");
+    _ = @import("networks.zig");
     _ = @import("template.zig");
+    const pack = @import("pack.zig");
+    try @import("std").testing.expectEqual(@as(u64, 4 * 1024 * 1024 * 1024), pack.max_bytes);
 }

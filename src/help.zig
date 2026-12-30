@@ -38,7 +38,7 @@ const commands = [_]Entry{
     cmd("rename", "CONTAINER NAME", "Change the container name."),
     cmd("logs", "[-f] [--tail N] [--timestamps] [--since TIME] [--until TIME] [--stream STREAM] [--json] CONTAINER", "Read captured output. Times may be UTC, Unix timestamps or relative durations."),
     cmd("port", "CONTAINER [PORT[/PROTOCOL]|--json]", "Show published host addresses."),
-    cmd("stats", "[--json] CONTAINER", "Read resource usage and limits."),
+    cmd("stats", "[--no-stream] [--json] CONTAINER", "Read resource usage and limits."),
     cmd("top", "[--json] CONTAINER", "List container processes."),
     cmd("pause", "CONTAINER", "Freeze the container using cgroups v2."),
     cmd("unpause", "CONTAINER", "Thaw a paused container."),
@@ -120,7 +120,7 @@ const commands = [_]Entry{
         cmd("create", "LIST [IMAGE...]", "Create a local multi-platform OCI image index."),
         cmd("add", "[--os OS] [--arch ARCH] [--variant VARIANT] LIST IMAGE", "Add or replace a platform manifest in a list."),
         cmd("remove", "LIST DIGEST", "Remove a member digest from a manifest list."),
-        cmd("inspect", "LIST", "Print a local or remote manifest or index as JSON."),
+        cmd("inspect", "[--remote] [--json] [docker://]LIST", "Print a local or remote manifest or index as JSON."),
         cmd("push", "[--format oci|docker] [--json] LIST [DESTINATION]", "Publish a manifest list and all member images to a registry."),
     }),
     group("healthcheck", "Check container health.", &.{
@@ -157,6 +157,12 @@ const commands = [_]Entry{
         cmd("path", "", "Print the selected configuration file path."),
         cmd("show", "[--json]", "Validate defaults and show them with redacted environment values."),
     }),
+    group("context", "Inspect CLI context metadata.", &.{
+        cmd("inspect", "[-f|--format FORMAT] [NAME...]", "Print context metadata as JSON or Go template."),
+    }),
+    cmd("docker", "[ARG...]", "Run a command with Docker CLI compatibility translations."),
+    cmd("podman", "[ARG...]", "Run a command with Podman CLI compatibility translations."),
+    cmd("nerdctl", "[ARG...]", "Run a command with nerdctl CLI compatibility translations."),
     cmd("completion", "bash|zsh|fish", "Print a completion script for the selected shell."),
     cmd("help", "[COMMAND [SUBCOMMAND]]", "Show help without executing a command."),
 };
@@ -180,7 +186,7 @@ const runtime =
     \\  --user USER[:GROUP], --group-add G  Set process identity and extra groups
     \\  --userns auto|single|private|keep-id
     \\  --pull missing|always|never
-    \\  --network pasta|none|host|NAME, --network-alias NAME
+    \\  --network|--net pasta|none|host|NAME, --network-alias NAME
     \\  --add-host HOST:IP, --host-gateway
     \\  -p [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]
     \\  --privileged, --security-opt OPT    Run rootless system container (userns=private)

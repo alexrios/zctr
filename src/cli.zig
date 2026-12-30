@@ -31,10 +31,13 @@ pub fn parse(self: *Cli, init: std.process.Init) ![]const Bytes {
         args = @constCast(tr.args);
     } else if (args.len > 0) {
         if (std.meta.stringToEnum(shim.Flavor, args[0])) |flavor| {
-            self.shim_flavor = flavor;
-            const tr = try shim.translateFor(arena, flavor, args[1..]);
-            self.shim_push_tag = tr.push_tag;
-            args = @constCast(tr.args);
+            const is_help = args.len == 2 and (eq(args[1], "--help") or eq(args[1], "-h"));
+            if (!is_help) {
+                self.shim_flavor = flavor;
+                const tr = try shim.translateFor(arena, flavor, args[1..]);
+                self.shim_push_tag = tr.push_tag;
+                args = @constCast(tr.args);
+            }
         }
     }
     var i: usize = 0;

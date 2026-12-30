@@ -574,7 +574,10 @@ pub fn exec(init: std.process.Init, args: []const Bytes) !u8 {
     spec.cwd = opt.workdir orelse spec.cwd;
     spec.tty = opt.spec.tty;
     spec.interactive = opt.spec.interactive;
-    if (opt.spec.privileged) spec.privileged = true;
+    if (opt.spec.privileged) {
+        if (def.spec.userns != .private) return error.PrivilegedRequiresPrivateUserns;
+        spec.privileged = true;
+    }
     if (opt.detached and spec.tty) return error.DetachedExecTtyUnsupported;
     const dir = try runtime.dir.openDir(init.io, entry.id, .{ .follow_symlinks = false });
     defer dir.close(init.io);

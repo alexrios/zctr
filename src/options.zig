@@ -217,17 +217,29 @@ fn validateSysctl(raw: Bytes) !struct { key: Bytes, val: Bytes } {
 
 fn parseDevice(arena: std.mem.Allocator, raw: Bytes) !Bytes {
     std.debug.assert(max_devices > 0);
+    std.debug.assert(raw.len > 0);
     var parts = std.mem.splitScalar(u8, raw, ':');
     const host = parts.next() orelse return error.UnsupportedDevice;
     const dest_raw = parts.next();
     const perm_raw = parts.next();
     if (parts.next() != null) return error.UnsupportedDevice;
     const dest = if (dest_raw) |d| (if (d.len > 0) d else host) else host;
+    var perm_ok = true;
     if (perm_raw) |perm| {
-        if (perm.len == 0 or std.mem.findNone(u8, perm, "rwm") != null) {
-            return error.UnsupportedDevice;
+        if (perm.len == 0 or perm.len > 3) return error.UnsupportedDevice;
+        if (std.mem.findNone(u8, perm, "rwm") != null) return error.UnsupportedDevice;
+        for (perm, 0..) |c, idx| {
+            if (std.mem.findScalar(u8, perm[idx + 1 ..], c) != null) return error.UnsupportedDevice;
+        }
+        // Linux may_open() skips MS_RDONLY on S_ISCHR nodes and rootless userns cannot
+        // attach cgroup v2 eBPF device filters, so reject non-rw masks fail-closed.
+        if (std.mem.findScalar(u8, perm, 'r') == null or
+            std.mem.findScalar(u8, perm, 'w') == null)
+        {
+            perm_ok = false;
         }
     }
+    if (!perm_ok) return error.UnsupportedDevice;
     const allowed = [_]Bytes{
         "/dev/fuse",
         "/dev/net/tun",
@@ -435,7 +447,9 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
         try config.validate();
     }
     if (opt.spec.privileged) {
-        if (opt.spec.userns == .single) return error.PrivilegedRequiresPrivateUserns;
+        if (mode != .exec and (opt.spec.userns == .single or opt.spec.userns == .@"keep-id")) {
+            return error.PrivilegedRequiresPrivateUserns;
+        }
         if (opt.spec.userns == .auto) opt.spec.userns = .private;
         if (!cgroupns_explicit) opt.spec.cgroupns = .private;
     }
@@ -620,7 +634,14 @@ test "validateSysctl and parseDevice accept safe rootless values and reject unsa
 
     try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse"));
     try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse:/dev/fuse:rwm"));
+    try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse:/dev/fuse:rw"));
+    try std.testing.expectEqualStrings("/dev/fuse:/dev/fuse", try parseDevice(a, "/dev/fuse:/dev/fuse:wr"));
     try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/sda"));
     try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/etc/fuse"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:r"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:rm"));
     try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:x"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:w"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:m"));
+    try std.testing.expectError(error.UnsupportedDevice, parseDevice(a, "/dev/fuse:/dev/fuse:rr"));
 }

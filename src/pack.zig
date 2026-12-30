@@ -8,7 +8,12 @@ const Dir = Io.Dir;
 const Bytes = []const u8;
 const Tree = @import("tree.zig");
 const Spec = @import("options.zig").Spec;
+const image = @import("image.zig");
 const Writer = @This();
+pub const max_bytes: u64 = image.max_uncompressed;
+comptime {
+    std.debug.assert(max_bytes == 4 * 1024 * 1024 * 1024);
+}
 pub const Owner = struct { uid: u32 = 0, gid: u32 = 0 };
 const Handle = *opaque {};
 const Entry = *opaque {};
@@ -40,7 +45,7 @@ owner: ?Owner = null,
 mode: ?u16 = null,
 host_context: bool = false,
 links: std.AutoHashMapUnmanaged([3]u64, [:0]const u8) = .empty,
-remaining: u64 = 1024 * 1024 * 1024,
+remaining: u64 = max_bytes,
 
 pub fn open(init: std.process.Init, spec: Spec, file: Io.File) !Writer {
     const handle = archive_write_new() orelse return error.OutOfMemory;

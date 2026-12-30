@@ -254,7 +254,17 @@ pub fn writeConsole(
     if (spec.rootfs == null and !eq(spec.network, "none")) {
         const etc = try layer.openPath(io, root, "etc", true);
         defer etc.close(io);
-        const source = if (eq(spec.network, "host")) "/etc/resolv.conf" else blk: {
+        const source = if (eq(spec.network, "host")) blk: {
+            if (!rw_etc) break :blk "/etc/resolv.conf";
+            const host_resolv = Io.Dir.cwd().readFileAlloc(
+                io,
+                "/etc/resolv.conf",
+                arena,
+                .limited(64 * 1024),
+            ) catch "";
+            try files.atomic(io, .cwd(), "resolv.conf", host_resolv);
+            break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
+        } else blk: {
             const links = @import("links.zig");
             const use_local = spec.networks.len != 0 and (!spec.privileged or !@import("networks.zig").outbound(spec.networks));
             try files.atomic(io, .cwd(), "resolv.conf", if (use_local) links.local_dns else links.external_dns);

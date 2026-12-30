@@ -242,6 +242,97 @@ fn matchAnchored(value: Bytes, pattern: Bytes) bool {
     return mem.find(u8, value, core) != null;
 }
 
+fn nativeOptionsObject(arena: mem.Allocator, opts: []const Bytes) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    for (opts) |raw| {
+        const pair = mem.cutScalar(u8, raw, '=') orelse continue;
+        try obj.put(arena, pair[0], .{ .string = pair[1] });
+    }
+    return .{ .object = obj };
+}
+
+const ParsedIp = union(enum) {
+    v4: [4]u8,
+    v6: [16]u8,
+};
+
+const ParsedCidr = struct {
+    ip: ParsedIp,
+    prefix: u8,
+};
+
+fn parseIpLiteral(raw: Bytes) !ParsedIp {
+    if (raw.len == 0) return error.InvalidIpAddress;
+    if (mem.findAny(u8, raw, "/[%] \t\r\n") != null) return error.InvalidIpAddress;
+    const addr = Io.net.IpAddress.parse(raw, 0) catch return error.InvalidIpAddress;
+    return switch (addr) {
+        .ip4 => |v4| .{ .v4 = v4.bytes },
+        .ip6 => |v6| .{ .v6 = v6.bytes },
+    };
+}
+
+fn parseCidr(raw: Bytes) !ParsedCidr {
+    const pair = mem.cutScalar(u8, raw, '/') orelse return error.InvalidSubnet;
+    if (pair[0].len == 0 or pair[1].len == 0) return error.InvalidSubnet;
+    if (mem.findNone(u8, pair[1], "0123456789") != null) return error.InvalidSubnet;
+    const ip = parseIpLiteral(pair[0]) catch return error.InvalidSubnet;
+    const prefix = std.fmt.parseInt(u8, pair[1], 10) catch return error.InvalidSubnet;
+    const max_bits: u8 = switch (ip) {
+        .v4 => 32,
+        .v6 => 128,
+    };
+    if (prefix > max_bits) return error.InvalidSubnet;
+    std.debug.assert(prefix <= max_bits);
+    return .{ .ip = ip, .prefix = prefix };
+}
+
+fn bytesMatchPrefix(a: []const u8, b: []const u8, prefix: u8) bool {
+    std.debug.assert(a.len == b.len);
+    std.debug.assert(prefix <= a.len * 8);
+    const full: usize = prefix / 8;
+    const rem: u3 = @intCast(prefix % 8);
+    if (!mem.eql(u8, a[0..full], b[0..full])) return false;
+    if (rem == 0) return true;
+    const shift: u3 = @intCast(8 - @as(u4, rem));
+    const mask: u8 = @as(u8, 0xff) << shift;
+    return (a[full] & mask) == (b[full] & mask);
+}
+
+fn cidrContains(cidr: ParsedCidr, ip: ParsedIp) bool {
+    return switch (cidr.ip) {
+        .v4 => |net| switch (ip) {
+            .v4 => |addr| bytesMatchPrefix(&net, &addr, cidr.prefix),
+            .v6 => false,
+        },
+        .v6 => |net| switch (ip) {
+            .v4 => false,
+            .v6 => |addr| bytesMatchPrefix(&net, &addr, cidr.prefix),
+        },
+    };
+}
+
+fn sameFamily(a: ParsedIp, b: ParsedIp) bool {
+    return std.meta.activeTag(a) == std.meta.activeTag(b);
+}
+
+fn validateGateways(subnets: []const ParsedCidr, gateways: []const ParsedIp) !void {
+    std.debug.assert(subnets.len <= 8);
+    std.debug.assert(gateways.len <= 8);
+    for (gateways) |gw| {
+        var saw_family = false;
+        var matched = false;
+        for (subnets) |sub| {
+            if (!sameFamily(sub.ip, gw)) continue;
+            saw_family = true;
+            if (cidrContains(sub, gw)) {
+                matched = true;
+                break;
+            }
+        }
+        if (saw_family and !matched) return error.GatewayOutsideSubnet;
+    }
+}
+
 fn optionsObject(arena: mem.Allocator, opts: []const Bytes) !std.json.Value {
     var obj = std.json.ObjectMap.empty;
     try obj.put(arena, "com.docker.network.driver.mtu", .{ .string = "1500" });
@@ -335,6 +426,8 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
             var internal = false;
             var ipv6 = true;
             var net_opts: std.ArrayList(Bytes) = .empty;
+            var subnets: std.ArrayList(ParsedCidr) = .empty;
+            var gateways: std.ArrayList(ParsedIp) = .empty;
             var pos: usize = 1;
             while (pos + 1 < args.len) : (pos += 1) {
                 const flag = args[pos];
@@ -350,12 +443,16 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                     if (mem.cutScalar(u8, kv, '=') == null or net_opts.items.len >= 32) return error.InvalidNetworkOption;
                     try net_opts.append(arena, kv);
                 } else if (try Options.value(args, &pos, "--subnet")) |v| {
-                    if (v.len == 0) return error.InvalidNetworkOption;
+                    if (subnets.items.len >= 8) return error.InvalidNetworkOption;
+                    try subnets.append(arena, try parseCidr(v));
                 } else if (try Options.value(args, &pos, "--gateway")) |v| {
-                    if (v.len == 0) return error.InvalidNetworkOption;
+                    if (gateways.items.len >= 8) return error.InvalidNetworkOption;
+                    const gw = parseIpLiteral(v) catch return error.InvalidGateway;
+                    try gateways.append(arena, gw);
                 } else return error.Usage;
             }
             if (args.len < 2 or pos != args.len - 1) return error.Usage;
+            try validateGateways(subnets.items, gateways.items);
             const name = args[pos];
             try create(&runtime, dir, name, internal, ipv6, null, net_opts.items);
             try out.print("{s}\n", .{name});
@@ -457,9 +554,16 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                     try out.writeByte('\n');
                 }
             } else {
-                const nets = if (inspect or remove) try arena.dupe(Network, &.{try read(&runtime, dir, targets.items[0])}) else try list(&runtime, dir);
+                const nets = if (inspect or remove) blk: {
+                    var selected: std.ArrayList(Network) = .empty;
+                    for (targets.items) |tname| {
+                        try selected.append(arena, try read(&runtime, dir, tname));
+                    }
+                    break :blk selected.items;
+                } else try list(&runtime, dir);
+                const array_mode = json or (inspect and nets.len > 1);
                 if (ls and !quiet and !json and fmt == null) try out.writeAll("NAME\tSUBNET\tINTERNAL\tCONTAINERS\n");
-                if (json) try out.writeByte('[');
+                if (array_mode) try out.writeByte('[');
                 var emitted: usize = 0;
                 for (nets) |net| {
                     if (ls) {
@@ -492,11 +596,12 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                             .ipv6 = net.ipv6,
                             .ipv6_subnet = if (net.ipv6) try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) else null,
                             .internal = net.internal,
+                            .options = try nativeOptionsObject(arena, net.options),
                             .containers = peers,
                         };
-                        if (json and emitted != 0) try out.writeByte(',');
+                        if (array_mode and emitted != 0) try out.writeByte(',');
                         try out.writeAll(try std.json.Stringify.valueAlloc(arena, value, .{}));
-                        if (inspect) try out.writeByte('\n');
+                        if (inspect and !array_mode) try out.writeByte('\n');
                         emitted += 1;
                     } else if (quiet) {
                         try out.print("{s}\n", .{net.name});
@@ -504,7 +609,7 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                         try out.print("{s}\t10.231.{d}.0/24\t{}\t{d}\n", .{ net.name, net.prefix, net.internal, peers.len });
                     }
                 }
-                if (json) try out.writeAll("]\n");
+                if (array_mode) try out.writeAll("]\n");
             }
         }
     }
@@ -532,4 +637,29 @@ pub fn projectRemove(runtime: *Runtime, owner: Bytes) !void {
         try dir.deleteFile(runtime.init.io, net.name);
         try links.cleanup(runtime.init, net.key);
     }
+}
+
+test "parseCidr and validateGateways enforce IPv4 and IPv6 bounds" {
+    const v4 = try parseCidr("10.20.0.0/24");
+    const gw_ok = try parseIpLiteral("10.20.0.1");
+    const gw_bad = try parseIpLiteral("10.21.0.1");
+    try std.testing.expect(cidrContains(v4, gw_ok));
+    try std.testing.expect(!cidrContains(v4, gw_bad));
+    try validateGateways(&.{v4}, &.{gw_ok});
+    try std.testing.expectError(error.GatewayOutsideSubnet, validateGateways(&.{v4}, &.{gw_bad}));
+
+    const v6 = try parseCidr("fc00:f853:ccd:e793::/64");
+    const gw6_ok = try parseIpLiteral("fc00:f853:ccd:e793::1");
+    const gw6_bad = try parseIpLiteral("fc00:f853:ccd:e794::1");
+    try std.testing.expect(cidrContains(v6, gw6_ok));
+    try std.testing.expect(!cidrContains(v6, gw6_bad));
+    try validateGateways(&.{ v4, v6 }, &.{ gw_ok, gw6_ok });
+    try std.testing.expectError(error.GatewayOutsideSubnet, validateGateways(&.{v6}, &.{gw6_bad}));
+
+    try std.testing.expectError(error.InvalidSubnet, parseCidr("not-a-cidr"));
+    try std.testing.expectError(error.InvalidSubnet, parseCidr("10.0.0.0/33"));
+    try std.testing.expectError(error.InvalidSubnet, parseCidr("fc00::/129"));
+    try std.testing.expectError(error.InvalidSubnet, parseCidr("10.0.0.0/"));
+    try std.testing.expectError(error.InvalidIpAddress, parseIpLiteral("10.0.0.1/24"));
+    try std.testing.expectError(error.InvalidIpAddress, parseIpLiteral("bad-ip"));
 }
