@@ -68,6 +68,18 @@ def snapshot_cgroups():
 
 
 def is_passt_20240220():
+    pasta_bin = shutil.which("pasta")
+    if not pasta_bin:
+        return False
+    try:
+        v = subprocess.run([pasta_bin, "--version"], capture_output=True, text=True, timeout=5)
+        text = (v.stdout + "\n" + v.stderr).strip()
+        if "unknown version" not in text.lower() and v.returncode == 0:
+            return "20240220" in text or "2024_02_20" in text
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    if Path(pasta_bin).resolve() != Path("/usr/bin/pasta"):
+        return False
     try:
         p = subprocess.run(
             ["dpkg-query", "-W", "-f=${Version}", "passt"],
