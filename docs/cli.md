@@ -26,10 +26,11 @@ the image, root filesystem or exec target. Later arguments, including
 `create`, `start`, `ls` (alias for `ps`), `exec`, `attach`, `inspect`,
 `rename`, `logs`, `port`, `stats`, `top`, `pause`, `unpause`, `restart`,
 `stop`, `kill`, `wait`, `rm`, `cp`, `diff`, `commit`, `mount`, `unmount`
-and `export`. `zctr image` groups 19 subcommands: 14 aliases (`ls` for
+and `export`. `zctr image` groups 21 subcommands: 14 aliases (`ls` for
 `images`, `rm` for `rmi`, `prune` for `gc`, `pull`, `push`, `tag`,
 `history`, `save`, `load`, `import`, `build`, `copy`, `sync` and
-`list-tags`) plus `inspect`, `delete`, `keygen`, `sign` and `verify`.
+`list-tags`) plus `inspect`, `delete`, `referrers`, `attach`, `keygen`,
+`sign` and `verify`.
 `image inspect` addresses local or remote images, while `inspect` and
 `container inspect` address containers.
 

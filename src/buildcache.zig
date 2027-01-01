@@ -76,6 +76,7 @@ pub fn pullRemote(init: std.process.Init, store: *Store, ref_str: Bytes) !?Remot
         else => return err,
     };
     const mdoc = try store.document(mresp.data);
+    try image.verifyMediaType(mresp.content_type, mdoc.mediaType);
     const idx_desc = mdoc.config orelse return error.InvalidRemoteCache;
     const cresp = try client.get(.blobs, idx_desc.digest, null, image.max_json);
     try cresp.content.check(idx_desc.digest, idx_desc.size);

@@ -44,10 +44,11 @@ glibc 2.36 and external crun 1.14.1, and no binary release was uploaded.
 **Current baseline (`0.9.1` / working tree):** Milestones 19–27 add
 `tests/buildah_parity.py`, `tests/skopeo_parity.py`, `tests/api.py`,
 `tests/buildkit.py`, `tests/compose_ergonomics.py`, `tests/host_gateway.py`,
-`tests/trust_ci.py`, `tests/privileged.py`, `tests/docker_compat.py`, and
-`tests/caveats_proof.py` (see [Release checklist](docs/release.md#build-and-test)
-for the canonical `zig build test` check count, plus live-only `tests/dind.py`,
-`tests/kind.py`, and separate OCI conformance runner `mise run test-oci`).
+`tests/trust_ci.py`, `tests/privileged.py`, `tests/docker_compat.py`,
+`tests/caveats_proof.py`, and `tests/oci_distribution.py` (see
+[Release checklist](docs/release.md#build-and-test) for the canonical
+`zig build test` check count, plus live-only `tests/dind.py`, `tests/kind.py`,
+and separate OCI runtime conformance runner `mise run test-oci`).
 This baseline builds static `musl` binaries bundling `libcrun 1.32` (and
 companion C libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))
 and publishes via GoReleaser and `alexrios/homebrew-tap`.

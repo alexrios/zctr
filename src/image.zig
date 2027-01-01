@@ -52,6 +52,8 @@ pub const Descriptor = struct {
     digest: Bytes,
     size: usize,
     platform: ?Platform = null,
+    artifactType: ?Bytes = null,
+    annotations: ?std.json.Value = null,
 
     pub fn compression(self: Descriptor) !enum { gzip, none, zstd } {
         const mime = self.mediaType;
@@ -75,9 +77,12 @@ pub const Descriptor = struct {
 pub const Document = struct {
     schemaVersion: usize,
     mediaType: ?Bytes = null,
+    artifactType: ?Bytes = null,
     manifests: ?[]const Descriptor = null,
     config: ?Descriptor = null,
     layers: ?[]const Descriptor = null,
+    subject: ?Descriptor = null,
+    annotations: ?std.json.Value = null,
 
     pub fn select(entries: []const Descriptor, target: Platform) !Descriptor {
         for (entries) |entry| {
@@ -356,8 +361,9 @@ pub const Store = struct {
         const top = try self.client.?.get(.manifests, ref.selector, null, max_json);
         const top_digest: Bytes = try self.arena.dupe(u8, &top.content.digest);
         if (pinned and !eq(ref.selector, top_digest)) return error.DigestMismatch;
+        const doc = try self.document(top.data);
+        try verifyMediaType(top.content_type, doc.mediaType);
         if (need_sig) {
-            const doc = try self.document(top.data);
             const selected_sub: ?Bytes = if (doc.manifests) |entries|
                 (try Document.select(entries, self.target orelse .{})).digest
             else
@@ -634,6 +640,10 @@ pub const Store = struct {
         if (self.policy == .never) return error.ImageNotCached;
         const result = try self.client.?.get(kind, digest, null, max_json);
         try result.content.check(digest, size);
+        if (kind == .manifests) {
+            const doc = try self.document(result.data);
+            try verifyMediaType(result.content_type, doc.mediaType);
+        }
         try self.save(path, result.data);
         return result.data;
     }
@@ -758,6 +768,15 @@ pub const Store = struct {
 
 fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// Per OCI Distribution spec: if both Content-Type (stripped of parameters)
+/// and the manifest's mediaType field are present, they must match.
+pub fn verifyMediaType(content_type: ?Bytes, doc_media_type: ?Bytes) !void {
+    const ct = content_type orelse return;
+    const mt = doc_media_type orelse return;
+    if (ct.len == 0 or mt.len == 0) return;
+    if (!std.ascii.eqlIgnoreCase(ct, mt)) return error.ManifestMediaTypeMismatch;
 }
 
 pub fn cachePath(init: std.process.Init) !Bytes {

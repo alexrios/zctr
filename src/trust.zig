@@ -187,17 +187,23 @@ pub fn uploadBytes(client: *registry.Client, base: Bytes, data: Bytes) !struct {
     if (check.status != .not_found) return error.RegistryBlobCheckFailed;
 
     const post_uri = try std.Uri.parse(try arena.print("{s}/blobs/uploads/", .{base}));
-    const post = try client.request(.POST, post_uri, .{ .data = "" }, "application/octet-stream", false);
+    const post = try client.request(.POST, post_uri, .{ .data = "" }, "", false);
     if (post.status != .accepted) return error.RegistryUploadRejected;
     const loc = post.location orelse return error.MissingUploadLocation;
     if (mem.findScalar(u8, loc, '#') != null) return error.InvalidUploadLocation;
-    const target = try arena.print("{s}{c}digest={s}", .{ loc, if (mem.findScalar(u8, loc, '?') != null) @as(u8, '&') else '?', digest });
+    var loc_buf = try arena.alloc(u8, loc.len + 4096);
+    @memcpy(loc_buf[0..loc.len], loc);
+    var active_uri: ?std.Uri = try post_uri.resolveInPlace(loc.len, &loc_buf);
+    errdefer if (active_uri) |u| client.cancelUpload(u);
+    const raw_loc = try arena.print("{f}", .{active_uri.?});
+    const target = try arena.print("{s}{c}digest={s}", .{ raw_loc, if (mem.findScalar(u8, raw_loc, '?') != null) @as(u8, '&') else '?', digest });
     var buf = try arena.alloc(u8, target.len + 4096);
     @memcpy(buf[0..target.len], target);
-    const put_uri = try post_uri.resolveInPlace(target.len, &buf);
-    const put = try client.request(.PUT, put_uri, .{ .data = data }, "application/octet-stream", false);
+    const put_uri = try active_uri.?.resolveInPlace(target.len, &buf);
+    const put = try client.requestOpts(.PUT, put_uri, .{ .data = data }, "application/octet-stream", false, .{ .allow_foreign_host = true });
     if (put.status != .created) return error.RegistryBlobUploadFailed;
     if (put.digest) |d| if (!eq(d, digest)) return error.DigestMismatch;
+    active_uri = null;
     return .{ .digest = digest, .size = data.len };
 }
 

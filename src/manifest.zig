@@ -227,7 +227,8 @@ fn inspectCmd(init: std.process.Init, args: []const Bytes) !u8 {
     var client = registry.Client.init(init, ref, cfg);
     defer client.http.deinit();
     const remote = try client.get(.manifests, ref.selector, null, image.max_json);
-    _ = try store.document(remote.data);
+    const rdoc = try store.document(remote.data);
+    try image.verifyMediaType(remote.content_type, rdoc.mediaType);
     return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, remote.data, "\r\n")});
 }
 
@@ -287,16 +288,180 @@ fn pushCmd(init: std.process.Init, args: []const Bytes) !u8 {
     return pushAny(init, &store, top_digest, dest_ref, format, json);
 }
 
+fn hasFilterToken(hdr: ?Bytes, target: Bytes) bool {
+    const raw = hdr orelse return false;
+    var it = mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(mem.trim(u8, part, " \t"), target)) return true;
+    }
+    return false;
+}
+
+/// Uploads a manifest and verifies OCI-Subject. When pushing a manifest with
+/// `subject` to a registry without Referrers API support (no OCI-Subject header),
+/// falls back to the OCI Distribution v1.1 Referrers Tag Schema.
+pub fn putManifestChecked(
+    client: *registry.Client,
+    base: Bytes,
+    selector: Bytes,
+    raw: Bytes,
+    mime: Bytes,
+    expected_digest: Bytes,
+) !void {
+    const arena = client.arena;
+    const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, selector }));
+    const reply = try client.request(.PUT, uri, .{ .data = raw }, mime, false);
+    if (reply.status != .created) return error.RegistryManifestUploadFailed;
+    if (reply.digest) |d| if (!eq(expected_digest, d)) return error.DigestMismatch;
+
+    const doc = std.json.parseFromSliceLeaky(image.Document, arena, raw, .{ .ignore_unknown_fields = true }) catch return;
+    const subj = doc.subject orelse return;
+    try Content.validate(subj.digest);
+    if (reply.oci_subject) |hdr| {
+        if (!eq(mem.trim(u8, hdr, " \t"), subj.digest)) return error.InvalidSubjectHeader;
+        return;
+    }
+
+    const ref_tag = try registry.referrersTag(arena, subj.digest);
+    var updated: std.ArrayList(image.Descriptor) = .empty;
+    if (client.get(.manifests, ref_tag, null, image.max_json)) |prev| {
+        if (prev.content_type) |ct| {
+            if (!std.ascii.eqlIgnoreCase(ct, oci_index_mime)) return error.InvalidReferrersIndex;
+        }
+        const idx_doc = std.json.parseFromSliceLeaky(image.Document, arena, prev.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidReferrersIndex;
+        if (!eq(idx_doc.mediaType orelse "", oci_index_mime)) return error.InvalidReferrersIndex;
+        const existing = idx_doc.manifests orelse return error.InvalidReferrersIndex;
+        for (existing) |e| {
+            if (eq(e.digest, expected_digest)) continue;
+            try updated.append(arena, e);
+        }
+    } else |err| switch (err) {
+        error.RegistryObjectNotFound => {},
+        else => return err,
+    }
+    const art_type: ?Bytes = if (doc.artifactType) |at| (if (at.len > 0) at else if (doc.config) |c| c.mediaType else null) else if (doc.config) |c| c.mediaType else null;
+    try updated.append(arena, .{
+        .mediaType = mime,
+        .digest = expected_digest,
+        .size = raw.len,
+        .artifactType = art_type,
+        .annotations = doc.annotations,
+    });
+    const idx_payload = try std.json.Stringify.valueAlloc(arena, IndexDoc{ .mediaType = oci_index_mime, .manifests = updated.items }, .{ .emit_null_optional_fields = false });
+    const put_uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, ref_tag }));
+    const put_idx = try client.request(.PUT, put_uri, .{ .data = idx_payload }, oci_index_mime, false);
+    if (put_idx.status != .created) return error.RegistryManifestUploadFailed;
+}
+
+/// Lists referrers for `subject_digest` via `/v2/<name>/referrers/<digest>`,
+/// falling back to the Referrers Tag Schema when the registry returns 404.
+pub fn listReferrers(client: *registry.Client, subject_digest: Bytes, artifact_type: ?Bytes) ![]const image.Descriptor {
+    const arena = client.arena;
+    try Content.validate(subject_digest);
+    const origin = try client.cfg.url(arena);
+    var next_path: ?Bytes = if (artifact_type) |at| blk: {
+        const comp = std.Uri.Component{ .raw = at };
+        break :blk try arena.print("/v2/{s}/referrers/{s}?artifactType={f}", .{
+            client.ref.repository, subject_digest, std.fmt.alt(comp, .formatEscaped),
+        });
+    } else try arena.print("/v2/{s}/referrers/{s}", .{ client.ref.repository, subject_digest });
+
+    var all: std.ArrayList(image.Descriptor) = .empty;
+    var pages: u32 = 0;
+    var server_filtered = false;
+    var used_fallback = false;
+    while (next_path) |rel| : (pages += 1) {
+        if (pages >= 128) return error.TooManyReferrerPages;
+        const url = if (mem.startsWith(u8, rel, "http://") or mem.startsWith(u8, rel, "https://"))
+            rel
+        else if (mem.startsWith(u8, rel, "/"))
+            try arena.print("{s}{s}", .{ origin, rel })
+        else
+            return error.RegistryOriginMismatch;
+        const page = (try client.getJsonPage(url, image.max_json)) orelse {
+            if (pages == 0) {
+                used_fallback = true;
+                break;
+            }
+            return error.RegistryObjectNotFound;
+        };
+        if (page.content_type) |ct| {
+            if (!std.ascii.eqlIgnoreCase(ct, oci_index_mime)) return error.InvalidReferrersIndex;
+        }
+        if (hasFilterToken(page.oci_filters_applied, "artifactType")) server_filtered = true;
+        const idx_doc = std.json.parseFromSliceLeaky(image.Document, arena, page.data, .{ .ignore_unknown_fields = true }) catch return error.InvalidReferrersIndex;
+        const items = idx_doc.manifests orelse return error.InvalidReferrersIndex;
+        for (items) |item| {
+            if (all.items.len >= 4096) return error.TooManyReferrers;
+            try all.append(arena, item);
+        }
+        next_path = page.next_link;
+    }
+
+    if (used_fallback) {
+        const ref_tag = try registry.referrersTag(arena, subject_digest);
+        const fb = client.get(.manifests, ref_tag, null, image.max_json) catch |err| switch (err) {
+            error.RegistryObjectNotFound => return &.{},
+            else => return err,
+        };
+        const idx_doc = std.json.parseFromSliceLeaky(image.Document, arena, fb.data, .{ .ignore_unknown_fields = true }) catch return &.{};
+        if (!eq(idx_doc.mediaType orelse "", oci_index_mime)) return &.{};
+        const items = idx_doc.manifests orelse return &.{};
+        for (items) |item| {
+            if (all.items.len >= 4096) return error.TooManyReferrers;
+            try all.append(arena, item);
+        }
+    }
+
+    if (artifact_type) |want| {
+        if (!server_filtered or used_fallback) {
+            var filtered: std.ArrayList(image.Descriptor) = .empty;
+            for (all.items) |item| {
+                if (eq(item.artifactType orelse "", want)) try filtered.append(arena, item);
+            }
+            return filtered.items;
+        }
+    }
+    return all.items;
+}
+
+/// Removes a deleted manifest's descriptor from the Referrers Tag Schema index
+/// when the registry does not implement `/v2/<name>/referrers/<digest>`.
+pub fn removeReferrerFromTagFallback(client: *registry.Client, base: Bytes, subject_digest: Bytes, deleted_digest: Bytes) !void {
+    const arena = client.arena;
+    try Content.validate(subject_digest);
+    const probe_uri = try std.Uri.parse(try arena.print("{s}/referrers/{s}", .{ base, subject_digest }));
+    const probe = try client.request(.GET, probe_uri, null, "", false);
+    if (probe.status != .not_found) return;
+    const ref_tag = try registry.referrersTag(arena, subject_digest);
+    const fb = client.get(.manifests, ref_tag, null, image.max_json) catch |err| switch (err) {
+        error.RegistryObjectNotFound => return,
+        else => return err,
+    };
+    const idx_doc = std.json.parseFromSliceLeaky(image.Document, arena, fb.data, .{ .ignore_unknown_fields = true }) catch return;
+    const existing = idx_doc.manifests orelse return;
+    var kept: std.ArrayList(image.Descriptor) = .empty;
+    var removed = false;
+    for (existing) |e| {
+        if (eq(e.digest, deleted_digest)) {
+            removed = true;
+            continue;
+        }
+        try kept.append(arena, e);
+    }
+    if (!removed) return;
+    const payload = try std.json.Stringify.valueAlloc(arena, IndexDoc{ .mediaType = oci_index_mime, .manifests = kept.items }, .{ .emit_null_optional_fields = false });
+    const put_uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, ref_tag }));
+    _ = try client.request(.PUT, put_uri, .{ .data = payload }, oci_index_mime, false);
+}
+
 fn uploadManifestObjects(store: *image.Store, base: Bytes, item: Converted, selector: Bytes) !usize {
     const mdoc = try store.document(item.raw);
     var uploaded: usize = @intFromBool(try @import("distribution.zig").uploadBlob(store, base, mdoc.config.?));
     for (item.img.layers) |layer_desc| {
         uploaded += @intFromBool(try @import("distribution.zig").uploadBlob(store, base, layer_desc));
     }
-    const uri = try std.Uri.parse(try store.arena.print("{s}/manifests/{s}", .{ base, selector }));
-    const reply = try store.client.?.request(.PUT, uri, .{ .data = item.raw }, item.mime, false);
-    if (reply.status != .created) return error.RegistryManifestUploadFailed;
-    if (reply.digest) |d| if (!eq(item.img.manifest_digest, d)) return error.DigestMismatch;
+    try putManifestChecked(&store.client.?, base, selector, item.raw, item.mime, item.img.manifest_digest);
     return uploaded;
 }
 
@@ -330,10 +495,7 @@ pub fn pushAny(init: std.process.Init, store: *image.Store, top_digest: Bytes, d
         else
             try std.json.Stringify.valueAlloc(arena, IndexDoc{ .mediaType = index_mime, .manifests = out_entries }, .{ .emit_null_optional_fields = false });
         const expected_digest = Content.hash(index_payload);
-        const uri = try std.Uri.parse(try arena.print("{s}/manifests/{s}", .{ base, dest_ref.selector }));
-        const reply = try store.client.?.request(.PUT, uri, .{ .data = index_payload }, index_mime, false);
-        if (reply.status != .created) return error.RegistryManifestUploadFailed;
-        if (reply.digest) |d| if (!eq(&expected_digest, d)) return error.DigestMismatch;
+        try putManifestChecked(&store.client.?, base, dest_ref.selector, index_payload, index_mime, &expected_digest);
         const reused = total_blobs - uploaded;
         if (json) return files.json(init, .{ .digest = &expected_digest, .uploaded = uploaded, .reused = reused });
         return files.stdout(init, "{s} uploaded={d} reused={d}\n", .{ &expected_digest, uploaded, reused });
