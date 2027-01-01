@@ -111,10 +111,14 @@ the exit code, and `inspect` timestamps are Unix milliseconds.
 restart policy other than `no`, which returns `AutoRemoveWithRestart`).
 Without `--rm`, a container is ephemeral only when it is a foreground `run`
 with `--restart=no` that is either unnamed or uses `--rootfs`. All `create`
-definitions, detached runs (`-d`), named image runs and runs with a non-`no`
-`--restart` policy persist their definitions in
-`$XDG_DATA_HOME/zctr/containers/<id>` (along with OverlayFS `upper` and
-`work` directories for image-backed containers).
+definitions (including `create --rm`, which stores `auto_remove: true` on the
+definition, uses an ephemeral `tmpfs` writable layer instead of persistent
+`upper`/`work`, and deletes the definition on exit — see
+[Labels and `create --rm`](api.md#labels-and-create---rm)), detached runs
+(`-d`), named image runs and runs with a non-`no` `--restart` policy persist
+their definitions in `$XDG_DATA_HOME/zctr/containers/<id>` (along with
+OverlayFS `upper` and `work` directories for non-`--rm` image-backed
+containers).
 
 An intact persistent definition can start again if `$XDG_RUNTIME_DIR` is
 lost, though ephemeral runtime logs are not recoverable. Pre-`c96e563`
@@ -131,9 +135,9 @@ All engine state lives in private (`0700`/`0600`) per-user directories:
 | Directory | Default fallback | Contents |
 | --- | --- | --- |
 | `$XDG_CONFIG_HOME/zctr` | `$HOME/.config/zctr` | `config.json` defaults, per-registry `auth-<sha256>.json` and `registries.json` credentials, optional `policy.json` trust rules |
-| `$XDG_CACHE_HOME/zctr` | `$HOME/.cache/zctr` | SHA-256 blobs (`blobs/sha256`), tag/digest pointers (`names`, `refs`), unpacked DiffID trees (`layers/v1`), build cache (`build-v1`), container image leases (`leases`) |
+| `$XDG_CACHE_HOME/zctr` | `$HOME/.cache/zctr` | SHA-256 blobs (`blobs/sha256`), tag/digest pointers (`names`, `refs`), unpacked DiffID trees (`layers/v1`), build cache (`build-v1`), persistent BuildKit cache mounts (`build-mounts`, see [Builds](build.md)), container image leases (`leases`) |
 | `$XDG_DATA_HOME/zctr` | `$HOME/.local/share/zctr` | Persistent definitions and OverlayFS `upper`/`work` trees (`containers`), named/anonymous `volumes`, named `networks`, Compose project locks (`projects`), lifecycle history (`events.jsonl`, `events.1.jsonl`) |
-| `$XDG_RUNTIME_DIR/zctr` | `/tmp/zctr-runtime-<UID>` | Active OCI bundles, `crun` state, attach sockets, rotated detached logs, and per-container `health.lock` / `links.lock` (`containers`), peer datagram sockets and slot leases (`links`), stateless `copy`/`sync` staging (`copy-<nonce>`) |
+| `$XDG_RUNTIME_DIR/zctr` | `/tmp/zctr-runtime-<UID>` | Active OCI bundles, `crun` state, attach sockets, rotated detached logs, and per-container `health.lock` / `links.lock` (`containers`), peer datagram sockets and slot leases (`links`), Compose config/secret staging (`compose-resources`), stateless `copy`/`sync` staging (`copy-<nonce>`), optional API socket (`docker.sock`; API working scratch lives in sibling `$XDG_RUNTIME_DIR/zctr-api-work`, see [Engine API](api.md)) |
 
 Every directory is checked for caller UID ownership and restricted permissions
 (`UnsafeRuntimeDirectory`). On shared hosts where `XDG_RUNTIME_DIR` is unset,
@@ -172,10 +176,16 @@ scopes:
 ### Writable image runs
 
 Each image container mounts a private [OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
-tree inside its own user and mount namespaces with `MS_PRIVATE` propagation.
+tree inside its own user and mount namespaces with `MS_PRIVATE` propagation
+(non-`--privileged` containers stay `rootfsPropagation: "private"`, while
+`--privileged` sets `rootfsPropagation: "shared"`).
 Shared `layers/v1/<DiffID>/rootfs` directories are bound read-only; persistent
 containers place `upper` and `work` under `$XDG_DATA_HOME/zctr/containers/<id>`,
 while `--rm` and ephemeral runs use `tmpfs`.
+
+At startup, `zctr` calls `close_range(3, -1, CLOEXEC)` so inherited file
+descriptors never leak across subprocess boundaries; internal helpers opt
+specific descriptors back in explicitly before exec.
 
 `zctr` ships as one binary. For detached runs, it re-execs `/proc/self/exe`
 as a Linux child subreaper (`zctr-watch`) and starts the workload via embedded
@@ -203,9 +213,10 @@ zctr rm -f web
 
 Repeat `-p` or `--publish [ADDRESS:][HOST_PORT:]CONTAINER_PORT[/tcp|udp]` up
 to 128 mappings (`TooManyPorts`). `ADDRESS` defaults to `127.0.0.1`; omitting
-`HOST_PORT` (such as `127.0.0.1::80`, `:80`, or `127.0.0.1:80/tcp` /
-`[::1]:80/udp` with case-insensitive protocol) or setting `0` selects an
-ephemeral host port reported by `zctr port`. Specify a non-loopback address
+`HOST_PORT` (such as `127.0.0.1::80`, `:80`, or the two-part
+`ADDRESS:CONTAINER_PORT` form `127.0.0.1:80/tcp` / `[::1]:80/udp` with
+case-insensitive protocol) or setting `0` selects an ephemeral host port
+reported by `zctr port`. Specify a non-loopback address
 only when external access is intended. Pass `--add-host HOST:IP` (repeatable,
 supporting IPv4/IPv6 literals or `host-gateway`; ignored on `--rootfs` runs) or
 `--host-gateway` to add `/etc/hosts` entries and opt into `pasta` host-gateway
@@ -235,7 +246,9 @@ the volume with mapped ownership unless `volume-nocopy` or `:nocopy` is set.
 
 A bind source must be an existing file or directory (an absolute path or `./`
 prefix in `-v`), and cannot target or enclose any `zctr` config, cache, data
-or runtime directory (`EngineStorageBindForbidden`). Use `--userns=keep-id`
+or runtime directory (`EngineStorageBindForbidden`; see
+[Container filesystems](filesystems.md) for how `zctr cp` handles host
+sources). Use `--userns=keep-id`
 when the workload must read or write bind-mounted files as the caller's numeric
 UID/GID, and `:ro` or `readonly` for read-only mounts. Destinations must be
 absolute, symlink-free, non-overlapping and distinct from reserved paths
@@ -270,7 +283,8 @@ embedded `libcrun`. `--memory`
 represents memory plus swap, requires `--memory`, disables swap when equal to
 `--memory`, and accepts `-1` for unlimited swap. `--cpu-shares` (`2..262144`)
 sets relative weight, and `--cpuset-cpus` / `--cpuset-mems` canonicalize CPU
-and NUMA lists and require an exact match with `cpuset.*.effective`.
+and Non-Uniform Memory Access (NUMA) lists and require an exact match with
+`cpuset.*.effective`.
 
 `systemd` delegates `cpu memory pids` to user sessions by default; delegating
 `cpuset` requires `Delegate=cpu cpuset io memory pids` on `user@.service` (see
@@ -310,8 +324,16 @@ mount, kernel module, keyring, tracing, BPF, `unshare`, `setns` and
 `userfaultfd` syscalls unless explicitly relaxed by `--security-opt` or
 `--privileged`. Because seccomp uses a denylist and container UID `0` maps to
 the host caller, run trusted images and avoid exposing sensitive host paths.
+`libcrun`'s ELF constructor `ensure_cloned_binary()` is disabled at compile
+time in `build.zig` so non-container commands keep their real `/proc/self/exe`
+(for `generate systemd` and `zctr-watch`). Instead, CVE-2019-5736 self-cloning
+runs explicitly via `libcrun.ensureCloned()` in `__runtime`, `__exec` and
+`__oci create` before executing container code.
+
 For signature verification with `policy.json`, see
-[Image distribution](images.md#signing-and-policyjson).
+[Image distribution](images.md#signing-and-policyjson) (`policy.json` is
+skipped on cached `--pull=missing` hits, `load` and `import`; use
+`--pull=always` to re-verify against the registry).
 
 Additional runtime flags on `run` and `create` (`--privileged` is also
 accepted on `exec`):
@@ -332,7 +354,7 @@ accepted on `exec`):
   `UnsupportedDevice` (exit `125`) on `:r`, `:rm`, `:w`, `:m`, duplicates or
   unknown characters, because Linux `may_open()` ignores `MS_RDONLY` on
   character device nodes (`S_ISCHR`) and unprivileged user namespaces cannot
-  load cgroup v2 eBPF device filters.
+  load cgroup v2 extended Berkeley Packet Filter (eBPF) device filters.
 - `--init=false`: accepted as a compatibility no-op (`--init` and
   `--init=true` fail with exit status `125`). `zctr-watch` runs outside the
   container PID namespace and does **not** inject an in-container PID 1 init
@@ -352,7 +374,7 @@ Docker-in-Docker (`DinD`) and Kubernetes-in-Docker (`kind`) rely on
 Within the private user namespace, `--privileged` changes these defaults:
 
 - **Capabilities & seccomp:** all 41 Linux capabilities (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`), `noNewPrivileges: false`, and `linux.seccomp` omitted.
-- **Paths & propagation:** `maskedPaths` and `readonlyPaths` cleared; `rootfsPropagation: "rshared"` (recursive shared mount propagation needed for `mount --make-rshared /` inside `dockerd`/`systemd`).
+- **Paths & propagation:** `maskedPaths` and `readonlyPaths` cleared; `rootfsPropagation: "shared"` (shared root mount propagation; workloads like `dockerd`/`systemd` can call `mount --make-rshared /` inside the namespace).
 - **Mounts:** `/proc` read-write, `/sys` (`sysfs`, read-only), `/sys/fs/cgroup` (`cgroup2`, read-write), `--cgroupns=private` by default, and host `/dev/fuse` and `/dev/net/tun` bind-mounted when present.
 - **Private `/etc/*` files:** bundle-generated `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` mount read-write unless `--read-only` is set (explicit bind mounts on `/etc/hostname` are preserved). Under `--privileged --network=host`, `zctr` copies host `/etc/resolv.conf` into the private bundle directory instead of bind-mounting the host file read-write.
 - **Console persistence:** detached `--tty` runs keep the PTY slave open in `zctr-watch` until PID 1 exits so `systemd` containers can close and reopen `/dev/console` without losing logs.
@@ -370,8 +392,7 @@ Host prerequisites for nested engines and `kind`:
   Linux 7.1.5); other `kube-proxy` modes or restricted kernels are untested.
 - On Ubuntu 24.04+ with `kernel.apparmor_restrict_unprivileged_userns=1`,
   install the `.deb` package at `/usr/bin/zctr` so `/etc/apparmor.d/zctr`
-  grants `userns` (ensure no shadowing `~/.local/bin/zctr` precedes it on
-  `PATH`).
+  grants `userns` (see [Ubuntu AppArmor setup](install.md#ubuntu-apparmor-user-namespaces)).
 
 ```sh
 # zctr-in-zctr (mount the static binary; --network=none cannot pull inside)
@@ -405,21 +426,18 @@ PATH="$HOME/.local/share/zctr-kind-bin:$PATH" \
   kind create cluster --name zctr-kind --wait 180s
 ```
 
-On Ubuntu 24.04 hosts shipping `passt 0.0~git20240220`, an upstream bug emits a
-spurious zero-flags (`0x00`) TCP packet after `PSH+ACK`, causing `nf_conntrack`
-to reset forwarded `docker0` → `pasta` TCP connections from nested containers
-(while `dockerd` itself and `--network=host` remain unaffected). Upgrade
-`passt` or run
-`iptables -t raw -A PREROUTING -p tcp --tcp-flags ALL NONE -j DROP` inside the
-DinD container; see [Troubleshooting](troubleshooting.md#network-and-resources).
+On Ubuntu 24.04 hosts shipping `passt 0.0~git20240220`, an upstream bug breaks
+forwarded `docker0` → `pasta` TCP connections from nested containers (while
+`dockerd` itself and `--network=host` remain unaffected). See the workaround in
+[Troubleshooting](troubleshooting.md#network-and-resources).
 
 ### Known limits (DinD and `kind`)
 
 - **Multi-node `kind` (`worker` + `haproxy`):** untested end-to-end. The
   named-network TUN switch drops packets outside `10.231.<prefix>.0/24` and
   `fd7a:6374:7200:<prefix>::/64`, so unencapsulated cross-node Pod routing
-  (`kindnet`) requires an encapsulating CNI (VXLAN/Geneve) or routed-subnet
-  support.
+  (`kindnet`) requires an encapsulating Container Network Interface (CNI)
+  plugin (VXLAN/Geneve overlay) or routed-subnet support.
 - **Mount suffixes (`extraMounts`):** `-v` / `--mount` accepts `ro`, `rw` and
   `nocopy` (`volume-nocopy`); propagation (`:rshared`, `:rslave`, `:rprivate`)
   and SELinux relabel (`:z`, `:Z`) suffixes are unsupported.
@@ -452,5 +470,7 @@ DinD container; see [Troubleshooting](troubleshooting.md#network-and-resources).
 - **Test suites**: Offline unit and integration suites (`mise run test`),
   live Alpine (`mise run test-alpine`), service workloads
   (`mise run test-workloads`), DinD (`mise run test-dind`), `kind`
-  (`mise run test-kind`) and Buildah/Skopeo parity gates are documented
-  in the [Release checklist](release.md).
+  (`mise run test-kind`), separate OCI conformance (`mise run test-oci`,
+  running `tests/oci_conformance.py` against `opencontainers/runtime-tools`
+  and `zctr __oci`; not full OCI runtime certification), and Buildah/Skopeo
+  parity gates are documented in the [Release checklist](release.md).

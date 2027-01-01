@@ -39,14 +39,15 @@ zctr rm demo
   writes the private changes as a new OCI or Docker v2 schema 2 layer (or
   a single flattened layer with `--squash`), applying any metadata set
   through `zctr builder config` and enforcing the standard
-  [image layer ceilings](images.md#local-catalog-and-garbage-collection)
-  (`2 GiB` stored / `4 GiB` uncompressed). `--rm` removes the stopped
+  [image layer ceilings](images.md#local-catalog-and-garbage-collection).
+  `--rm` removes the stopped
   container after publication. The default tag is `local/snapshot:<short-id>`.
   Runtime environment overrides and mounted volumes are excluded. Files
   written by applications can contain secrets; inspect changes before
   distributing a snapshot.
-- `export [-o|--output FILE] CONTAINER` flattens the merged tree (up to
-  `4 GiB`, `ContentTooLarge`) into a tar stream without image configuration.
+- `export [-o|--output FILE] CONTAINER` flattens the merged tree (command
+  limit: `4 GiB`, `ContentTooLarge`) into a tar stream without image
+  configuration.
   Omitting `-o` (or passing `-o -`) writes to stdout and refuses a terminal
   (`RefuseBinaryTerminal`). `save` preserves the image and its layers.
   Snapshots preserve `user.*` extended attributes (except `user.overlay.*`)

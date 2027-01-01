@@ -21,7 +21,9 @@ extern fn libcrun_context_new(
 ) ?*Context;
 extern fn libcrun_context_free(ctx: *Context) void;
 extern fn libcrun_context_set_bundle(ctx: *Context, value: [*:0]const u8) void;
+extern fn libcrun_context_set_console_socket(ctx: *Context, value: [*:0]const u8) void;
 extern fn libcrun_context_set_pid_file(ctx: *Context, value: [*:0]const u8) void;
+extern fn libcrun_context_set_listen_fds(ctx: *Context, listen_fds: c_int) void;
 extern fn libcrun_context_set_detach(ctx: *Context, value: bool) void;
 extern fn libcrun_context_set_force_no_cgroup(ctx: *Context, value: bool) void;
 extern fn libcrun_context_init_logging(
@@ -36,6 +38,29 @@ extern fn libcrun_container_run(
     ctx: *Context,
     container: *Container,
     options: c_uint,
+    err: *?*CrunError,
+) c_int;
+extern fn libcrun_container_create(
+    ctx: *Context,
+    container: *Container,
+    options: c_uint,
+    err: *?*CrunError,
+) c_int;
+extern fn libcrun_container_start(
+    ctx: *Context,
+    id: [*:0]const u8,
+    err: *?*CrunError,
+) c_int;
+extern fn libcrun_container_kill(
+    ctx: *Context,
+    id: [*:0]const u8,
+    signal: [*:0]const u8,
+    err: *?*CrunError,
+) c_int;
+extern fn libcrun_container_delete(
+    ctx: *Context,
+    id: [*:0]const u8,
+    force: bool,
     err: *?*CrunError,
 ) c_int;
 extern fn libcrun_container_state_json(
@@ -215,4 +240,120 @@ pub fn execJson(arena: mem.Allocator, opts: ExecOptions) !u8 {
         return error.ContainerExecFailed;
     }
     return exitCode(rc);
+}
+
+fn newRootContext(
+    arena: mem.Allocator,
+    id: Bytes,
+    state_root: Bytes,
+    cgroupfs: bool,
+    err_out: *?*CrunError,
+) !*Context {
+    std.debug.assert(id.len > 0);
+    std.debug.assert(std.fs.path.isAbsolute(state_root));
+    const id_z = try dupeZ(arena, id);
+    const root_z = try dupeZ(arena, state_root);
+    const ctx = libcrun_context_new(id_z.ptr, root_z.ptr, err_out) orelse return error.RuntimeContextFailed;
+    libcrun_context_set_force_no_cgroup(ctx, !cgroupfs);
+    return ctx;
+}
+
+pub const CreateOptions = struct {
+    id: Bytes,
+    state_root: Bytes,
+    bundle_path: Bytes,
+    pid_file: ?Bytes = null,
+    console_socket: ?Bytes = null,
+    listen_fds: c_int = 0,
+    cgroupfs: bool = false,
+};
+
+pub fn create(arena: mem.Allocator, opts: CreateOptions) !void {
+    var err: ?*CrunError = null;
+    defer releaseOnly(&err);
+    const ctx = try newRootContext(arena, opts.id, opts.state_root, opts.cgroupfs, &err);
+    defer libcrun_context_free(ctx);
+
+    const bundle_z = try dupeZ(arena, opts.bundle_path);
+    libcrun_context_set_bundle(ctx, bundle_z.ptr);
+    if (opts.pid_file) |pf| {
+        const pf_z = try dupeZ(arena, pf);
+        libcrun_context_set_pid_file(ctx, pf_z.ptr);
+    }
+    if (opts.console_socket) |cs| {
+        const cs_z = try dupeZ(arena, cs);
+        libcrun_context_set_console_socket(ctx, cs_z.ptr);
+    }
+    if (opts.listen_fds > 0) libcrun_context_set_listen_fds(ctx, opts.listen_fds);
+
+    const cfg_raw = try std.fs.path.join(arena, &.{ opts.bundle_path, "config.json" });
+    const cfg_z = try dupeZ(arena, cfg_raw);
+    const container = libcrun_container_load_from_file(cfg_z.ptr, &err) orelse {
+        reportAndRelease(&err);
+        return error.ContainerCreateFailed;
+    };
+    defer libcrun_container_free(container);
+
+    if (libcrun_container_create(ctx, container, 0, &err) < 0) {
+        reportAndRelease(&err);
+        return error.ContainerCreateFailed;
+    }
+}
+
+pub fn start(arena: mem.Allocator, state_root: Bytes, id: Bytes, cgroupfs: bool) !void {
+    var err: ?*CrunError = null;
+    defer releaseOnly(&err);
+    const ctx = try newRootContext(arena, id, state_root, cgroupfs, &err);
+    defer libcrun_context_free(ctx);
+    const id_z = try dupeZ(arena, id);
+    if (libcrun_container_start(ctx, id_z.ptr, &err) < 0) {
+        reportAndRelease(&err);
+        return error.ContainerStartFailed;
+    }
+}
+
+pub fn stateJsonRoot(arena: mem.Allocator, state_root: Bytes, id: Bytes) !?Bytes {
+    var err: ?*CrunError = null;
+    defer releaseOnly(&err);
+    const ctx = newRootContext(arena, id, state_root, false, &err) catch return error.ContainerStateUnavailable;
+    defer libcrun_context_free(ctx);
+
+    const id_z = try dupeZ(arena, id);
+    var out: ?[*:0]u8 = null;
+    const rc = libcrun_container_state_json(ctx, id_z.ptr, &out, &err);
+    if (rc < 0) {
+        if (err) |e| {
+            if (libcrun_error_get_status(e) == @backingInt(std.os.linux.E.NOENT)) return null;
+        }
+        reportAndRelease(&err);
+        return error.ContainerStateUnavailable;
+    }
+    const ptr = out orelse return error.ContainerStateUnavailable;
+    defer free(ptr);
+    return try arena.dupe(u8, mem.span(ptr));
+}
+
+pub fn kill(arena: mem.Allocator, state_root: Bytes, id: Bytes, signal: Bytes) !void {
+    var err: ?*CrunError = null;
+    defer releaseOnly(&err);
+    const ctx = try newRootContext(arena, id, state_root, false, &err);
+    defer libcrun_context_free(ctx);
+    const id_z = try dupeZ(arena, id);
+    const sig_z = try dupeZ(arena, signal);
+    if (libcrun_container_kill(ctx, id_z.ptr, sig_z.ptr, &err) < 0) {
+        reportAndRelease(&err);
+        return error.ContainerKillFailed;
+    }
+}
+
+pub fn delete(arena: mem.Allocator, state_root: Bytes, id: Bytes, force: bool) !void {
+    var err: ?*CrunError = null;
+    defer releaseOnly(&err);
+    const ctx = try newRootContext(arena, id, state_root, false, &err);
+    defer libcrun_context_free(ctx);
+    const id_z = try dupeZ(arena, id);
+    if (libcrun_container_delete(ctx, id_z.ptr, force, &err) < 0) {
+        reportAndRelease(&err);
+        return error.ContainerDeleteFailed;
+    }
 }

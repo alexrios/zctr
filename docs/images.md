@@ -32,7 +32,7 @@ keys (`reference`, `digest`, `manifest_digest`, `config_digest`, `platform`,
 remote inspection (`--remote` or `docker://IMAGE`) replaces `created` with
 `Created` and adds Skopeo-compatible capitalized fields (`Name`, `Digest`,
 `Architecture`, `Os`, `Labels`). Passing `-f`/`--format` (cannot be combined
-with `--platform`) or invoking via the `docker` shim emits Docker-shaped array
+with `--remote`, `--raw`, `--config` or `--platform`) or invoking via the `docker` shim emits Docker-shaped array
 output (`Id`, `RepoTags`, `RepoDigests`). Both modes redact `config.Env` values to key names
 in `environment_keys`. Passing `image inspect --config` prints the raw OCI
 or Docker configuration JSON blob unredacted, **including full `Env` values**.
@@ -53,7 +53,7 @@ zctr gc
 Local image storage lives in `$XDG_CACHE_HOME/zctr` (or `$HOME/.cache/zctr`
 when `XDG_CACHE_HOME` is unset).
 
-- `images [-q|--json] [--filter name=PAT|digest=PAT] [--sort name|digest|layers|size]`
+- `images [-q|--json|--format=json] [--filter name=PAT|digest=PAT] [--sort name|digest|layers|size]`
   (alias `image ls`) lists each cached reference with its full digest, layer
   count and compressed layer bytes. Shared layers are counted in each row;
   use `gc --dry-run` to measure reclaimable bytes.
@@ -107,8 +107,9 @@ Per-image and archive limits enforced during pull, build, load and import:
   tar file in `blobs/sha256` per concurrent compressed-layer writer.
 - At most **4 GiB** of uncompressed tar data and **500,000** tar entries per
   layer (`ContentTooLarge` / `TooManyEntries`).
-- At most **4 GiB** and **4,096** outer tar entries when reading `load` or
-  `import` archives (`ExpectedTarFile` / `ContentTooLarge` / `TooManyEntries`).
+- At most **4 GiB** and **4,096** outer tar entries when reading `load`,
+  `import`, `oci-archive:` or `docker-archive:` archives
+  (`ExpectedTarFile` / `ContentTooLarge` / `TooManyEntries`).
 
 ## Authentication
 
@@ -296,27 +297,27 @@ requires a tag reference and rejects `@sha256:` digests with `TagRequired`):
 1. **ECDSA P-256 key pairs:** `zctr image sign -k|--key KEY [docker://]IMAGE`
    and `zctr image verify -k|--key PUB [docker://]IMAGE` use standard
    SubjectPublicKeyInfo (SPKI) PEM (`-----BEGIN PUBLIC KEY-----`) and
-   interoperate directly with `Skopeo 1.13.3` (`sigstoreSigned` `keyPath` or
+   interoperate directly with Skopeo 1.13.3 (`sigstoreSigned` `keyPath` or
    base64 `keyData`). Multi-platform indexes sign each member manifest as well
-   as the top-level index so both `Skopeo` and `zctr` verify multi-architecture
+   as the top-level index so both Skopeo and `zctr` verify multi-architecture
    copies.
 2. **Keyless OpenID Connect (OIDC) / Fulcio X.509 certificates (and static
    X.509 cert signing):**
    `zctr image sign [--fulcio-url URL] [--oidc-token-file FILE | --oidc-token TOKEN] [docker://]IMAGE`
-   (reads `SIGSTORE_ID_TOKEN` when token flags are omitted; prefer
-   `--oidc-token-file` or `SIGSTORE_ID_TOKEN` to avoid exposing tokens in
-   process arguments; `--fulcio-url` defaults to
-   `https://fulcio.sigstore.dev`) generates an ephemeral in-memory ECDSA P-256
-   key pair (never written to disk, zeroed in memory on exit), proves
-   possession over the JSON Web Token (JWT) `sub` or `email` claim to Fulcio
-   (`POST /api/v2/signingCert`), and attaches `dev.sigstore.cosign/certificate`
+   uses an ephemeral in-memory ECDSA P-256 key pair (never written to disk and
+   zeroed on exit). When token flags are omitted, it reads
+   `SIGSTORE_ID_TOKEN`; prefer `--oidc-token-file` or `SIGSTORE_ID_TOKEN` to
+   avoid exposing tokens in process arguments. It proves possession over the
+   JSON Web Token (JWT) `sub` or `email` claim to Fulcio
+   (`--fulcio-url`, default `https://fulcio.sigstore.dev`, via
+   `POST /api/v2/signingCert`) and attaches `dev.sigstore.cosign/certificate`
    and `dev.sigstore.cosign/chain` annotations on the `.sig` attachment layer.
    To sign with an existing key and X.509 certificate without calling Fulcio,
    pass `--key KEY --cert FILE [--cert-chain FILE]`. Verify with
-   `zctr image verify (--cert-identity ID | --cert-identity-prefix PREFIX) --cert-oidc-issuer URL [--ca-roots FILE] [--cert FILE [--cert-chain FILE]] [docker://]IMAGE`
-   (when `--cert` supplies a detached certificate, identity and issuer flags
-   are optional; omitting `--ca-roots` loads the system CA bundle at
-   `/etc/ssl/certs/ca-certificates.crt` or `/etc/pki/tls/certs/ca-bundle.crt`).
+   `zctr image verify (--cert-identity ID | --cert-identity-prefix PREFIX) --cert-oidc-issuer URL [--ca-roots FILE] [--cert FILE [--cert-chain FILE]] [docker://]IMAGE`.
+   When `--cert` supplies a detached certificate, identity and issuer flags are
+   optional; omitting `--ca-roots` loads the system CA bundle at
+   `/etc/ssl/certs/ca-certificates.crt` or `/etc/pki/tls/certs/ca-bundle.crt`.
    Verification checks the X.509 chain and validity window, Subject Alternative
    Name (SAN, OID `2.5.29.17`) URI/email, and Fulcio OIDC Issuer extensions
    (v1 OID `1.3.6.1.4.1.57264.1.1` raw or v2 OID `1.3.6.1.4.1.57264.1.8` UTF-8
@@ -344,16 +345,19 @@ Trust policy rules follow
 `insecureAcceptAnything`, `reject`, `sigstoreSigned` and `signedBy` with
 `signedIdentity` types `matchRepoDigestOrExact`, `matchExact`,
 `matchRepository`, `exactReference` and `exactRepository`).
-Policy is loaded from `--policy FILE` (on `pull`, `copy` and `sync`) or, when
-present, from `$XDG_CONFIG_HOME/zctr/policy.json` (`$HOME/.config/zctr/policy.json`
-when `XDG_CONFIG_HOME` is unset):
+Policy is loaded from `--policy FILE` (accepted on `pull`, `copy` and `sync`
+only; `run`, `build` and `compose` read only
+`$XDG_CONFIG_HOME/zctr/policy.json`) or, when present, from
+`$XDG_CONFIG_HOME/zctr/policy.json` (`$HOME/.config/zctr/policy.json` when
+`XDG_CONFIG_HOME` is unset):
 
 - **Evaluated before network layer downloads** on uncached or forced
   (`--pull=always` / `--pull`) registry resolutions across `pull`, `run`,
   `create`, `from`, `build`, `builder copy --from`, `compose pull`,
-  `compose build` and `compose up`, and across all six transports on `copy`
-  and `sync` (`sigstoreSigned` and `signedBy` both require `docker://` and
-  reject non-registry sources with `PolicyRejectedImage`).
+  `compose build` and `compose up`, across all six transports on `copy`, and
+  across `docker`, `oci` and `dir` on `sync` (`sigstoreSigned` and `signedBy`
+  both require `docker://` and reject non-registry sources with
+  `PolicyRejectedImage`).
 - **Not evaluated on local cache hits or archive loads:** when an image is
   already complete in `$XDG_CACHE_HOME/zctr` under the default `--pull=missing`
   policy, or when ingesting local archives via `zctr load` and `zctr import`,

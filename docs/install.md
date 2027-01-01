@@ -15,11 +15,10 @@ with disposable data before relying on the engine for a service.
 | Resource limits, pause and stats | A delegated cgroup v2 subtree with the requested controllers. |
 | Compose | Built in (`libyaml` is statically linked into `zctr`). See [supported fields](compose.md#supported-fields). |
 
-The developer workstation used Linux 7.1.5, ext4 and passt
-20240220; `build.zig` compiles pinned `libcrun` 1.32 (`libocispec`, `BLAKE3`),
-`json-c` 0.19, `libcap` 2.78, `libseccomp` 2.6.2, `libarchive` 3.8.12,
-`libyaml` 0.2.7, `zlib` 1.4 and `zstd` 1.6.0 into the static `musl` binary
-(see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). An older kernel or
+The developer workstation used Linux 7.1.5, ext4 and `passt 20240220`.
+`build.zig` statically compiles the pinned C dependencies into the `musl`
+binary (exact versions and licenses in
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). An older kernel or
 different distribution may lack specific features. The `zctr` binary does not
 change host policy; the `.deb` package installs `/etc/apparmor.d/zctr`. `zctr`
 ships as a single executable; internal helpers such as the
@@ -30,8 +29,8 @@ detached subreaper (`zctr-watch`) and health monitor (`zctr-health`) re-exec
 
 ### Debian and Ubuntu (`.deb`)
 
-Native `.deb` packages are published starting with `v0.8.0` (replace `0.8.0`
-with a newer release tag when available). Download
+Native `.deb` packages are published starting with `v0.8.0` (adjust `VERSION`
+below for newer releases). Download
 `zctr_<version>_linux_<amd64|arm64>.deb` and `checksums.txt` from
 [GitHub Releases](https://github.com/alexrios/zctr/releases), verify the
 SHA-256 checksum and install with `apt`:
@@ -52,7 +51,8 @@ and `flags=(unconfined)` — it grants `userns` without sandboxing `zctr`
 itself; container isolation still relies on namespaces, seccomp and
 `NoNewPrivs`). Using `apt install ./zctr_...deb` pulls recommended packages
 (`passt`, `uidmap` and `ca-certificates`); `dpkg -i` skips `Recommends`. It
-also suggests `gnupg`.
+also suggests `gnupg`. CI does not test `apt install` dependency resolution or
+`pasta` enforce-mode signaling under the `.deb` profile.
 
 On hosts with `/etc/apparmor.d/abi/4.0` (such as Ubuntu 24.04+ and Debian
 13+), `postinst` creates `/etc/apparmor.d/local/zctr` and runs
@@ -69,8 +69,6 @@ release, see the [`local/pasta` note](#ubuntu-apparmor-user-namespaces) below
 while retaining `/etc/apparmor.d/zctr`. `sudo dpkg --purge zctr` removes the
 package, `/etc/apparmor.d/zctr`, `/etc/apparmor.d/local/zctr` (including any
 local overrides placed there), disable symlinks and AppArmor cache files.
-Note that CI does not test `apt install` dependency resolution or `pasta`
-enforce-mode signaling under the `.deb` profile.
 
 ### Homebrew (Linux x86_64 and aarch64)
 
@@ -179,7 +177,7 @@ systemd-run --user --scope -q -p Delegate=yes true
 ## Build from source
 
 Install [mise](https://mise.jdx.dev/getting-started.html) for the user
-account. The repository pins Zig in mise.toml. Review the file before
+account. The repository pins Zig in `mise.toml`. Review the file before
 trusting it in a new checkout.
 
 ```sh

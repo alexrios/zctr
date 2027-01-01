@@ -1,5 +1,10 @@
 # Local performance measurements
 
+> **Historical note:** The `0097659` and `92f2394` sections below measured
+> builds using external `crun 1.14.1` and `libarchive 3.7.2`, and the
+> `0.2.0-dev`–`0.6.0-dev` parity sections predate `v0.9.x` static bundling
+> (`libcrun 1.32`).
+
 These are CLI wall times on one developer workstation. Each sample includes
 process creation, the operation, output collection and normal command exit.
 The [individual observations](performance.json) include outliers. Use the
@@ -23,8 +28,8 @@ Compressed layers still need a seekable temporary tar for whiteout handling.
 ## Results
 
 Milliseconds on x86_64. Both builds used Zig 0.17.1 ReleaseSafe, native CPU.
-Before is commit `0097659`. The source tree hash of the measured revision is
-in the JSON. Each column pools three runs. P95 uses the nearest rank.
+Before is commit [0097659](https://github.com/alexrios/zctr/commit/0097659). The source tree hash of the measured revision is
+in the JSON. Each column pools three runs. p95 (95th percentile) uses the nearest rank.
 Small samples and changes in CPU frequency make the tails particularly noisy.
 
 | Operation | Samples per version | Before median | After median | After p95 |
@@ -63,8 +68,8 @@ launches to `crun run --detach` and dropping startup text pages; see
 [Follow-up on detached supervisor memory](#follow-up-on-detached-supervisor-memory)
 below, where `crun` exits after startup and `zctr-watch` drops to `1,210 KiB`
 PSS). Median of three snapshots with a sleeping BusyBox, in KiB from
-`/proc/PID/smaps_rollup` (or `status` for RSS when restricted). RSS includes
-shared mappings; PSS charges each process a proportional share. These are
+`/proc/PID/smaps_rollup` (or `status` for RSS, Resident Set Size, when restricted). RSS includes
+shared mappings; PSS (Proportional Set Size) charges each process a proportional share. These are
 snapshots of one container, not incremental or peak costs.
 
 | Process | Network none RSS / PSS | Pasta RSS / PSS |
@@ -143,10 +148,15 @@ linked `libcrun 1.32`) and drop clean executable pages after startup with
 leaving one `zctr-watch` supervisor per detached container (`1,210 KiB`
 PSS alongside `1,496 KiB` BusyBox PSS with `--network=none` in a fresh
 `tests/benchmark.py` sample). In separate sequential Alpine ramps on the
-same workstation, total PSS fell from `49.91` to `19.34 MiB` across 50
-idle containers and from `2.835` to `1.991 MiB` for a single idle
-container after dropping startup text pages and skipping unnamed scan
-lookups on `create`.
+same workstation:
+
+- Across 50 idle containers, total PSS fell from `49.91` to `19.34 MiB`
+  (`d6ce832` -> `zctr`; see
+  [supervisor comparison](../benchmarks/supervisor/README.md)).
+- For a single idle container after dropping startup text pages and skipping
+  unnamed scan lookups on `create`, total PSS fell from `2.835` to `1.991 MiB`
+  (`34fb36a` -> `new`; see
+  [startup and idle memory](../benchmarks/startup/README.md)).
 
 ## On-demand Docker API vs Docker 29.8.1
 

@@ -11,14 +11,14 @@ the image, root filesystem or exec target. Later arguments, including
 | Task | Commands |
 | --- | --- |
 | [Start and manage workloads](usage.md) | `run`, `create`, `start`, `exec`, `attach`, `ps`, `inspect`, `rename`, `stop`, `restart`, `wait`, `pause`, `unpause`, `kill`, `rm` |
-| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `system info`, `system df`, `system prune`, `context inspect`, `generate systemd`, `version` (`--version`) |
+| [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `info` (alias for `system info`), `system info`, `system df`, `system prune`, `context inspect`, `generate systemd`, `version` (`--version`) |
 | [Engine API](api.md) | `api serve`, `generate systemd-socket` |
 | [Docker CLI shim](#docker-cli-shim) | `generate docker-shim`, `docker` / `podman` / `nerdctl` (via `argv[0]` or `zctr <flavor>`) |
 | [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
 | [Connect containers](networks.md) | `port`, `network create`, `network ls`, `network inspect`, `network connect`, `network disconnect`, `network rm`, `network prune` |
-| [Build](build.md) | `build`, `from`, `builder from`, `builder copy`, `builder add`, `builder run`, `builder config`, `builder ls`, `builder du`, `builder prune` |
+| [Build](build.md) | `build`, `commit`, `from`, `builder from`, `builder copy`, `builder add`, `builder run`, `builder config`, `builder ls`, `builder du`, `builder prune` |
 | [Compose](compose.md) | `compose config`, `compose pull`, `compose build`, `compose up`, `compose ps`, `compose logs`, `compose exec`, `compose stop`, `compose start`, `compose restart`, `compose watch`, `compose down` |
 | [Configure and complete CLI](#defaults) | `config path`, `config show`, `completion`, `help` |
 
@@ -121,14 +121,14 @@ with `-` to reverse it.
 | `ps` | `id`, `name`, `image`, `label`, `status` | `id`, `name`, `image`, `status`, `created` |
 | `images` | `name`, `digest` | `name`, `digest`, `size`, `layers` |
 | `volume ls` | `name`, `dangling=true` or `false` | `name`, `references` |
-| `network ls` | `name` (`^`/`$` anchors), `driver=bridge\|zctr` | — |
+| `network ls` | `name` (`^`/`$` anchors), `driver=bridge\|zctr`, `label=KEY[=VALUE]` | — |
 
 `ps` shows active containers unless `-a` (`--all`) or a `status` filter is
 present. In the human-readable table, a manual `stop` is grouped under
 `exited` only when no `--filter` is passed; passing any `--filter` or
 `--json` distinguishes `created`, `starting`, `running`, `paused`,
 `restarting`, `stopped` and `exited`. On `ps`, `-f` is **only** `--filter` (use
-`--format` for formatting). On `network ls`, `-f name=PAT` or `-f driver=DRV`
+`--format` for formatting). On `network ls`, `-f name=PAT`, `-f driver=DRV` or `-f label=KEY[=VALUE]`
 selects `--filter`, while `--format` or `-f` with a template/format selects
 output formatting.
 
@@ -143,32 +143,38 @@ formatting; `json` writes the final engine error as a JSON object on the last
 line of stderr while earlier progress, runtime messages and application stderr
 remain text. `version --json` includes the architecture, compiler version and
 build mode; `version --short` prints `zctr version <version>`. `version` also
-accepts `-f`/`--format` with `json`, `{{json .}}` or Go templates (exposing
-`Client` and `Server` objects with `Version`, `ApiVersion`, `APIVersion`, `Os`
-and `Arch`).
+accepts `-f`/`--format` with `json`, `{{json .}}`, `{{ json . }}` or Go
+templates (exposing `Client` and `Server` objects with `Version`, `ApiVersion`,
+`APIVersion`, `Os` and `Arch`).
 
 `info` (alias for `system info`) accepts `--json` and `-f`/`--format` with
-`json`, `{{json .}}` or Go templates. Its JSON output merges native fields with
-Docker/nerdctl (`CgroupVersion`, `CgroupDriver`, `Driver`, `SecurityOptions`,
-`MemoryLimit`, `PidsLimit`, `CPUShares`) and Podman (`host.cgroupVersion`,
-`host.cgroupControllers`, `host.security.rootless`) fields; note that
-`SecurityOptions` reports `name=seccomp,profile=default` for compatibility
-(representing `zctr`'s fixed seccomp denylist, not Docker's allowlist).
+`json`, `{{json .}}`, `{{ json . }}` or Go templates. Its JSON output merges
+native fields with Docker/nerdctl (`CgroupVersion`, `CgroupDriver`, `Driver`,
+`SecurityOptions`, `MemoryLimit`, `PidsLimit`, `CPUShares`, `CPUSet`) and
+Podman (`host.cgroupVersion`, `host.cgroupControllers`,
+`host.security.rootless`) fields. `SecurityOptions` reports
+`name=seccomp,profile=default`, `name=userns`, `name=rootless` and
+`name=cgroupns` (`name=seccomp,profile=default` represents `zctr`'s fixed
+seccomp denylist, not Docker's allowlist).
 
 A bounded, zero-recursion Go `text/template` subset is supported via `--format`
-(and `-f` except on `ps`) on `info`, `ps`, `inspect`, `image inspect` (without
-`--platform`), `network ls`, `network inspect` and `context inspect`:
+(and `-f` except on `ps`) on `version`, `info`, `ps`, `inspect`,
+`image inspect` (without `--platform`), `network ls`, `network inspect` and
+`context inspect`:
 
 - Field traversal (`.ID`, `.Config.Labels`, `.Host.CgroupVersion`; `HostIP`/`HostIp` aliased)
 - Builtins: `json`, `index`, `printf`, `len`, `eq`, `ne`, `not`, `and`, `or`, `:=` assignment, and `.Label "KEY"` on `ps` rows
 - Control flow: `{{range ...}}...{{end}}`, `{{with ...}}...{{end}}`, `{{if ...}}...{{else}}...{{end}}`
 
 Native `zctr inspect`, `zctr image inspect`, `zctr network inspect` and
-`zctr ps --json` preserve their native JSON schemas. For `inspect`,
-`image inspect` and `network inspect`, Docker-compatible array/object views
-activate when invoked via the `docker` shim (`basename(argv[0]) == "docker"` or
-`zctr docker ...`) **or** when **any** `--format`/`-f` argument is passed
-(`podman`/`nerdctl` invocations keep native schemas on `inspect`).
+`zctr ps --json` preserve their native JSON schemas. For `inspect`, the
+Docker-compatible array view activates when invoked via the `docker` shim
+(`basename(argv[0]) == "docker"` or `zctr docker ...`), when **any**
+`--format`/`-f` argument is passed, when `--type=image` is passed, **or** when
+multiple targets are passed (`zctr inspect A B`). For `image inspect` and
+`network inspect`, it activates via the `docker` shim or any `--format`/`-f`
+argument (`podman`/`nerdctl` invocations keep native schemas on
+single-target container `inspect`).
 
 ## `docker` CLI shim
 
@@ -200,8 +206,9 @@ or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
   enables these array views automatically without `--format`.
 - `docker network inspect`: returns a Docker array and synthesizes a virtual
   `bridge` entry with default MTU `"1500"`. (Native `network create` accepts
-  `-d`/`--driver`, `-o`/`--opt`, and validated `--subnet`/`--gateway`; native
-  `network ls` accepts `--filter`; see [Named networks](networks.md).)
+  `-d`/`--driver`, `-o`/`--opt`, `--label`, and validated `--subnet`/`--gateway`;
+  native `network ls` accepts `--filter` including `label=KEY[=VALUE]`; see
+  [Named networks](networks.md).)
 - `context inspect` (also available natively as `zctr context inspect`):
   returns Docker context metadata pointing to `unix:///var/run/docker.sock`.
 - `docker save`: defaults to `--format=docker` (emitting `manifest.json` and
@@ -221,6 +228,21 @@ or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
   accepts `-H unix:///var/run/docker.sock` (rejects any other `-H`/`--host`
   value, including other `unix://` paths), and passes through container, image,
   volume, network, compose and manifest subcommands.
+
+## Internal helper entry points (unstable)
+
+`zctr` ships as a single binary and re-execs `/proc/self/exe` using private
+`__*` command names. These entry points are **not** part of the public CLI,
+are omitted from `zctr help`, and may change or be removed without notice:
+
+| Helper | Purpose |
+| --- | --- |
+| `__runtime`, `__watch` | Container launch shim and detached subreaper (`zctr-watch`) |
+| `__exec`, `__pasta`, `__links` | Exec shim, `pasta` launcher and named-network TUN switch |
+| `__health`, `__unit` | Health probe monitor (`zctr-health`) and systemd user-unit helper |
+| `__build-layer`, `__work-copy`, `__fs` | Build layer packer, working-container copy and filesystem helper |
+| `__clean`, `__clean-volume`, `__map` | User-namespace cleanup and subordinate ID mapper |
+| `__oci` | **Unstable internal OCI test adapter** used by `mise run test-oci` (`tests/oci_conformance.py`). Skips the engine's normal `files.private` `0700` checks and `EngineStorageWriteForbidden` validation on `--pid-file`/`--console-socket`; do not use it as a public runtime interface. |
 
 ## Exit codes
 

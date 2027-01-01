@@ -10,9 +10,8 @@ Use a disposable checkout, a regular account and the [host prerequisites](instal
 The offline suite (`mise run test`) requires Python 3.11 or newer, Bash,
 `util-linux` `unshare`, a static `busybox`, `pasta` (from `passt`)
 with writable `/dev/net/tun` and unprivileged user, mount and network
-namespaces (`libcrun`, `libocispec`, `json-c`, `libcap`, `libseccomp`, `BLAKE3`,
-`libarchive`, `libyaml`, `zlib` and `zstd` are statically compiled into `zctr`
-via `build.zig`; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). Installing the `zstd` CLI enables
+namespaces (bundled C dependencies are statically compiled into `zctr` via
+`build.zig`; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). Installing the `zstd` CLI enables
 the zstd layer fixture. Side-by-side external parity checks in `mise run test`
 also exercise **Buildah 1.33.7** (`tests/buildah_parity.py`, skipped when
 `buildah` is absent or `NoNewPrivs` is active) and **Skopeo 1.13.3**
@@ -78,6 +77,10 @@ separate.
 - [ ] Run optional live nested-runtime gates `mise run test-dind`
   (`zctr`-in-`zctr` and `docker:27-dind`) and `mise run test-kind` (`kind`
   cluster creation, image build/load, Pod/Service HTTP and zero-orphan cleanup).
+- [ ] Run `mise run test-oci` (`tests/oci_conformance.py`, separate from
+  `zig build test`) with `opencontainers/runtime-tools` to exercise generated
+  `config.json` profiles, `runtimetest`, and the internal `zctr __oci` test
+  adapter (not full OCI runtime certification).
 - [ ] Inspect test process lifetimes, mount points, volume references and
   cgroup cleanup. Compare [benchmarks](performance.md) on the same host.
 
@@ -97,31 +100,33 @@ Releases are built with [GoReleaser](https://goreleaser.com/) using its native
   gh secret set GH_PAT --repo alexrios/zctr
   ```
 
-- [ ] Run `mise run test-release` and `mise run ci:run:release` locally. This
-  runs `goreleaser check`, `goreleaser release --snapshot --clean`
-  (cross-compiling static `x86_64-linux-musl` and `aarch64-linux-musl` binaries
-  with `-Dversion` injected via `build.zig` options, bundling `LICENSE`,
-  `README.md`, `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`, `docs/` and shell
-  completions, packaging `amd64` and `arm64` `.deb` files via GoReleaser's `nfpm` packager
-  with `/etc/apparmor.d/zctr` and maintainer scripts modeled on `dh_apparmor`,
-  and rendering `dist/homebrew/Casks/zctr.rb`), executes `tests/release.sh` to
-  verify `checksums.txt`, static ELF headers (`ET_EXEC`, no `PT_INTERP` or
-  `PT_DYNAMIC`), `.deb` control metadata and conffiles (both arches),
-  conditional `apparmor_parser -QT` syntax checking (native `.deb` when
-  `apparmor_parser` and `/etc/apparmor.d/abi/4.0` exist), image
-  `import`/`save`/`load` (plain, gzip and zstd) and Compose parsing against the
-  native `.tar.gz` binary, and
-  rehearses [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-  inside `arbitre run`'s Landlock/seccomp sandbox. On pushed `v*` tags, the
-  workflow disables cache restore, stages the tagged release
-  (`mise run release:stage`) and runs `tests/release.sh` before publishing.
+- [ ] Run `mise run test-release` and `mise run ci:run:release` locally.
+  `mise run test-release` runs `goreleaser check` and
+  `goreleaser release --snapshot --clean` (cross-compiling static
+  `x86_64-linux-musl` and `aarch64-linux-musl` binaries with `-Dversion`
+  injected via `build.zig` options, bundling `LICENSE`, `README.md`,
+  `ROADMAP.md`, `THIRD_PARTY_NOTICES.md`, `docs/` and shell completions,
+  packaging `amd64` and `arm64` `.deb` files via GoReleaser's `nfpm` packager
+  with `/etc/apparmor.d/zctr` and `dh_apparmor`-style maintainer scripts, and
+  rendering `dist/homebrew/Casks/zctr.rb`). It then runs `tests/release.sh` to
+  verify `checksums.txt`, static ELF headers (`ET_EXEC` non-PIE executable,
+  no `PT_INTERP` dynamic linker or `PT_DYNAMIC` table), `.deb` control
+  metadata and conffiles (both arches), conditional `apparmor_parser -QT`
+  syntax checking (native `.deb` when `apparmor_parser` and
+  `/etc/apparmor.d/abi/4.0` exist), and image `import`/`save`/`load` (plain,
+  gzip and zstd) plus Compose parsing against the native `.tar.gz` binary.
+  `mise run ci:run:release` rehearses
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml) inside
+  `arbitre run`'s Landlock/seccomp sandbox. On pushed `v*` tags, the workflow
+  disables cache restore, stages the tagged release (`mise run release:stage`)
+  and runs `tests/release.sh` before publishing.
 - [ ] Review the exact commit, `THIRD_PARTY_NOTICES.md`, limitations and
   changelog before tagging. Tag and push to publish the GitHub Release and
   update `Casks/zctr.rb` in `alexrios/homebrew-tap`:
 
   ```sh
-  git tag -a v0.9.0 -m "Release v0.9.0"
-  git push origin v0.9.0
+  git tag -a vX.Y.Z -m "Release vX.Y.Z"
+  git push origin vX.Y.Z
   ```
 
 - [ ] After `.github/workflows/release.yml` succeeds, verify the published

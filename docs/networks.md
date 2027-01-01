@@ -48,7 +48,8 @@ modes and `--rootfs` containers cannot join a named network.
   `--network-alias` names (`InvalidNetworkAlias`). `network connect [--alias NAME] NETWORK CONTAINER`
   (up to 16 `--alias` flags) and `network disconnect NETWORK CONTAINER` update
   the saved definition and, when running, hot-update the namespace helper if
-  the kernel permits `setns` via `pidfd`.
+  the kernel permits [setns via pidfd](https://man7.org/linux/man-pages/man2/setns.2.html)
+  (a Linux process file descriptor).
 - `network ls [-q|--json|-f|--format FORMAT] [--filter KEY=VALUE]` lists named
   networks. Global `-q` applies unless `-q`/`--quiet`, `--json`, `--format`, or
   `--format=...` is present. `--filter` supports `name=...` (leading `^` /
@@ -74,7 +75,9 @@ modes and `--rootfs` containers cannot join a named network.
   Query `name.network` to disambiguate across multiple networks. Qualified
   external queries are forwarded to `pasta` (`169.254.1.1:53`) when outbound
   access is enabled; internal-only networks return `NXDOMAIN`. Internal DNS
-  supports UDP `A`/`AAAA` queries only (no TCP or `SRV` records).
+  supports UDP `A`/`AAAA` queries only (no TCP or `SRV` records). Outbound
+  `--privileged` containers query `169.254.1.1` directly instead of
+  `127.0.0.11:53`; see [Known limits (DinD and kind)](usage.md#known-limits-dind-and-kind).
 
 ## Host gateway and `/etc/hosts`
 
@@ -94,21 +97,21 @@ gateway IP from `/proc/net/route` inside the container namespace (or
 ## How packets travel
 
 Each participant keeps a separate network namespace. A per-container helper
-joins the private user and network namespaces through a pinned `pidfd`,
+joins the private user and network namespaces through a pinned `pidfd` and
 creates a non-persistent [Linux TUN](https://docs.kernel.org/networking/tuntap.html)
-interface (`zctr<prefix>`) per membership, assigns IPv4 (and, when enabled,
-IPv6 `/64` after clearing namespace `disable_ipv6` and `accept_dad`), and
+interface (`zctr<prefix>`) per membership. It assigns IPv4 (and, when enabled,
+IPv6 `/64` after clearing namespace `disable_ipv6` and `accept_dad`), then
 exchanges IPv4/IPv6 packets (up to `65536` bytes) over Unix datagram sockets
 (`<slot>.sock`) and flock-locked `<slot>.member` files under
 `$XDG_RUNTIME_DIR/zctr/links/<network-key>/` (or `/tmp/zctr-runtime-<UID>`
-mode `0700` when `XDG_RUNTIME_DIR` is unset), dropping spoofed or
-out-of-subnet packets (meaning multi-node Kubernetes Pod CIDRs require an
-encapsulating CNI unless routed subnets are added).
+mode `0700` when `XDG_RUNTIME_DIR` is unset). Spoofed or out-of-subnet packets
+are dropped, so multi-node Kubernetes Pod CIDRs require an encapsulating
+Container Network Interface (CNI) unless routed subnets are added.
 There is no shared network daemon, host bridge, firewall rule or persistent
 interface. The helper watches its owner and releases interfaces and locks on
 exit.
 
-This requires user namespaces, [setns via pidfd](https://man7.org/linux/man-pages/man2/setns.2.html),
+This requires user namespaces, `setns` via `pidfd`,
 an accessible `/dev/net/tun`, and a common private runtime directory. Named
 networks isolate containers from external networks and other Linux UIDs, **not**
 from processes running under the same host UID: any host process sharing the

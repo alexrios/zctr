@@ -348,7 +348,7 @@ pub fn writeConsole(
             .cgroupsPath = cgroup,
             .uidMappings = users.keepMappings(spec.keep_uid, spec.uid_count),
             .gidMappings = users.keepMappings(spec.keep_gid, spec.gid_count),
-            .rootfsPropagation = if (spec.privileged) "rshared" else "private",
+            .rootfsPropagation = if (spec.privileged) "shared" else "private",
             .maskedPaths = masked,
             .readonlyPaths = readonly,
             .sysctl = try buildSysctl(arena, spec),

@@ -110,9 +110,11 @@ on a resource name.
   `"<redacted>"` while `configs.*.environment` is not redacted. Service entries
   support short strings or `{ source, target, uid, gid, mode }` (default targets
   `/<name>` at `0444` for configs and `/run/secrets/<name>` at `0400` for
-  secrets). Files are staged in a private `0700` runtime directory, bind-mounted
-  read-only, recreated on content rotation via SHA-256 hashing, and removed on
-  `down`.
+  secrets). Files are staged in
+  `$XDG_RUNTIME_DIR/zctr/compose-resources/<owner>/<service>` (mode `0700`;
+  `/tmp/zctr-runtime-<UID>/compose-resources/<owner>/<service>` when
+  `XDG_RUNTIME_DIR` is unset), bind-mounted read-only, recreated on content
+  rotation via SHA-256 hashing, and removed on `down`.
 - `image`, `pull_policy` (`missing`, `always`, `never` or `build`), `platform`
   and local `build` as a path or a map of `context`, `dockerfile`, `args`
   and `target`. See [build syntax](build.md).

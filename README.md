@@ -4,14 +4,15 @@
 in Zig. Use trusted images and disposable data. The CLI and storage formats
 can still change.
 
-zctr builds, signs, pulls, copies and pushes OCI and Docker images (from a
-Containerfile or scripted working containers), manages multi-platform manifest
-lists, checks digests and runs containers through statically linked
+zctr builds, signs, pulls, copies and pushes Open Container Initiative (OCI)
+and Docker images (from a Containerfile or scripted working containers),
+manages multi-platform manifest lists, checks digests and runs containers
+through statically linked
 [libcrun](https://github.com/containers/crun) with shared read-only layers,
 persistent OverlayFS writes, volumes, interactive terminals, `pasta` (from
 [passt](https://passt.top/)), named dual-stack networks, cgroup limits,
 bounded logs, an opt-in Docker Engine API, a `docker` CLI shim, and rootless
-`--privileged` support for Docker-in-Docker and `kind`.
+`--privileged` support for Docker-in-Docker and Kubernetes-in-Docker (`kind`).
 It also runs multi-service projects from a Compose file.
 
 ```sh
@@ -47,10 +48,26 @@ binary or shared libraries are required on the host.
 ## Still to cover
 
 - Independent external security review and recovery after a physical host reboot
-- Rekor transparency-log inclusion proofs (Signed Certificate Timestamp / SCT verification) and PKCS#11 hardware signing
+- Rekor transparency-log inclusion proofs (Signed Certificate Timestamp / SCT verification) and PKCS#11 (hardware security token) signing
 - Multi-host/swarm scheduling and remote build contexts
 
 ## How it works
+
+```mermaid
+flowchart LR
+  CLI["zctr CLI / docker shim"] --> CORE["zctr engine"]
+  API["Optional: zctr api serve"] --> CORE
+  CORE --> WATCH["zctr-watch (subreaper)"]
+  CORE --> HEALTH["zctr-health"]
+  CORE --> LINKS["__links (TUN switch)"]
+  CORE --> PASTA["pasta (network)"]
+  WATCH --> CRUN["Embedded libcrun 1.32"]
+  CRUN --> XDG["4 XDG roots (config, cache, data, runtime)"]
+```
+
+See [CLI and configuration](docs/cli.md), [Engine API](docs/api.md),
+[Containers and storage](docs/usage.md#storage-and-locks), and
+[Named networks](docs/networks.md) for details.
 
 zctr checks image digests and atomically publishes layers in a per-user
 cache. Readers hold a shared lock until they acquire an image lease.
@@ -59,16 +76,17 @@ Garbage collection takes an exclusive lock and preserves leased layers.
 crun starts each workload in private namespaces. OverlayFS keeps writes
 separate from read-only layers. Persistent containers keep their definitions
 and writes if the runtime directory is lost. For detached runs, the single
-`zctr` executable re-execs itself as a Linux child subreaper (process name
-`zctr-watch`) to adopt workloads and rotate logs. Slow readers keep their
-original files open across rotation and name reuse.
+`zctr` executable re-execs itself as a Linux child subreaper
+(`PR_SET_CHILD_SUBREAPER`, process name `zctr-watch`) to adopt workloads and
+rotate logs. Slow readers keep their original files open across rotation and
+name reuse.
 
 zctr rejects UID 0, checks process identity before sending signals and
 publishes ports on loopback by default. It reports unavailable mappings
 and limits without escalating privileges. Digests verify content integrity,
 and optional `policy.json` rules (ECDSA P-256 sigstore, keyless
-OIDC/Fulcio X.509 and detached GPG signatures) gate uncached or
-`--pull=always` registry pulls plus `copy` and `sync`. Cached
+OpenID Connect (OIDC) / Fulcio X.509 and detached GPG signatures) gate
+uncached or `--pull=always` registry pulls plus `copy` and `sync`. Cached
 `--pull=missing` hits are not re-evaluated unless `--pull=always` is used,
 and local `load` or `import` archives bypass `policy.json`. Choosing a
 trusted publisher is still the operator's responsibility.

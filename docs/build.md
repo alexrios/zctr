@@ -50,8 +50,8 @@ in order. `--pull` (`--pull=always`) refreshes base and `COPY --from`
 images, and `--pull=never` requires cached images; uncached or `--pull`
 registry fetches evaluate [policy.json](images.md#signing-and-policyjson)
 before downloading layers. Built layers and images follow the
-[image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
-(`128` layers, `2 GiB` compressed, `4 GiB` uncompressed). Cross-platform `RUN`
+[image size and layer ceilings](images.md#local-catalog-and-garbage-collection).
+Cross-platform `RUN`
 execution and heredocs are unsupported. A normal
 runtime mounts tmpfs on `/tmp`; build steps keep `/tmp` in the stage
 filesystem so later `COPY --from` steps can read files written there.
@@ -104,13 +104,18 @@ persistent `build-mounts` directories (text output reports both counts;
 build objects while keeping tagged images, pins and container leases intact.
 `--no-cache` forces a rebuild and updates cache entries.
 
-Each step's cache key hashes the parent manifest digest, target `platform`
-(`os`, `architecture`, `variant`), instruction opcode and arguments, stage
-`ARG` map, resolved `--network` mode (`pasta`, `none` or `host`), whether
-`CMD` is still inherited from the base stage (`inherited_cmd`), and inputs:
-selected local file digests (for `COPY`/`ADD`), `--from` manifest digest and
-copy plan, or `RUN --mount` hashes (`secret` domain-separated digest,
-`bind from=` manifest+subpath hash, or context `bind` archive digest).
+Each step's cache key hashes the following fields:
+
+- Parent manifest digest and target `platform` (`os`, `architecture`,
+  `variant`).
+- Instruction opcode, arguments, stage `ARG` map, resolved `--network` mode
+  (`pasta`, `none` or `host`), and whether `CMD` is still inherited from the
+  base stage (`inherited_cmd`).
+- Step inputs: selected local file digests (for `COPY`/`ADD`), `--from`
+  manifest digest and copy plan, or `RUN --mount` hashes (`secret`
+  domain-separated digest, `bind from=` manifest+subpath hash, or context
+  `bind` archive digest).
+
 `COPY --link` and `ADD --link` also maintain a separate `copy-link-v1` key
 that omits the parent manifest digest, `ARG`, `--network` and `inherited_cmd`.
 A cache hit skips executing the step, though `COPY`, `ADD` and context
