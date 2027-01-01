@@ -26,6 +26,7 @@ extern fn libcrun_context_set_pid_file(ctx: *Context, value: [*:0]const u8) void
 extern fn libcrun_context_set_listen_fds(ctx: *Context, listen_fds: c_int) void;
 extern fn libcrun_context_set_detach(ctx: *Context, value: bool) void;
 extern fn libcrun_context_set_force_no_cgroup(ctx: *Context, value: bool) void;
+extern fn libcrun_context_set_no_new_keyring(ctx: *Context, value: bool) void;
 extern fn libcrun_context_init_logging(
     ctx: *Context,
     log: [*:0]const u8,
@@ -232,6 +233,7 @@ pub fn execJson(arena: mem.Allocator, opts: ExecOptions) !u8 {
     const ctx = try newContext(arena, opts.id, opts.bundle_path, opts.cgroupfs, &err);
     defer libcrun_context_free(ctx);
     libcrun_context_set_detach(ctx, opts.detach);
+    libcrun_context_set_no_new_keyring(ctx, true);
     const id_z = try dupeZ(arena, opts.id);
     const proc_z = try dupeZ(arena, opts.process_json);
     const rc = libcrun_container_exec_json(ctx, id_z.ptr, proc_z.ptr, &err);
