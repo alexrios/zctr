@@ -466,7 +466,17 @@ def test_storage(root):
     assert not (bind / "extra").exists()
     assert zctr("run", "--rm", *flags, "-v", f"{bind}:/tmp/data:ro", name, "/bin/busybox cat /tmp/data/source") == "host"
     zctr("run", "--rm", *flags, "--tmpfs", "/dev/shm", name, "true", error="ReservedMountPath")
-    zctr("run", "--rm", *flags, "--tmpfs", "/foo", "--tmpfs", "/foo/bar", name, "true", error="OverlappingMounts")
+    zctr("run", "--rm", *flags, "--tmpfs", "/foo", "--tmpfs", "/foo", name, "true", error="OverlappingMounts")
+    assert zctr("run", "--rm", *flags, "--tmpfs", "/foo", "--tmpfs", "/foo/bar", name,
+                "echo nested >/foo/bar/f && /bin/busybox cat /foo/bar/f") == "nested"
+    assert zctr("run", "--rm", *flags, "-v", "/var", "-v", f"{bind}:/var/data:ro", name,
+                "/bin/busybox cat /var/data/source") == "host"
+    assert zctr("run", "--rm", *flags, "-v", f"{bind}:/var/data:ro", "-v", "/var", name,
+                "/bin/busybox cat /var/data/source") == "host"
+    assert zctr("run", "--rm", *flags, "--tmpfs", "/var", "-v", f"{bind}:/var/data:ro", name,
+                "/bin/busybox cat /var/data/source") == "host"
+    assert zctr("run", "--rm", *flags, "-v", "persist:/var", "-v", f"{bind}:/var/data:ro", name,
+                "/bin/busybox cat /var/data/source") == "host"
     assert zctr("run", "--rm", *flags, "--mount", "type=volume,source=persist,target=/work,readonly",
                 "--mount", f"type=bind,src={bind}/source,dst=/file", name,
                 "/bin/busybox cat row /file; echo changed >/file; ! echo x >row") == "data\nhost"

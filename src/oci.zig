@@ -243,6 +243,11 @@ pub fn writeConsole(
         try mounts.append(arena, m);
     }
     try volumes.append(init, root, spec, user, &mounts, user_mount_start);
+    std.sort.insertion(Mount, mounts.items[user_mount_start..], {}, struct {
+        fn lessThan(_: void, a: Mount, b: Mount) bool {
+            return a.destination.len < b.destination.len;
+        }
+    }.lessThan);
     if (spec.build_mounts.len > 0) try @import("buildmounts.zig").appendOci(init, root, spec, user, &mounts);
     if (spec.compose_mounts.len > 0) try @import("buildmounts.zig").appendList(init, root, spec, user, spec.compose_mounts, &mounts);
 

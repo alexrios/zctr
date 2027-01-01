@@ -138,7 +138,7 @@ pub fn resolve(init: std.process.Init, spec: *Options.Spec, defaults: image.Defa
 }
 
 pub fn distinct(a: Bytes, b: Bytes) !void {
-    if (eq(a, b) or beneath(a, b) or beneath(b, a)) return error.OverlappingMounts;
+    if (eq(a, b)) return error.OverlappingMounts;
 }
 
 pub fn joinResolved(arena: mem.Allocator, parent: Bytes, name: Bytes) !Bytes {
