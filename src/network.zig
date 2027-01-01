@@ -172,6 +172,15 @@ fn tentative(io: Io) !bool {
     return false;
 }
 
+fn pastaSupportsFlag(init: std.process.Init, flag: Bytes) bool {
+    const res = std.process.run(init.arena.allocator(), init.io, .{
+        .argv = &.{ "pasta", "--help" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return false;
+    return mem.find(u8, res.stdout, flag) != null or mem.find(u8, res.stderr, flag) != null;
+}
+
 pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Options.Spec, local: *?std.process.Child) !?std.process.Child {
     if (gate.parent < 0) return null;
     _ = linux.close(gate.child);
@@ -196,6 +205,9 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
         "--no-netns-quit",
     });
     if (!Options.usesHostGateway(spec.extra_hosts)) try args.append(arena, "--no-map-gw");
+    if (spec.ports.len != 0 and pastaSupportsFlag(init, "--host-lo-to-ns-lo")) {
+        try args.append(arena, "--host-lo-to-ns-lo");
+    }
     try args.appendSlice(arena, &.{
         "--dns-forward", "169.254.1.1",
         "--userns",      try arena.print("/proc/{d}/ns/user", .{pid}),
