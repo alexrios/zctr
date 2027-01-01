@@ -70,6 +70,10 @@ field from `inspect` and the memory counters in `stats` while running.
 - For `ContainerRunning`, `ContainerBusy` or `ActiveInAnotherSession`, check
   the original session, other clients and any user service. Close a live
   filesystem view with `zctr unmount NAME` before restarting or removing it.
+- For `ContainerStopTimeout`, the workload or its supervisor teardown exceeded
+  the `10s` post-`SIGKILL` exit or `waitIdle` ceiling (after `--stop-timeout`
+  elapsed). Inspect remaining processes and cgroup state before retrying
+  `stop` or `start`.
 - After supervisor loss a workload can still be alive. Use `inspect` and
   `stop` to reconcile it. A lost exit status appears as `runtime-lost` and
   `wait` may return `ExitCodeUnavailable`. Once the workload has exited,

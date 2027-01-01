@@ -75,9 +75,12 @@ modes and `--rootfs` containers cannot join a named network.
   Query `name.network` to disambiguate across multiple networks. Qualified
   external queries are forwarded to `pasta` (`169.254.1.1:53`) when outbound
   access is enabled; internal-only networks return `NXDOMAIN`. Internal DNS
-  supports UDP `A`/`AAAA` queries only (no TCP or `SRV` records). Outbound
-  `--privileged` containers query `169.254.1.1` directly instead of
-  `127.0.0.11:53`; see [Known limits (DinD and kind)](usage.md#known-limits-dind-and-kind).
+  supports UDP `A`/`AAAA` queries only (no TCP or `SRV` records). All
+  containers attached to a named user network—including outbound
+  `--privileged` containers—use `127.0.0.11:53` (default-network containers
+  without a named network query `169.254.1.1` directly); see
+  [Known limits (DinD and kind)](usage.md#known-limits-dind-and-kind) for
+  `--privileged` `/etc/resolv.conf` caveats.
 
 ## Host gateway and `/etc/hosts`
 

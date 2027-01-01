@@ -14,7 +14,7 @@ the image, root filesystem or exec target. Later arguments, including
 | [Inspect activity](operations.md) | `logs`, `top`, `stats`, `healthcheck run`, `events`, `info` (alias for `system info`), `system info`, `system df`, `system prune`, `context inspect`, `generate systemd`, `version` (`--version`) |
 | [Engine API](api.md) | `api serve`, `generate systemd-socket` |
 | [Docker CLI shim](#docker-cli-shim) | `generate docker-shim`, `docker` / `podman` / `nerdctl` (via `argv[0]` or `zctr <flavor>`) |
-| [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
+| [Manage images and signing](images.md) | `login`, `logout`, `pull`, `images`, `tag`, `history`, `image inspect`, `push`, `copy`, `sync`, `list-tags`, `image delete`, `image referrers`, `image attach`, `image keygen`, `image sign`, `image verify`, `rmi`, `gc`, `save`, `load`, `import`, `manifest create`, `manifest add`, `manifest remove` (`manifest rm`), `manifest inspect`, `manifest push` |
 | [Move files](filesystems.md) | `cp`, `diff`, `mount`, `unmount` (`umount`), `commit`, `export` |
 | [Keep data](usage.md#mounts-and-volumes) | `volume create`, `volume ls`, `volume inspect`, `volume rm`, `volume prune` |
 | [Connect containers](networks.md) | `port`, `network create`, `network ls`, `network inspect`, `network connect`, `network disconnect`, `network rm`, `network prune` |
@@ -174,8 +174,9 @@ Docker-compatible array view activates when invoked via the `docker` shim
 `--format`/`-f` argument is passed, when `--type=image` is passed, **or** when
 multiple targets are passed (`zctr inspect A B`). For `image inspect` and
 `network inspect`, it activates via the `docker` shim or any `--format`/`-f`
-argument (`podman`/`nerdctl` invocations keep native schemas on
-single-target container `inspect`).
+argument (for `image inspect`, `-f`/`--format` cannot be combined with
+`--remote`, `--raw`, `--config` or `--platform`; `podman`/`nerdctl`
+invocations keep native schemas on single-target container `inspect`).
 
 ## `docker` CLI shim
 

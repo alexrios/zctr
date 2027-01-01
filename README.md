@@ -75,10 +75,12 @@ Garbage collection takes an exclusive lock and preserves leased layers.
 
 crun starts each workload in private namespaces. OverlayFS keeps writes
 separate from read-only layers. Persistent containers keep their definitions
-and writes if the runtime directory is lost. For detached runs, the single
-`zctr` executable re-execs itself as a Linux child subreaper
-(`PR_SET_CHILD_SUBREAPER`, process name `zctr-watch`) to adopt workloads and
-rotate logs. Slow readers keep their original files open across rotation and
+and writes if the runtime directory is lost. For detached runs, the single `zctr` executable re-execs itself as a Linux
+child subreaper (`PR_SET_CHILD_SUBREAPER`, process name `zctr-watch`) to adopt
+workloads and rotate logs, alongside optional `zctr-health` monitors and
+per-container `__links` TUN/DNS helpers storing state under the four XDG Base
+Directory roots (`config`, `cache`, `data`, `runtime`; see
+[internal helpers](docs/cli.md#internal-helper-entry-points-unstable)). Slow readers keep their original files open across rotation and
 name reuse.
 
 zctr rejects UID 0, checks process identity before sending signals and

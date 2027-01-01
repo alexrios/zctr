@@ -100,6 +100,12 @@ Download the matching `zctr_<version>_linux_<amd64|arm64>.tar.gz` and
 verify the SHA-256 checksum and install `zctr` atomically onto `PATH`:
 
 ```sh
+VERSION=0.11.0
+case "$(uname -m)" in
+  x86_64) ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+esac
 sha256sum --ignore-missing --check checksums.txt
 mkdir -p "$HOME/.local/bin"
 candidate=$(mktemp "$HOME/.local/bin/.zctr.XXXXXXXX")

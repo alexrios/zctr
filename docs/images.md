@@ -279,8 +279,8 @@ zctr image delete docker://127.0.0.1:5000/mirror/app:v1
 | `skopeo sync [--all] [--scoped] -s TYPE -d TYPE SRC DEST` | `zctr sync [-a\|--all] [--scoped] [--preserve-digests] [-f\|--format oci\|docker\|v2s2] [--sign-key\|--sign-by-sigstore-private-key KEY] [--sign-by GPG_KEY [--gpg-homedir DIR]] [--remove-signatures] [--policy FILE] -s\|--src docker\|oci\|dir -d\|--dest docker\|oci\|dir SRC DEST` |
 | `skopeo generate-sigstore-key` / `--sign-by-sigstore-private-key` | `zctr image keygen -o\|--output-prefix PREFIX`, `zctr image sign` and `zctr image verify` (see [Signing and policy.json](#signing-and-policyjson) for ECDSA, Fulcio/OIDC and GPG modes), or `copy`/`sync --sign-key PREFIX.key` / `--sign-by GPG_KEY` |
 | `skopeo delete docker://IMAGE` | `zctr image delete [--tag-only] [docker://]IMAGE` (`--tag-only` deletes only the tag entry on registries that support tag deletion; default deletes the resolved manifest digest in that repository) |
-| OCI Distribution v1.1 referrers | `zctr image referrers [--artifact-type TYPE] [--json] [docker://]IMAGE` (queries `/v2/<name>/referrers/<digest>`, follows `Link` pagination, uses `OCI-Filters-Applied` or client-side filtering, and falls back to the Referrers Tag Schema on `404`) |
-| OCI Distribution v1.1 artifact attach | `zctr image attach --artifact-type TYPE [--annotation KEY=VALUE]... [docker://]IMAGE FILE[:MEDIA_TYPE]...` (uploads `{}` empty config and files, pushes manifest with `subject`, checks `OCI-Subject`, and falls back to the Referrers Tag Schema when omitted) |
+| OCI Distribution v1.1 referrers | `zctr image referrers [--artifact-type TYPE] [--json] [docker://]IMAGE` (queries `/v2/<name>/referrers/<digest>`, follows `Link` pagination, uses `OCI-Filters-Applied` or client-side filtering, and falls back to the Referrers Tag Schema (`sha256-<hex>`) on `404`) |
+| OCI Distribution v1.1 artifact attach | `zctr image attach --artifact-type TYPE [--annotation KEY=VALUE]... [docker://]IMAGE FILE[:MEDIA_TYPE]...` (uploads `{}` empty config and files, pushes manifest with `subject`, checks `OCI-Subject`, and falls back to the Referrers Tag Schema (`sha256-<hex>`) when omitted) |
 
 ### OCI Distribution v1.1 conformance
 
@@ -301,7 +301,7 @@ zctr image delete docker://127.0.0.1:5000/mirror/app:v1
   on stderr (suppressed by `--quiet`).
 - **Uploads & mounts:** omits `Content-Type` on empty `POST /blobs/uploads/`,
   attempts cross-repository `?mount=<digest>&from=<repo>` on same-host
-  `copy`/`sync` (falling back seamlessly on `202`), supports chunked `PATCH`
+  `copy`/`sync` (falling back to a standard upload on `202`), supports chunked `PATCH`
   uploads when `OCI-Chunk-Min-Length` is returned, and sends best-effort
   `DELETE` session cancellation on failed uploads.
 - **Media types & deletion:** strips `;...` parameters on manifest

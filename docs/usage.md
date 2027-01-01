@@ -104,7 +104,10 @@ letters, digits, `.`, `_` and `-` up to 63 characters. `start -a` (`--attach`)
 runs attached. `stop` sends `--stop-signal`, the image `StopSignal` or
 `SIGTERM`, then escalates to `SIGKILL` after the container's `--stop-timeout`
 seconds (default `3`) or `-t` (`--time`) `SECONDS` passed to `zctr stop`
-(`-t 0` skips the grace period). `rm -f` stops before removal. `wait` prints
+(`-t 0` skips the grace period). After `SIGKILL`, `zctr` waits up to `10s` for
+process exit and up to `10s` for supervisor/helper teardown (`waitIdle`,
+failing with `ContainerStopTimeout` if exceeded), bounding `pasta` teardown
+to `1s` after `SIGTERM` before `SIGKILL`. `rm -f` stops before removal. `wait` prints
 the exit code, and `inspect` timestamps are Unix milliseconds.
 
 `--rm` always selects ephemeral storage (and cannot be combined with a
@@ -221,7 +224,12 @@ only when external access is intended. Pass `--add-host HOST:IP` (repeatable,
 supporting IPv4/IPv6 literals or `host-gateway`; ignored on `--rootfs` runs) or
 `--host-gateway` to add `/etc/hosts` entries and opt into `pasta` host-gateway
 access (`pasta --no-map-gw`, which blocks host loopback via the gateway IP,
-stays enabled by default). For private dual-stack IPv4/IPv6 networks, aliases
+stays enabled by default). When ports are published (`-p`), `zctr` probes
+`pasta --help` and passes `--host-lo-to-ns-lo` when supported so host-loopback
+forwards target container loopback (`127.0.0.1`/`::1`, making loopback-only
+listeners reachable on published host ports); older `passt` builds (such as
+Ubuntu 24.04's `0.0~git20240220`) omit this flag and fall back to default
+`pasta` routing. For private dual-stack IPv4/IPv6 networks, aliases
 and internal DNS (`127.0.0.11`), see [Named networks](networks.md).
 
 ## Mounts and volumes
@@ -251,12 +259,18 @@ or runtime directory (`EngineStorageBindForbidden`; see
 sources). Use `--userns=keep-id`
 when the workload must read or write bind-mounted files as the caller's numeric
 UID/GID, and `:ro` or `readonly` for read-only mounts. Destinations must be
-absolute, symlink-free, non-overlapping and distinct from reserved paths
+absolute, symlink-free, distinct from exact duplicates (`OverlappingMounts`)
+and distinct from reserved paths
 (`/`, `/dev`, `/proc`, `/sys`, `/etc/resolv.conf`, `/etc/hosts`;
 `/etc/hostname` is intentionally overridable, and `--privileged` skips its
 generated `/etc/hostname` bind mount when the user mounts `/etc/hostname`
-explicitly). At most 128 combined mounts and `--tmpfs` entries are allowed
-(`TooManyMounts`).
+explicitly). Nested parent/child user mounts and `--tmpfs` entries (for example
+`-v /var` with `-v ./data:/var/data`) are allowed and stably sorted
+parent-before-child by destination length; a child mount beneath a `:ro` parent
+requires the child mountpoint to exist, and a child mount beneath a writable
+host bind mount can cause `crun` to create missing mountpoint directories inside
+the host bind source. At most 128 combined mounts and `--tmpfs` entries are
+allowed (`TooManyMounts`).
 
 `volume rm NAME` deletes one unreferenced volume. `volume prune` deletes **all
 unreferenced volumes**, including named ones. `rm [-f|--force] [-v|--volumes] CONTAINER [CONTAINER...]`
@@ -326,9 +340,21 @@ mount, kernel module, keyring, tracing, BPF, `unshare`, `setns` and
 the host caller, run trusted images and avoid exposing sensitive host paths.
 `libcrun`'s ELF constructor `ensure_cloned_binary()` is disabled at compile
 time in `build.zig` so non-container commands keep their real `/proc/self/exe`
-(for `generate systemd` and `zctr-watch`). Instead, CVE-2019-5736 self-cloning
-runs explicitly via `libcrun.ensureCloned()` in `__runtime`, `__exec` and
-`__oci create` before executing container code.
+(for `generate systemd` and `zctr-watch`). Instead, CVE-2019-5736 (host binary
+overwrite) self-cloning runs explicitly via `libcrun.ensureCloned()` in
+[internal helper entry points](cli.md#internal-helper-entry-points-unstable)
+(`__runtime`, `__exec` and `__oci create`) before executing container code.
+
+Container creation (`run`) allocates an isolated session keyring, whereas
+`exec` sets `libcrun_context_set_no_new_keyring(ctx, true)` so repeated
+`zctr exec` calls do not exhaust the per-user Linux kernel key quota
+(`kernel.keys.maxkeys`, default `200`). Default containers still block keyring
+syscalls (`add_key`, `keyctl`, `request_key`) via the fixed seccomp denylist;
+when the container itself is created with `--privileged` or
+`--security-opt seccomp=unconfined`, seccomp is disabled and `exec` inherits
+access to the host caller's kernel session keyring (`exec --privileged` only
+sets `noNewPrivileges: false` and full capabilities without disabling the
+container's seccomp denylist).
 
 For signature verification with `policy.json`, see
 [Image distribution](images.md#signing-and-policyjson) (`policy.json` is
@@ -339,8 +365,10 @@ Additional runtime flags on `run` and `create` (`--privileged` is also
 accepted on `exec`):
 
 - `--security-opt OPT`: accepts `seccomp=unconfined` (omits `linux.seccomp`),
-  `apparmor=unconfined` and `label=disable` (compatibility no-ops; `zctr` does
-  not attach container AppArmor or SELinux labels).
+  `no-new-privileges` (`=true` / `:true`; accepted as a compatibility no-op,
+  does not override `--privileged`), `apparmor=unconfined` and
+  `label=disable` (compatibility no-ops; `zctr` does not attach container
+  AppArmor or SELinux labels).
 - `--cgroupns private|host`: selects the cgroup namespace (`private` is the
   default under `--privileged`).
 - `--sysctl KEY=VALUE` (up to **64** entries, `TooManySysctls`): sets namespaced
@@ -447,30 +475,20 @@ forwarded `docker0` → `pasta` TCP connections from nested containers (while
 - **Untested secondary flows:** `kind export logs`, `kind load image-archive`,
   `extraPortMappings`, `kube-proxy` `nftables` mode, nested `docker compose`
   inside `docker:dind`, and physical host reboot recovery.
-- **DNS between outbound `--privileged` containers:** outbound `--privileged`
-  containers use `pasta` DNS (`169.254.1.1`) rather than `127.0.0.11` to avoid
-  conflicting with `systemd`/`kubelet`/`dockerd`, so alias lookup between two
-  outbound `--privileged` containers does not use `127.0.0.11`.
+- **DNS in `--privileged` user-network containers:** `--privileged` containers
+  on user-defined networks use `127.0.0.11:53` for peer name resolution and
+  mount `/etc/resolv.conf` read-write (unless `--read-only`), so in-container
+  daemons (`systemd-resolved`, `kubelet`, `dockerd`) can overwrite
+  `/etc/resolv.conf` or collide with `127.0.0.11:53`; `127.0.0.11` serves UDP
+  `A`/`AAAA` queries only (no TCP or `SRV`).
 - **`--init=true`:** rejected (`125`); `zctr` does not inject an in-container
   PID 1 reaper (`tini`/`docker-init`).
 
 ## Logs, image cache and tests
 
-- **Detached logs and monitoring**: Each detached container captures up to
-  `30 MiB` (`3 × 10 MiB`) by default in `$XDG_RUNTIME_DIR/zctr/containers/<id>`,
-  with follow (`-f`), `--tail`, `--since`/`--until`, `--stream` and `--json`
-  views. See [Operations](operations.md#logs-and-resource-views) and
-  [History and storage](operations.md#history-and-storage).
-- **Local image catalog and layer cache**: `zctr images`, `rmi` and `gc`
-  manage `$XDG_CACHE_HOME/zctr` (retaining tagged images, digest pins, leased
-  containers, all cached platform manifests in multi-platform indexes, and
-  `build-v1` build steps until `zctr builder prune`). See
-  [image size and layer ceilings](images.md#local-catalog-and-garbage-collection)
-  (`128` layers, `2 GiB` compressed, `4 GiB` uncompressed).
-- **Test suites**: Offline unit and integration suites (`mise run test`),
-  live Alpine (`mise run test-alpine`), service workloads
-  (`mise run test-workloads`), DinD (`mise run test-dind`), `kind`
-  (`mise run test-kind`), separate OCI conformance (`mise run test-oci`,
-  running `tests/oci_conformance.py` against `opencontainers/runtime-tools`
-  and `zctr __oci`; not full OCI runtime certification), and Buildah/Skopeo
-  parity gates are documented in the [Release checklist](release.md).
+- **Detached logs and monitoring:** see [Operations](operations.md#logs-and-resource-views)
+  and [History and storage](operations.md#history-and-storage).
+- **Local image catalog and ceilings:** see
+  [Image distribution](images.md#local-catalog-and-garbage-collection).
+- **Test suites and conformance gates:** see the
+  [Release checklist](release.md#build-and-test).
