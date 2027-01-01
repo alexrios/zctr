@@ -133,6 +133,18 @@ def exercise(root):
             z("exec", kid, bb, "cat", "/etc/resolv.conf")
         finally:
             remove(kid)
+        # Privileged containers on an outbound user-defined network (e.g. kind nodes)
+        # must still use 127.0.0.11 so peer container names resolve via local DNS.
+        priv_a = z("run", "-d", "--name", "priv-a", "--pull=never", "--stop-timeout=0",
+                   "--privileged", "--network=public", "nettest", bb, "sleep", "30")
+        owned.add(priv_a)
+        try:
+            priv_b = z("run", "--rm", "--name", "priv-b", "--pull=never", "--stop-timeout=0",
+                       "--privileged", "--network=public", "nettest", bb, "sh", "-ec",
+                       "grep -q '127.0.0.11' /etc/resolv.conf && /bin/busybox nslookup priv-a")
+            assert "10.231." in priv_b, priv_b
+        finally:
+            remove(priv_a)
     net("rm", "public")
     assert not list((root / "run/zctr/links").iterdir())
     assert not list((root / "run/zctr/containers").iterdir())

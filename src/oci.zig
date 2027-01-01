@@ -271,7 +271,7 @@ pub fn writeConsole(
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
         } else blk: {
             const links = @import("links.zig");
-            const use_local = spec.networks.len != 0 and (!spec.privileged or !@import("networks.zig").outbound(spec.networks));
+            const use_local = spec.networks.len != 0;
             try files.atomicMode(io, .cwd(), "resolv.conf", if (use_local) links.local_dns else links.external_dns, 0o644);
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
         };
