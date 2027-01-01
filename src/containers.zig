@@ -789,9 +789,10 @@ pub fn stop(self: *Runtime, entry: Entry, seconds: u16) !void {
         try self.dir.deleteFile(self.init.io, pause_file);
     } else |err| if (err != error.FileNotFound) return err;
     if (seconds != 0) try send(fd, @fromBackingInt(@intCast(entry.info.stop_signal)));
+    const stop_kill_timeout_ms: i32 = 10_000;
     if (seconds == 0 or !try exited(fd, @as(i32, seconds) * 1000)) {
         try send(fd, .KILL);
-        if (!try exited(fd, 2000)) return error.ContainerStopTimeout;
+        if (!try exited(fd, stop_kill_timeout_ms)) return error.ContainerStopTimeout;
     }
     try self.waitIdle(entry.id);
 }
@@ -822,12 +823,13 @@ pub fn waitIdle(self: *Runtime, id: Bytes) !void {
         else => return err,
     };
     defer dir.close(self.init.io);
+    const stop_idle_timeout_ms: i64 = 10_000;
     const start = Io.Clock.awake.now(self.init.io);
     while (self.active(dir, id) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     }) {
-        if (start.durationTo(Io.Clock.awake.now(self.init.io)).toMilliseconds() >= 2000) return error.ContainerStopTimeout;
+        if (start.durationTo(Io.Clock.awake.now(self.init.io)).toMilliseconds() >= stop_idle_timeout_ms) return error.ContainerStopTimeout;
         try Io.sleep(self.init.io, .fromMilliseconds(5), .awake);
     }
 }

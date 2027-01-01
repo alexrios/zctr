@@ -242,9 +242,22 @@ pub fn start(init: std.process.Init, gate: *Gate, pid: linux.pid_t, spec: Option
 
 pub fn stop(init: std.process.Init, child: *std.process.Child) void {
     const pid = child.id orelse return;
-    _ = linux.kill(pid, linux.SIG.TERM);
-    _ = child.wait(init.io) catch child.kill(init.io);
-    child.id = null;
+    defer child.id = null;
+    const rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        _ = linux.kill(pid, linux.SIG.TERM);
+        _ = child.wait(init.io) catch child.kill(init.io);
+        return;
+    }
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    _ = linux.pidfd_send_signal(fd, linux.SIG.TERM, null, 0);
+    if (Runtime.exited(fd, 1000) catch false) {
+        _ = child.wait(init.io) catch {};
+    } else {
+        _ = linux.pidfd_send_signal(fd, linux.SIG.KILL, null, 0);
+        _ = child.wait(init.io) catch child.kill(init.io);
+    }
 }
 
 /// Supervises `pasta` from inside `zctr`'s own AppArmor domain. When `pasta`
