@@ -10,8 +10,11 @@ const Log = @import("logs.zig");
 const Bytes = []const u8;
 const Config = @This();
 
+pub const Userns = enum { auto, single, private, @"keep-id" };
+
 pull: @import("image.zig").Policy = .missing,
 network: enum { pasta, none } = .pasta,
+userns: Userns = .auto,
 env: []const Bytes = &.{},
 workdir: ?Bytes = null,
 hostname: ?Bytes = null,

@@ -112,7 +112,12 @@ pub fn translateFor(arena: mem.Allocator, flavor: Flavor, raw_args: []const Byte
         var j: usize = 0;
         while (j < rest.len) : (j += 1) {
             if (try Options.value(rest, &j, "--format") orelse try Options.value(rest, &j, "-f")) |fmt| {
-                if (mem.find(u8, fmt, "json") != null) try out.append(arena, "--json");
+                const trimmed = mem.trim(u8, fmt, " \t\r\n");
+                if (eq(trimmed, "json") or eq(trimmed, "{{json .}}") or eq(trimmed, "{{ json . }}")) {
+                    try out.append(arena, "--json");
+                } else {
+                    try out.appendSlice(arena, &.{ "--format", fmt });
+                }
             } else if (eq(rest[j], "--json")) {
                 try out.append(arena, "--json");
             }
@@ -160,6 +165,8 @@ pub fn translateFor(arena: mem.Allocator, flavor: Flavor, raw_args: []const Byte
             } else if (eq(a, "--userns") and j + 1 < rest.len and eq(rest[j + 1], "host")) {
                 try out.appendSlice(arena, &.{ "--userns", "private" });
                 j += 1;
+            } else if (eq(a, "--init") or eq(a, "--init=true")) {
+                try out.append(arena, "--init=false");
             } else if (takesValue(a) and j + 1 < rest.len) {
                 try out.appendSlice(arena, &.{ a, rest[j + 1] });
                 j += 1;
@@ -225,6 +232,11 @@ test "docker_shim translates buildx build, build, -v, info, and version json" {
     try std.testing.expectEqualStrings("version", ver.args[0]);
     try std.testing.expectEqualStrings("--json", ver.args[1]);
 
+    const ver_tmpl = try translate(a, &.{ "version", "--format", "{{.Server.Version}}" });
+    try std.testing.expectEqualStrings("version", ver_tmpl.args[0]);
+    try std.testing.expectEqualStrings("--format", ver_tmpl.args[1]);
+    try std.testing.expectEqualStrings("{{.Server.Version}}", ver_tmpl.args[2]);
+
     const pv = try translateFor(a, .podman, &.{"--version"});
     try std.testing.expectEqualStrings("version", pv.args[0]);
     try std.testing.expectEqualStrings("--short", pv.args[1]);
@@ -244,4 +256,11 @@ test "docker_shim translates buildx build, build, -v, info, and version json" {
     try std.testing.expectEqualStrings("info", tin.args[1]);
     try std.testing.expectEqualStrings("--format", tin.args[2]);
     try std.testing.expectEqualStrings("{{.CgroupVersion}}", tin.args[3]);
+
+    const rin = try translateFor(a, .docker, &.{ "run", "-d", "--init", "--security-opt", "no-new-privileges", "alpine", "sleep", "1" });
+    try std.testing.expectEqualStrings("run", rin.args[0]);
+    try std.testing.expectEqualStrings("-d", rin.args[1]);
+    try std.testing.expectEqualStrings("--init=false", rin.args[2]);
+    try std.testing.expectEqualStrings("--security-opt", rin.args[3]);
+    try std.testing.expectEqualStrings("no-new-privileges", rin.args[4]);
 }

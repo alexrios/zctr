@@ -100,7 +100,32 @@ pub const RunOptions = struct {
     log_path: ?Bytes,
     detach: bool,
     cgroupfs: bool,
+    keep_id: bool = false,
 };
+
+const CapHeader = extern struct { version: u32, pid: i32 };
+const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+const linux_cap_version_3: u32 = 0x20080522;
+const cap_sys_ptrace_bit: u32 = 1 << 19;
+
+fn loadContainerForRun(cfg_path: [*:0]const u8, keep_id: bool, err: *?*CrunError) ?*Container {
+    if (!keep_id) return libcrun_container_load_from_file(cfg_path, err);
+    // Work around libcrun 1.32 make_container() -> set_init_dumpable(0) racing
+    // with parent openat(/proc/<child>/{uid,gid}_map) in nested keep-id userns.
+    var hdr = CapHeader{ .version = linux_cap_version_3, .pid = 0 };
+    var data: [2]CapData = @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 });
+    const saved = linux.errno(linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&data))) == .SUCCESS and
+        (data[0].effective & cap_sys_ptrace_bit) != 0;
+    if (saved) {
+        var masked = data;
+        masked[0].effective &= ~cap_sys_ptrace_bit;
+        _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&masked));
+    }
+    defer if (saved) {
+        _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
+    };
+    return libcrun_container_load_from_file(cfg_path, err);
+}
 
 pub fn run(arena: mem.Allocator, opts: RunOptions) !u8 {
     std.debug.assert(opts.id.len > 0);
@@ -127,7 +152,7 @@ pub fn run(arena: mem.Allocator, opts: RunOptions) !u8 {
 
     const cfg_raw = try std.fs.path.join(arena, &.{ opts.bundle_path, "config.json" });
     const cfg_z = try dupeZ(arena, cfg_raw);
-    const container = libcrun_container_load_from_file(cfg_z.ptr, &err) orelse {
+    const container = loadContainerForRun(cfg_z.ptr, opts.keep_id, &err) orelse {
         reportAndRelease(&err);
         return error.ContainerStartFailed;
     };

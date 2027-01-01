@@ -194,14 +194,21 @@ pub fn internal(init: std.process.Init, args: []const Bytes) !u8 {
             null;
         if (detached) spec.tty = false;
         try oci.writeConsole(init, spec, cgroup, console_pty);
-        return libcrun.run(arena, .{
+        const rc = try libcrun.run(arena, .{
             .id = id,
             .bundle_path = path,
             .pid_file = try arena.print("{s}/pid", .{path}),
             .log_path = if (detached) try arena.print("{s}/crun.log", .{path}) else null,
             .detach = detached,
             .cgroupfs = cgroup != null,
+            .keep_id = def.spec.keep_uid != 0,
         });
+        // libcrun chowns payload/ to nested container root (subuid) for keep-id;
+        // restore it to outer userns root (host caller) so host `zctr exec` can join it.
+        if (detached and def.spec.keep_uid != 0) {
+            if (group) |path_group| cg.restoreOwner(path_group);
+        }
+        return rc;
     }
     if (detached and linux.errno(linux.setsid()) != .SUCCESS) return error.SessionSetupFailed;
     _ = std.posix.prctl(.SET_NAME, .{@intFromPtr("zctr-watch")}) catch {};
@@ -605,6 +612,21 @@ pub fn execUser(init: std.process.Init, dir: Dir) !users.User {
     return saved.process.user;
 }
 
+fn joinOuterNetns(arena: std.mem.Allocator, pid: i32) !void {
+    const path = try arena.print("/proc/{d}/ns/net\x00", .{pid});
+    const raw_net = linux.open(path[0 .. path.len - 1 :0].ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(raw_net) != .SUCCESS) return error.NetworkNamespaceUnavailable;
+    const net_fd: linux.fd_t = @intCast(raw_net);
+    defer _ = linux.close(net_fd);
+    const ns_get_userns: u32 = 0xb701;
+    const raw_user = linux.ioctl(net_fd, ns_get_userns, 0);
+    if (linux.errno(raw_user) != .SUCCESS) return error.NetworkNamespaceUnavailable;
+    const user_fd: linux.fd_t = @intCast(raw_user);
+    defer _ = linux.close(user_fd);
+    if (linux.errno(linux.setns(user_fd, linux.CLONE.NEWUSER)) != .SUCCESS) return error.NetworkNamespaceUnavailable;
+    if (linux.errno(linux.setns(net_fd, linux.CLONE.NEWNET)) != .SUCCESS) return error.NetworkNamespaceUnavailable;
+}
+
 pub fn execInternal(init: std.process.Init, args: []const Bytes) !u8 {
     if (args.len < 4 or args.len > 5) return error.InvalidBundle;
     const bundle_path = args[0];
@@ -629,6 +651,11 @@ pub fn execInternal(init: std.process.Init, args: []const Bytes) !u8 {
     // Keep the memfd alive if libcrun clones /proc/self/exe before exec.
     if (linux.errno(linux.fcntl(fd, linux.F.SETFD, 0)) != .SUCCESS) return error.ProcessConfigUnavailable;
     try libcrun.ensureCloned();
+    const def = try runtime.definition(id);
+    if (def.spec.keep_uid != 0 and eq(def.spec.network, "pasta")) {
+        const current = try Runtime.state(init.io, arena, bundle_path) orelse return error.ContainerNotRunning;
+        try joinOuterNetns(arena, current.pid);
+    }
     return libcrun.execJson(arena, .{
         .id = id,
         .bundle_path = bundle_path,

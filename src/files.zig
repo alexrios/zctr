@@ -36,11 +36,15 @@ pub fn private(io: Io, parent: Dir, path: Bytes) !Dir {
     return dir;
 }
 
-pub fn atomic(io: Io, dir: Dir, path: Bytes, data: Bytes) !void {
-    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) });
+pub fn atomicMode(io: Io, dir: Dir, path: Bytes, data: Bytes, mode: std.posix.mode_t) !void {
+    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(mode) });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, data);
     try tmp.replace(io);
+}
+
+pub fn atomic(io: Io, dir: Dir, path: Bytes, data: Bytes) !void {
+    return atomicMode(io, dir, path, data, 0o600);
 }
 
 pub fn write(init: std.process.Init, dir: Dir, path: Bytes, value: anytype) !void {

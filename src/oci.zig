@@ -262,12 +262,12 @@ pub fn writeConsole(
                 arena,
                 .limited(64 * 1024),
             ) catch "";
-            try files.atomic(io, .cwd(), "resolv.conf", host_resolv);
+            try files.atomicMode(io, .cwd(), "resolv.conf", host_resolv, 0o644);
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
         } else blk: {
             const links = @import("links.zig");
             const use_local = spec.networks.len != 0 and (!spec.privileged or !@import("networks.zig").outbound(spec.networks));
-            try files.atomic(io, .cwd(), "resolv.conf", if (use_local) links.local_dns else links.external_dns);
+            try files.atomicMode(io, .cwd(), "resolv.conf", if (use_local) links.local_dns else links.external_dns, 0o644);
             break :blk try Io.Dir.cwd().realPathFileAlloc(io, "resolv.conf", arena);
         };
         const target = etc.statFile(io, "resolv.conf", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -291,7 +291,7 @@ pub fn writeConsole(
             stub.close(io);
         }
         const hosts_text = try buildHostsFile(io, arena, spec);
-        try files.atomic(io, .cwd(), "hosts", hosts_text);
+        try files.atomicMode(io, .cwd(), "hosts", hosts_text, 0o644);
         const hsrc = try Io.Dir.cwd().realPathFileAlloc(io, "hosts", arena);
         try mounts.append(arena, .{ .source = hsrc, .type = "bind", .destination = "/etc/hosts", .options = etc_opts });
     }
@@ -316,7 +316,7 @@ pub fn writeConsole(
                 const stub = try etc.createFile(io, "hostname", .{ .truncate = false, .permissions = .fromMode(0o644) });
                 stub.close(io);
             }
-            try files.atomic(io, .cwd(), "hostname", try arena.print("{s}\n", .{spec.hostname}));
+            try files.atomicMode(io, .cwd(), "hostname", try arena.print("{s}\n", .{spec.hostname}), 0o644);
             const hnsrc = try Io.Dir.cwd().realPathFileAlloc(io, "hostname", arena);
             try mounts.append(arena, .{ .source = hnsrc, .type = "bind", .destination = "/etc/hostname", .options = etc_opts });
         }

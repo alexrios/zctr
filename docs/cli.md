@@ -63,6 +63,7 @@ as JSON with environment values redacted. An example for offline work follows.
 | --- | --- |
 | `pull` | `missing`, `always` or `never`. Default `missing`. |
 | `network` | `pasta` or `none`. Default `pasta` for images and `none` for a local root. Named networks and port publishing select pasta. Host networking requires explicit `--network=host`. |
+| `userns` | `auto`, `single`, `private` or `keep-id`. Default `auto`. Explicit `--userns` overrides it; `--privileged` without explicit `--userns` still selects `private`. |
 | `workdir` | Absolute container path. Inherits the image working directory or `/`. |
 | `hostname` | Defaults to `zctr`. Use a valid hostname up to 63 characters. |
 | `env` | List of `NAME=VALUE` strings. Empty by default. |
@@ -141,7 +142,10 @@ the public command, execution phase and elapsed time without printing arguments.
 formatting; `json` writes the final engine error as a JSON object on the last
 line of stderr while earlier progress, runtime messages and application stderr
 remain text. `version --json` includes the architecture, compiler version and
-build mode; `version --short` prints `zctr version <version>`.
+build mode; `version --short` prints `zctr version <version>`. `version` also
+accepts `-f`/`--format` with `json`, `{{json .}}` or Go templates (exposing
+`Client` and `Server` objects with `Version`, `ApiVersion`, `APIVersion`, `Os`
+and `Arch`).
 
 `info` (alias for `system info`) accepts `--json` and `-f`/`--format` with
 `json`, `{{json .}}` or Go templates. Its JSON output merges native fields with
@@ -182,17 +186,18 @@ or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
 - `docker -v` / `docker --version` / `nerdctl --version`: maps to `version`.
   `podman -v` / `podman --version`: maps to `version --short`.
 - `docker info` / `docker version` (and `podman`/`nerdctl` equivalents): maps
-  `-f`/`--format` values matching `json` / `{{json .}}` / `{{ json . }}` on
-  `info` (or containing `json` on `version`) to `--json`, returning the merged
-  `system info --json` / `version --json` object; other `-f`/`--format`
-  templates on `info` are forwarded directly. Unrecognized flags on `version`
-  are ignored; unrecognized flags on `info` are forwarded.
+  `-f`/`--format` values matching `json` / `{{json .}}` / `{{ json . }}` to
+  `--json`, returning the merged `system info --json` / `version --json` object;
+  other `-f`/`--format` templates on `info` and `version` are forwarded
+  directly. Unrecognized flags on `version` are ignored; unrecognized flags on
+  `info` are forwarded.
 - `docker inspect` / `docker inspect --type=image` / `docker image inspect`:
   returns Docker-shaped JSON arrays (`Id`, `Name`, `Created`, `State`,
   `Config.Labels`, `Labels`, `HostConfig`, `NetworkSettings.Ports`,
-  `NetworkSettings.Networks` for containers; `Id`, `RepoTags`, `RepoDigests`
-  for images). Only the `docker` flavor (not `podman`/`nerdctl`) enables these
-  array views automatically without `--format`.
+  `NetworkSettings.Networks` for containers; `Id`, `RepoTags`, `RepoDigests`,
+  `Config` with `Env`/`Cmd`/`Entrypoint`/`WorkingDir`/`User`/`Labels`/
+  `ExposedPorts` for images). Only the `docker` flavor (not `podman`/`nerdctl`)
+  enables these array views automatically without `--format`.
 - `docker network inspect`: returns a Docker array and synthesizes a virtual
   `bridge` entry with default MTU `"1500"`. (Native `network create` accepts
   `-d`/`--driver`, `-o`/`--opt`, and validated `--subnet`/`--gateway`; native
@@ -202,10 +207,13 @@ or `scripts/docker-shim.sh`) translates common CLI idioms directly to native
 - `docker save`: defaults to `--format=docker` (emitting `manifest.json` and
   `repositories`) unless `--format` is passed explicitly.
 - `docker run` / `docker create`: translates `--userns=host` to
-  `--userns=private` (preserving rootless operation). Native flags
-  `--privileged`, `--security-opt`, `--cgroupns`, `--sysctl`, `--device`,
-  `--init=false`, `--net` and `rm -f -v` (`-fv`/`-vf`) pass through unchanged;
-  see [Containers and storage](usage.md#system-containers-dind-and-rootless-kind).
+  `--userns=private` (preserving rootless operation) and `--init` /
+  `--init=true` to `--init=false` (native `zctr run --init=true` still returns
+  `InitUnsupported`). Native flags `--privileged`, `--security-opt` (including
+  `no-new-privileges`, `no-new-privileges=true`, and `no-new-privileges:true`),
+  `--cgroupns`, `--sysctl`, `--device`, `--init=false`, `--net` and `rm -f -v`
+  (`-fv`/`-vf`) pass through unchanged; see
+  [Containers and storage](usage.md#system-containers-dind-and-rootless-kind).
 - `rmi [-f|--force] IMAGE [IMAGE...]` (and `image rm`): removes one or more
   local references (up to 128); `-f`/`--force` removes all references matching
   a `sha256:` digest instead of failing with `AmbiguousImageDigest`.

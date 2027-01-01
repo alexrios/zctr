@@ -17,8 +17,8 @@ It also runs multi-service projects from a Compose file.
 ```sh
 # Debian/Ubuntu (.deb with bundled AppArmor userns profile, starting with v0.8.0)
 ARCH=$(dpkg --print-architecture)
-curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v0.9.0/zctr_0.9.0_linux_${ARCH}.deb"
-sudo apt install "./zctr_0.9.0_linux_${ARCH}.deb"
+curl -fsSLO "https://github.com/alexrios/zctr/releases/download/v0.9.1/zctr_0.9.1_linux_${ARCH}.deb"
+sudo apt install "./zctr_0.9.1_linux_${ARCH}.deb"
 
 # Homebrew on Linux (x86_64 and aarch64 static binary)
 brew install alexrios/tap/zctr

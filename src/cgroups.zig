@@ -312,6 +312,19 @@ pub const Group = struct {
     }
 };
 
+pub fn restoreOwner(group_path: Bytes) void {
+    var payload_buf: [Dir.max_path_bytes]u8 = undefined;
+    const payload = std.fmt.bufPrint(payload_buf[0 .. payload_buf.len - 1], "{s}/payload", .{group_path}) catch return;
+    payload_buf[payload.len] = 0;
+    _ = linux.fchownat(linux.AT.FDCWD, payload_buf[0..payload.len :0].ptr, 0, 0, linux.AT.SYMLINK_NOFOLLOW);
+    for ([_]Bytes{ "cgroup.procs", "cgroup.threads" }) |name| {
+        var file_buf: [Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(file_buf[0 .. file_buf.len - 1], "{s}/payload/{s}", .{ group_path, name }) catch continue;
+        file_buf[path.len] = 0;
+        _ = linux.fchownat(linux.AT.FDCWD, file_buf[0..path.len :0].ptr, 0, 0, linux.AT.SYMLINK_NOFOLLOW);
+    }
+}
+
 pub fn recorded(init: std.process.Init, dir: Dir, id: Bytes) !?Bytes {
     const arena = init.arena.allocator();
     const data = dir.readFileAlloc(init.io, "cgroup", arena, .limited(Dir.max_path_bytes)) catch |err| switch (err) {

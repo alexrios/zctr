@@ -24,7 +24,7 @@ keeps outbound `pasta` access. Stop a container before changing whether it has
 outbound access (`StopToChangeOutboundAccess`). Explicit `host` and `none`
 modes and `--rootfs` containers cannot join a named network.
 
-- `network create [--internal] [--ipv6[=true|false]] [-d|--driver bridge] [-o|--opt KEY=VAL] [--subnet CIDR] [--gateway IP] NAME`
+- `network create [--internal] [--ipv6[=true|false]] [-d|--driver bridge] [-o|--opt KEY=VAL] [--label KEY[=VAL]] [--subnet CIDR] [--gateway IP] NAME`
   assigns one `/24` IPv4 subnet from `10.231.1.0/24` through `10.231.254.0/24`
   and, by default (`--ipv6=true`; note Compose `enable_ipv6` defaults to
   `false`), a matching Unique Local Address (ULA, RFC 4193) IPv6 `/64` subnet
@@ -33,6 +33,8 @@ modes and `--rootfs` containers cannot join a named network.
   `zctr` (`UnsupportedNetworkDriver` otherwise). `-o`/`--opt` (up to **32**
   entries, `InvalidNetworkOption`) persists options such as
   `com.docker.network.driver.mtu` for both native and Docker-view `options`.
+  `--label` (repeatable, validated with the same rules as container labels)
+  persists labels for `inspect`, `ls --json` and `--filter label=...`.
   `--subnet` and `--gateway` (up to **8** each) are validated strictly for
   IPv4 (`0..32`) / IPv6 (`0..128`) CIDR syntax (`InvalidSubnet`), IP literal
   syntax (`InvalidGateway`), and gateway-in-subnet membership when a matching
@@ -50,9 +52,10 @@ modes and `--rootfs` containers cannot join a named network.
 - `network ls [-q|--json|-f|--format FORMAT] [--filter KEY=VALUE]` lists named
   networks. Global `-q` applies unless `-q`/`--quiet`, `--json`, `--format`, or
   `--format=...` is present. `--filter` supports `name=...` (leading `^` /
-  trailing `$` anchor matching, not general regexes) and `driver=bridge|zctr`.
+  trailing `$` anchor matching, not general regexes), `driver=bridge|zctr`,
+  `label=KEY` and `label=KEY=VALUE`.
 - Native `network ls --json` and `network inspect NAME [NAME...]` show `ipv6`,
-  `ipv6_subnet` (or `null`), `options`, and member IDs, names, aliases,
+  `ipv6_subnet` (or `null`), `options`, `labels`, and member IDs, names, aliases,
   IPv4/IPv6 addresses and active state. Single-target `network inspect NAME`
   returns one JSON object; multiple targets validate every name and return a
   JSON array (or a Docker-compatible array/Go-template view when invoked via the

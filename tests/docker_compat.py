@@ -76,22 +76,36 @@ def exercise(root):
     d("network", "create", "-d=bridge",
       "-o", "com.docker.network.bridge.enable_ip_masquerade=true",
       "-o", "com.docker.network.driver.mtu=1450",
+      "--label", "env=ci",
+      "--label", "owner=test",
       "--ipv6", "--subnet", "fc00:f853:ccd:e793::/64", "kind")
     net_id, _ = d("network", "ls", "--filter=name=^kind$", "--format={{.ID}}")
     assert len(net_id) == 32, net_id
+    assert d("network", "ls", "--filter", "label=env=ci", "-q")[0] == "kind"
+    assert d("network", "ls", "--filter", "label=owner", "-q")[0] == "kind"
+    assert d("network", "ls", "--filter", "label=env=other", "-q")[0] == ""
     net_row, _ = d("network", "ls", "--filter", "driver=bridge", "--format", "{{.Name}}\\t{{.Driver}}\\t{{.Scope}}")
     assert net_row == "kind\tbridge\tlocal", net_row
     ninfo = json.loads(d("network", "inspect", "kind")[0])
     assert isinstance(ninfo, list) and ninfo[0]["Name"] == "kind" and ninfo[0]["EnableIPv6"] is True
+    assert ninfo[0]["Labels"] == {"env": "ci", "owner": "test"}, ninfo[0]
     assert d("network", "inspect", "kind", "-f", '{{ index .Options "com.docker.network.driver.mtu" }}')[0] == "1450"
     subnets, _ = d("network", "inspect", "kind", "-f", '{{range (index (index . "IPAM") "Config")}}{{index . "Subnet"}} {{end}}')
     assert "10.231." in subnets and "fd7a:6374:7200:" in subnets, subnets
+
+    # 3b. docker version --format Go templates and JSON
+    ver_json = json.loads(d("version", "--format", "{{json .}}")[0])
+    assert ver_json["version"] and ver_json["os"] == "linux", ver_json
+    assert d("version", "--format", "{{.Server.Version}}")[0] == ver_json["version"]
+    assert d("version", "--format", "{{.Client.APIVersion}}")[0] == "1.47"
 
     # 4. docker image inspect / inspect --type=image
     img_arr = json.loads(d("inspect", "--type=image", "local/compat:v1")[0])
     assert isinstance(img_arr, list) and img_arr[0]["Id"].startswith("sha256:"), img_arr
     assert "local/compat:v1" in img_arr[0]["RepoTags"], img_arr
+    assert "Config" in img_arr[0] and isinstance(img_arr[0]["Config"], dict), img_arr[0]
     assert d("image", "inspect", "-f", "{{ .Id }}", "local/compat:v1")[0] == img_arr[0]["Id"]
+    assert d("image", "inspect", "--format", "{{json .Config.Env}}", "local/compat:v1")[0] == json.dumps(img_arr[0]["Config"]["Env"])
 
     # Native zctr image inspect remains object, not array
     native_img = json.loads(z("image", "inspect", "local/compat:v1")[0])
@@ -155,6 +169,17 @@ def exercise(root):
         cid = ""
         assert z("ps", "-aq")[0] == ""
         assert z("volume", "ls", "-q")[0] == ""
+
+        # docker run --init and --security-opt no-new-privileges (plus =true / :true)
+        if can_private:
+            d("run", "--rm", "--network=none", "--init", "--security-opt", "no-new-privileges",
+              "--userns=single", "--pull=never", "local/compat:v1", "/bin/busybox", "true")
+            d("run", "--rm", "--network=none", "--init=true", "--security-opt", "no-new-privileges:true",
+              "--userns=single", "--pull=never", "local/compat:v1", "/bin/busybox", "true")
+            d("run", "--rm", "--network=none", "--security-opt", "no-new-privileges=true",
+              "--userns=single", "--pull=never", "local/compat:v1", "/bin/busybox", "true")
+            d("run", "--rm", "--network=none", "--security-opt", "no-new-privileges=false",
+              "--userns=single", "--pull=never", "local/compat:v1", "/bin/busybox", "true", code=125)
     finally:
         if cid:
             subprocess.run([binary, "rm", "-f", "-v", cid], env=env, capture_output=True, timeout=15)

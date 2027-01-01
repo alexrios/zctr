@@ -91,12 +91,17 @@ CMD ["sleep","60"]
     config = Path(out("config", "path"))
     assert config == root / "config/zctr/config.json"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(json.dumps(dict(network="none", pull="never", hostname="configured",
+    config.write_text(json.dumps(dict(network="none", pull="never", userns="keep-id", hostname="configured",
                                      env=["B=config", "C=config", "D=private-value"],
                                      workdir="/tmp", log_max_files=2, log_max_size="2KiB",
                                      stop_timeout=0)))
     config.chmod(0o600)
     assert get("config", "show")["env"][-1] == "D=<redacted>"
+    assert get("config", "show")["userns"] == "keep-id"
+    bad_userns = root / "bad-userns.json"
+    bad_userns.write_text('{"userns":"invalid"}')
+    bad_userns.chmod(0o600)
+    run("--config", bad_userns, "config", "show", code=125)
     env = root / "environment"
     env.write_text("C=file\nD=file\n")
     check = 'echo "$A:$B:$C:$D:$PWD:$(/bin/busybox hostname):$1"'

@@ -198,13 +198,56 @@ fn df(init: std.process.Init, json: bool) !u8 {
     return 0;
 }
 
-pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
-    if (eq(cmd, "version")) {
-        if (args.len == 1 and eq(args[0], "--json")) return files.json(init, .{ .version = version, .os = "linux", .arch = arch, .zig = builtin.zig_version_string, .optimize = @tagName(builtin.mode) });
-        if (args.len == 1 and eq(args[0], "--short")) return files.stdout(init, "zctr version {s}\n", .{version});
-        if (args.len != 0) return error.Usage;
-        return files.stdout(init, "zctr {s} linux/{s} (Zig {s}, {t})\n", .{ version, arch, builtin.zig_version_string, builtin.mode });
+fn versionCmd(init: std.process.Init, args: []const Bytes) !u8 {
+    const arena = init.arena.allocator();
+    const tmpl_mod = @import("template.zig");
+    var mode: enum { text, short, json, template } = .text;
+    var tmpl: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (eq(args[i], "--json")) {
+            if (mode == .template or mode == .short) return error.ConflictingOutputOptions;
+            mode = .json;
+        } else if (eq(args[i], "--short")) {
+            if (mode != .text) return error.ConflictingOutputOptions;
+            mode = .short;
+        } else if (try Options.value(args, &i, "--format") orelse try Options.value(args, &i, "-f")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (eq(trimmed, "json") or eq(trimmed, "{{json .}}") or eq(trimmed, "{{ json . }}")) {
+                if (mode == .template or mode == .short) return error.ConflictingOutputOptions;
+                mode = .json;
+            } else {
+                if (mode != .text) return error.ConflictingOutputOptions;
+                try tmpl_mod.validate(arena, raw);
+                mode = .template;
+                tmpl = raw;
+            }
+        } else return error.Usage;
     }
+    return switch (mode) {
+        .text => files.stdout(init, "zctr {s} linux/{s} (Zig {s}, {t})\n", .{ version, arch, builtin.zig_version_string, builtin.mode }),
+        .short => files.stdout(init, "zctr version {s}\n", .{version}),
+        .json => files.json(init, .{ .version = version, .os = "linux", .arch = arch, .zig = builtin.zig_version_string, .optimize = @tagName(builtin.mode) }),
+        .template => blk: {
+            const payload = .{
+                .version = version,
+                .os = "linux",
+                .arch = arch,
+                .zig = builtin.zig_version_string,
+                .optimize = @tagName(builtin.mode),
+                .Client = .{ .Version = version, .ApiVersion = "1.47", .APIVersion = "1.47", .Os = "linux", .Arch = arch },
+                .Server = .{ .Version = version, .ApiVersion = "1.47", .APIVersion = "1.47", .Os = "linux", .Arch = arch },
+            };
+            const json_raw = try std.json.Stringify.valueAlloc(arena, payload, .{});
+            const root_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_raw, .{});
+            const rendered = try tmpl_mod.render(arena, tmpl.?, .{ .root = root_val });
+            break :blk files.stdout(init, "{s}\n", .{rendered});
+        },
+    };
+}
+
+pub fn run(init: std.process.Init, cmd: Bytes, args: []const Bytes) !u8 {
+    if (eq(cmd, "version")) return versionCmd(init, args);
     if (eq(cmd, "info")) return info(init, args);
     if (args.len == 0) return error.Usage;
     if (eq(cmd, "generate") and args.len == 2 and eq(args[0], "systemd")) return generate(init, args[1]);

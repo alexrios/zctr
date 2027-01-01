@@ -39,6 +39,15 @@ pub fn dockerImageJson(init: std.process.Init, input: Bytes) !std.json.Value {
         .Architecture = img.platform.architecture,
         .Os = img.platform.os,
         .Created = img.config.created orelse "",
+        .Config = .{
+            .Env = img.defaults.Env,
+            .Cmd = img.defaults.Cmd,
+            .Entrypoint = img.defaults.Entrypoint,
+            .WorkingDir = img.defaults.WorkingDir orelse "",
+            .User = img.defaults.User orelse "",
+            .Labels = img.defaults.Labels,
+            .ExposedPorts = img.defaults.ExposedPorts,
+        },
     };
     const raw = try std.json.Stringify.valueAlloc(arena, doc, .{});
     return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});

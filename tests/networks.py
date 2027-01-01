@@ -115,6 +115,24 @@ def exercise(root):
     assert len(set(ips)) == 8
     for cid in ids:
         z("rm", cid)
+    # Verify detached keep-id + named network exec stays in the container netns
+    # and /etc/resolv.conf is world-readable (0644) for non-root users.
+    nnp_active = "NoNewPrivs:\t1" in Path("/proc/self/status").read_text()
+    if (not nnp_active and Path("/usr/bin/newuidmap").exists() and Path("/usr/bin/newgidmap").exists()
+            and os.getuid() < 65536 and 0 < os.getgid() < 65536):
+        kid = z("run", "-d", "--name", "kid", "--pull=never", "--stop-timeout=0",
+                "--network=public", "--userns=keep-id", "nettest", bb, "sleep", "30")
+        owned.add(kid)
+        try:
+            kpid = json.loads(z("inspect", kid))["pid"]
+            host_ns = os.readlink("/proc/self/ns/net")
+            ctr_ns = os.readlink(f"/proc/{kpid}/ns/net")
+            exec_ns = z("exec", kid, bb, "readlink", "/proc/self/ns/net")
+            assert exec_ns == ctr_ns and exec_ns != host_ns, (host_ns, ctr_ns, exec_ns)
+            assert z("exec", kid, bb, "stat", "-c", "%a", "/etc/resolv.conf") == "644"
+            z("exec", kid, bb, "cat", "/etc/resolv.conf")
+        finally:
+            remove(kid)
     net("rm", "public")
     assert not list((root / "run/zctr/links").iterdir())
     assert not list((root / "run/zctr/containers").iterdir())

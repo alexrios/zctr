@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     });
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip executable debug information");
-    const version = b.option([]const u8, "version", "Release version string") orelse "0.9.0-dev";
+    const version = b.option([]const u8, "version", "Release version string") orelse "0.9.1-dev";
     const linkage: ?std.builtin.LinkMode = b.option(std.builtin.LinkMode, "linkage", "Executable link mode") orelse
         if (target.result.abi.isMusl()) .static else null;
 

@@ -58,6 +58,7 @@ const Network = struct {
     ipv6: bool = false,
     owner: ?Bytes = null,
     options: []const Bytes = &.{},
+    labels: []const Bytes = &.{},
 };
 
 const Member = struct {
@@ -99,7 +100,7 @@ fn list(runtime: *Runtime, dir: Dir) ![]const Network {
     return result.items;
 }
 
-fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, owner: ?Bytes, options: []const Bytes) !void {
+fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, owner: ?Bytes, options: []const Bytes, labels: []const Bytes) !void {
     if (!valid(name)) return error.InvalidNetwork;
     var taken: [256]bool = @splat(false);
     for (try list(runtime, dir)) |n| {
@@ -118,6 +119,7 @@ fn create(runtime: *Runtime, dir: Dir, name: Bytes, internal: bool, ipv6: bool, 
         .ipv6 = ipv6,
         .owner = owner,
         .options = options,
+        .labels = labels,
     });
 }
 
@@ -343,6 +345,29 @@ fn optionsObject(arena: mem.Allocator, opts: []const Bytes) !std.json.Value {
     return .{ .object = obj };
 }
 
+fn labelsObject(arena: mem.Allocator, labels: []const Bytes) !std.json.Value {
+    var obj = std.json.ObjectMap.empty;
+    for (labels) |raw| {
+        const pair = mem.cutScalar(u8, raw, '=') orelse continue;
+        try obj.put(arena, pair[0], .{ .string = pair[1] });
+    }
+    return .{ .object = obj };
+}
+
+fn matchesLabelFilters(filters: []const Bytes, labels: []const Bytes) bool {
+    for (filters) |filter| {
+        const pair = mem.cutScalar(u8, filter, '=');
+        const found = for (labels) |raw| {
+            const kv = mem.cutScalar(u8, raw, '=') orelse continue;
+            if (pair) |p| {
+                if (eq(kv[0], p[0]) and eq(kv[1], p[1])) break true;
+            } else if (eq(kv[0], filter)) break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
+
 fn dockerNetworkJson(
     arena: mem.Allocator,
     runtime: *Runtime,
@@ -377,6 +402,7 @@ fn dockerNetworkJson(
     try obj.put(arena, "EnableIPv6", .{ .bool = net.ipv6 });
     try obj.put(arena, "Internal", .{ .bool = net.internal });
     try obj.put(arena, "Options", try optionsObject(arena, net.options));
+    try obj.put(arena, "Labels", try labelsObject(arena, net.labels));
     var ipam = std.json.ObjectMap.empty;
     try ipam.put(arena, "Driver", .{ .string = "default" });
     try ipam.put(arena, "Config", .{ .array = cfg_arr });
@@ -394,6 +420,7 @@ fn syntheticBridge(arena: mem.Allocator) !std.json.Value {
     try obj.put(arena, "EnableIPv6", .{ .bool = false });
     try obj.put(arena, "Internal", .{ .bool = false });
     try obj.put(arena, "Options", try optionsObject(arena, &.{}));
+    try obj.put(arena, "Labels", .{ .object = std.json.ObjectMap.empty });
     var ipam = std.json.ObjectMap.empty;
     try ipam.put(arena, "Driver", .{ .string = "default" });
     try ipam.put(arena, "Config", .{ .array = std.json.Array.init(arena) });
@@ -426,6 +453,7 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
             var internal = false;
             var ipv6 = true;
             var net_opts: std.ArrayList(Bytes) = .empty;
+            var raw_labels: std.ArrayList(Bytes) = .empty;
             var subnets: std.ArrayList(ParsedCidr) = .empty;
             var gateways: std.ArrayList(ParsedIp) = .empty;
             var pos: usize = 1;
@@ -442,6 +470,8 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                 } else if (try Options.value(args, &pos, "--opt") orelse try Options.value(args, &pos, "-o")) |kv| {
                     if (mem.cutScalar(u8, kv, '=') == null or net_opts.items.len >= 32) return error.InvalidNetworkOption;
                     try net_opts.append(arena, kv);
+                } else if (try Options.value(args, &pos, "--label")) |kv| {
+                    try raw_labels.append(arena, kv);
                 } else if (try Options.value(args, &pos, "--subnet")) |v| {
                     if (subnets.items.len >= 8) return error.InvalidNetworkOption;
                     try subnets.append(arena, try parseCidr(v));
@@ -453,8 +483,9 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
             }
             if (args.len < 2 or pos != args.len - 1) return error.Usage;
             try validateGateways(subnets.items, gateways.items);
+            const labels = try Options.mergeLabels(arena, null, raw_labels.items);
             const name = args[pos];
-            try create(&runtime, dir, name, internal, ipv6, null, net_opts.items);
+            try create(&runtime, dir, name, internal, ipv6, null, net_opts.items, labels);
             try out.print("{s}\n", .{name});
         } else if (eq(cmd, "connect") or eq(cmd, "disconnect")) {
             const id = try change(&runtime, dir, args[1..], eq(cmd, "connect"));
@@ -470,6 +501,7 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
             var fmt: ?Bytes = null;
             var name_filter: ?Bytes = null;
             var driver_filter: ?Bytes = null;
+            var label_filters: std.ArrayList(Bytes) = .empty;
             var targets: std.ArrayList(Bytes) = .empty;
             if (ls) {
                 var pos: usize = 1;
@@ -485,6 +517,8 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                             name_filter = pair[1];
                         } else if (eq(pair[0], "driver")) {
                             driver_filter = pair[1];
+                        } else if (eq(pair[0], "label")) {
+                            try label_filters.append(arena, pair[1]);
                         } else return error.InvalidFilter;
                     } else if (try Options.value(args, &pos, "--format") orelse try Options.value(args, &pos, "-f")) |raw| {
                         // On `network ls`, `-f` may be either `--filter` (KEY=VAL) or Docker's format.
@@ -494,6 +528,8 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                                     name_filter = pair[1];
                                 } else if (eq(pair[0], "driver")) {
                                     driver_filter = pair[1];
+                                } else if (eq(pair[0], "label")) {
+                                    try label_filters.append(arena, pair[1]);
                                 } else return error.InvalidFilter;
                                 continue;
                             }
@@ -569,6 +605,7 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                     if (ls) {
                         if (name_filter) |pat| if (!matchAnchored(net.name, pat)) continue;
                         if (driver_filter) |drv| if (!eq(drv, "bridge") and !eq(drv, "zctr")) continue;
+                        if (label_filters.items.len > 0 and !matchesLabelFilters(label_filters.items, net.labels)) continue;
                     }
                     const peers = try members(&runtime, entries, net);
                     if (remove or prune) {
@@ -597,6 +634,7 @@ pub fn runMode(init: std.process.Init, args: []const Bytes, docker_mode: bool) !
                             .ipv6_subnet = if (net.ipv6) try arena.print("fd7a:6374:7200:{x}::/64", .{net.prefix}) else null,
                             .internal = net.internal,
                             .options = try nativeOptionsObject(arena, net.options),
+                            .labels = try labelsObject(arena, net.labels),
                             .containers = peers,
                         };
                         if (array_mode and emitted != 0) try out.writeByte(',');
@@ -621,7 +659,7 @@ pub fn projectCreate(runtime: *Runtime, name: Bytes, owner: Bytes, internal: boo
     const dir = try directory(runtime);
     defer dir.close(runtime.init.io);
     const info = read(runtime, dir, name) catch |err| switch (err) {
-        error.NetworkNotFound => return create(runtime, dir, name, internal, ipv6, owner, &.{}),
+        error.NetworkNotFound => return create(runtime, dir, name, internal, ipv6, owner, &.{}, &.{}),
         else => return err,
     };
     if (!eq(info.owner orelse "", owner)) return error.NetworkOwnedOutsideProject;

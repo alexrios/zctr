@@ -46,7 +46,7 @@ pub const Spec = struct {
     hostname: Bytes = "zctr",
     user: Bytes = "",
     groups: []const Bytes = &.{},
-    userns: enum { auto, single, private, @"keep-id" } = .auto,
+    userns: Config.Userns = .auto,
     privileged: bool = false,
     seccomp_unconfined: bool = false,
     cgroupns: enum { host, private } = .host,
@@ -276,6 +276,8 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
     const arena = init.arena.allocator();
     var opt: Options = .{ .workdir = cfg.workdir, .policy = cfg.pull, .default_env = cfg.env };
     opt.spec.stop_timeout = cfg.stop_timeout;
+    opt.spec.userns = cfg.userns;
+    var userns_explicit = false;
     if (cfg.hostname) |hostname| opt.spec.hostname = hostname;
     const logging = try cfg.logging();
     var pos: usize = 0;
@@ -332,7 +334,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
         } else if (try value(args, &pos, "--security-opt")) |v| {
             if (eq(v, "seccomp=unconfined")) {
                 opt.spec.seccomp_unconfined = true;
-            } else if (!eq(v, "apparmor=unconfined") and !eq(v, "label=disable")) {
+            } else if (!eq(v, "apparmor=unconfined") and !eq(v, "label=disable") and !eq(v, "no-new-privileges") and !eq(v, "no-new-privileges=true") and !eq(v, "no-new-privileges:true")) {
                 return error.InvalidSecurityOpt;
             }
         } else if (try value(args, &pos, "--cgroupns")) |v| {
@@ -370,6 +372,7 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
             opt.spec.hostname = v;
         } else if (try value(args, &pos, "--userns")) |v| {
             opt.spec.userns = std.meta.stringToEnum(@TypeOf(opt.spec.userns), v) orelse return error.InvalidUserNamespace;
+            userns_explicit = true;
         } else if (try value(args, &pos, "--group-add")) |v| {
             try groups.append(arena, v);
         } else if (try value(args, &pos, "--cap-add")) |v| {
@@ -447,10 +450,10 @@ pub fn configured(init: std.process.Init, args: []const Bytes, mode: Mode, cfg: 
         try config.validate();
     }
     if (opt.spec.privileged) {
-        if (mode != .exec and (opt.spec.userns == .single or opt.spec.userns == .@"keep-id")) {
+        if (mode != .exec and userns_explicit and (opt.spec.userns == .single or opt.spec.userns == .@"keep-id")) {
             return error.PrivilegedRequiresPrivateUserns;
         }
-        if (opt.spec.userns == .auto) opt.spec.userns = .private;
+        if (!userns_explicit or opt.spec.userns == .auto) opt.spec.userns = .private;
         if (!cgroupns_explicit) opt.spec.cgroupns = .private;
     }
     const sysctl_out = try arena.alloc(Bytes, sysctl_map.count());
