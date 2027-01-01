@@ -41,7 +41,7 @@ produced byte-identical tarballs for both targets. A clean install under a
 temporary home ran Alpine 3.25.1. Those historical `92f2394` packages targeted
 glibc 2.36 and external crun 1.14.1, and no binary release was uploaded.
 
-**Current baseline (`0.10.0`):** Milestones 19–27 add
+**Current baseline (`0.11.0`):** Milestones 19–27 add
 `tests/buildah_parity.py`, `tests/skopeo_parity.py`, `tests/api.py`,
 `tests/buildkit.py`, `tests/compose_ergonomics.py`, `tests/host_gateway.py`,
 `tests/trust_ci.py`, `tests/privileged.py`, `tests/docker_compat.py`,
