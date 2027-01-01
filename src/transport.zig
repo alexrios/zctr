@@ -454,7 +454,18 @@ const Input = struct {
     }
 
     fn fetch(self: *Input, expected: Descriptor, limit: usize) !void {
-        const desc = try self.get(try self.store.blobPath(expected.digest), limit);
+        const inline_bytes = try expected.decodeInlineData(self.store.arena, limit);
+        const desc = self.get(try self.store.blobPath(expected.digest), limit) catch |err| switch (err) {
+            error.FileNotFound, error.MissingArchiveEntry => {
+                if (inline_bytes) |data| {
+                    const put = try self.store.put(expected.mediaType, data);
+                    if (!eq(put.digest, expected.digest)) return error.DigestMismatch;
+                    return;
+                }
+                return err;
+            },
+            else => return err,
+        };
         if (!eq(desc.digest, expected.digest)) return error.DigestMismatch;
         if (desc.size != expected.size) return error.SizeMismatch;
     }
@@ -469,6 +480,42 @@ const Input = struct {
         for (img.layers) |desc| try self.fetch(desc, image.max_compressed);
         try @import("unpacked.zig").verify(self.store, img);
         return img;
+    }
+
+    fn loadEntry(self: *Input, entry: Descriptor, depth: u8) anyerror!Bytes {
+        if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
+        if (image.Document.validManifest(entry.mediaType)) {
+            return (try self.loadSingle(entry)).digest;
+        }
+        if (!image.Document.validIndex(entry.mediaType)) return error.UnsupportedManifest;
+        try self.fetch(entry, image.max_json);
+        const top = try self.store.document(try self.store.metadata(.manifests, entry.digest, entry.size));
+        const nested = top.manifests orelse return error.InvalidLayout;
+        if (self.store.target) |plat| {
+            for (nested) |child| {
+                const cp = child.platform orelse continue;
+                if (cp.matches(plat) and image.Document.validManifest(child.mediaType)) {
+                    return (try self.loadSingle(child)).digest;
+                }
+            }
+            for (nested) |child| {
+                if (!image.Document.validIndex(child.mediaType)) continue;
+                if (child.platform) |cp| if (!cp.matches(plat)) continue;
+                return self.loadEntry(child, depth + 1) catch |err| switch (err) {
+                    error.NoMatchingPlatform => continue,
+                    else => return err,
+                };
+            }
+            return error.NoMatchingPlatform;
+        }
+        const saved_target = self.store.target;
+        self.store.target = null;
+        defer self.store.target = saved_target;
+        for (nested) |child| {
+            if (!image.Document.validManifest(child.mediaType) and !image.Document.validIndex(child.mediaType)) continue;
+            _ = try self.loadEntry(child, depth + 1);
+        }
+        return entry.digest;
     }
 
     fn load(self: *Input, name: *?Bytes) !Bytes {
@@ -505,15 +552,36 @@ const Input = struct {
             if (filtered_entry == null) return error.ImageReferenceNotFound;
         }
 
-        if (filtered_entry == null and manifests.len > 1) {
-            for (manifests) |m| {
+        if (filtered_entry) |sel| {
+            if (!image.Document.validManifest(sel.mediaType) and !image.Document.validIndex(sel.mediaType)) {
+                return error.UnsupportedManifest;
+            }
+            if (name.* == null) {
+                for (labels.manifests) |label| if (eq(label.digest, sel.digest)) {
+                    if (label.annotations) |anno| name.* = anno.@"org.opencontainers.image.ref.name";
+                    break;
+                };
+            }
+            return self.loadEntry(sel, 0);
+        }
+
+        var runnable: std.ArrayList(Descriptor) = .empty;
+        for (manifests) |m| {
+            if (image.Document.validManifest(m.mediaType) or image.Document.validIndex(m.mediaType)) {
+                try runnable.append(arena, m);
+            }
+        }
+        if (runnable.items.len == 0) return error.UnsupportedManifest;
+
+        if (runnable.items.len > 1) {
+            for (runnable.items) |m| {
                 if (m.platform == null) return error.TagRequired;
             }
             if (self.store.target == null) {
-                for (manifests) |entry| {
+                for (runnable.items) |entry| {
                     var sub_input = self.*;
                     sub_input.store.target = null;
-                    _ = try sub_input.loadSingle(entry);
+                    _ = try sub_input.loadEntry(entry, 0);
                 }
                 if (name.* == null) {
                     for (labels.manifests) |label| if (label.annotations) |anno| if (anno.@"org.opencontainers.image.ref.name") |ref_name| {
@@ -526,29 +594,24 @@ const Input = struct {
             }
         }
 
-        const selected = filtered_entry orelse if (manifests.len == 1) manifests[0] else try image.Document.select(manifests, self.store.target.?);
+        const selected = if (runnable.items.len == 1) runnable.items[0] else blk: {
+            const plat = self.store.target.?;
+            for (runnable.items) |entry| {
+                if (image.Document.validManifest(entry.mediaType) and entry.platform.?.matches(plat)) break :blk entry;
+            }
+            for (runnable.items) |entry| {
+                if (!image.Document.validIndex(entry.mediaType)) continue;
+                if (entry.platform.?.matches(plat)) break :blk entry;
+            }
+            return error.NoMatchingPlatform;
+        };
         if (name.* == null) {
             for (labels.manifests) |label| if (eq(label.digest, selected.digest)) {
                 if (label.annotations) |anno| name.* = anno.@"org.opencontainers.image.ref.name";
                 break;
             };
         }
-        try self.fetch(selected, image.max_json);
-        const top = try self.store.document(try self.store.metadata(.manifests, selected.digest, selected.size));
-        if (top.manifests) |nested| {
-            if (self.store.target) |plat| {
-                const chosen = try image.Document.select(nested, plat);
-                const img = try self.loadSingle(chosen);
-                return img.digest;
-            }
-            const saved_target = self.store.target;
-            self.store.target = null;
-            defer self.store.target = saved_target;
-            for (nested) |entry| _ = try self.loadSingle(entry);
-            return selected.digest;
-        }
-        const img = try self.loadSingle(selected);
-        return img.digest;
+        return self.loadEntry(selected, 0);
     }
 
     fn docker(self: *Input, name: *?Bytes) !image.Image {

@@ -231,6 +231,7 @@ pub fn uploadBlob(store: *image.Store, base: Bytes, desc: image.Descriptor) !boo
 }
 
 pub fn uploadBlobFrom(store: *image.Store, base: Bytes, desc: image.Descriptor, mount_from: ?Bytes) !bool {
+    if (desc.isNonDistributable()) return false;
     const file = try store.dir.openFile(store.io, try store.blobPath(desc.digest), .{ .follow_symlinks = false });
     defer file.close(store.io);
     return uploadLocalFile(&store.client.?, base, file, desc.size, desc.digest, mount_from);

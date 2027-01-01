@@ -63,6 +63,7 @@ pub fn launchOptions(init: std.process.Init, selected: Options, create: bool, re
         opt.spec.digest = img.?.digest;
     }
     try opt.resolve(init, if (img) |i| i.defaults else .{});
+    opt.spec.annotations = try Options.resolveImageAnnotations(arena, img, opt.spec.labels);
     try users.select(init, &opt.spec, opt.user == null);
     const temporary = opt.remove or (opt.spec.restart.mode == .no and !create and !opt.detached and (opt.name == null or opt.local));
     const bundle = try runtime.create(.{

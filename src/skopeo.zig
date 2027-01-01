@@ -113,6 +113,102 @@ pub fn listTags(init: std.process.Init, args: []const Bytes) !u8 {
     return files.json(init, .{ .Repository = repo_name, .Tags = tags });
 }
 
+const ResolvedRemote = struct { desc: image.Descriptor, raw: Bytes, doc: image.Document };
+
+fn resolveRemoteIndex(
+    arena: mem.Allocator,
+    client: *registry.Client,
+    entries: []const image.Descriptor,
+    target: image.Platform,
+    depth: u8,
+) anyerror!ResolvedRemote {
+    if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
+    for (entries) |entry| {
+        const platform = entry.platform orelse continue;
+        if (!platform.matches(target) or !image.Document.validManifest(entry.mediaType)) continue;
+        const raw = if (try entry.decodeInlineData(arena, image.max_json)) |bytes| bytes else blk: {
+            const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+            try sub.content.check(entry.digest, entry.size);
+            const doc_check = try parseDoc(arena, sub.data);
+            try image.verifyMediaType(sub.content_type, doc_check.mediaType);
+            break :blk sub.data;
+        };
+        const sub_doc = try parseDoc(arena, raw);
+        return .{ .desc = entry, .raw = raw, .doc = sub_doc };
+    }
+    for (entries) |entry| {
+        if (!image.Document.validIndex(entry.mediaType)) continue;
+        if (entry.platform) |p| if (!p.matches(target)) continue;
+        const raw = if (try entry.decodeInlineData(arena, image.max_json)) |bytes| bytes else blk: {
+            const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+            try sub.content.check(entry.digest, entry.size);
+            const doc_check = try parseDoc(arena, sub.data);
+            try image.verifyMediaType(sub.content_type, doc_check.mediaType);
+            break :blk sub.data;
+        };
+        const sub_doc = try parseDoc(arena, raw);
+        if (sub_doc.manifests) |nested| {
+            return resolveRemoteIndex(arena, client, nested, target, depth + 1) catch |err| switch (err) {
+                error.NoMatchingPlatform => continue,
+                else => return err,
+            };
+        }
+    }
+    return error.NoMatchingPlatform;
+}
+
+fn pullRemoteEntry(store: *image.Store, client: *registry.Client, entry: image.Descriptor, depth: u8) anyerror!void {
+    if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
+    if (!image.Document.validManifest(entry.mediaType) and !image.Document.validIndex(entry.mediaType)) return;
+    const raw = if (try entry.decodeInlineData(store.arena, image.max_json)) |bytes| bytes else blk: {
+        const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+        try sub.content.check(entry.digest, entry.size);
+        break :blk sub.data;
+    };
+    try store.save(try store.blobPath(entry.digest), raw);
+    const sub_doc = try store.document(raw);
+    if (sub_doc.manifests) |nested| {
+        for (nested) |child| try pullRemoteEntry(store, client, child, depth + 1);
+        return;
+    }
+    store.target = null;
+    const img = try store.inspect(entry.digest);
+    for (img.layers) |l| try store.ensureLayer(l);
+}
+
+fn pullRemoteIndexForTarget(store: *image.Store, client: *registry.Client, entries: []const image.Descriptor, target: image.Platform, depth: u8) anyerror!image.Descriptor {
+    if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
+    for (entries) |entry| {
+        const platform = entry.platform orelse continue;
+        if (!platform.matches(target) or !image.Document.validManifest(entry.mediaType)) continue;
+        const raw = if (try entry.decodeInlineData(store.arena, image.max_json)) |bytes| bytes else blk: {
+            const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+            try sub.content.check(entry.digest, entry.size);
+            break :blk sub.data;
+        };
+        try store.save(try store.blobPath(entry.digest), raw);
+        return entry;
+    }
+    for (entries) |entry| {
+        if (!image.Document.validIndex(entry.mediaType)) continue;
+        if (entry.platform) |p| if (!p.matches(target)) continue;
+        const raw = if (try entry.decodeInlineData(store.arena, image.max_json)) |bytes| bytes else blk: {
+            const sub = try client.get(.manifests, entry.digest, null, image.max_json);
+            try sub.content.check(entry.digest, entry.size);
+            break :blk sub.data;
+        };
+        try store.save(try store.blobPath(entry.digest), raw);
+        const sub_doc = try store.document(raw);
+        if (sub_doc.manifests) |nested| {
+            return pullRemoteIndexForTarget(store, client, nested, target, depth + 1) catch |err| switch (err) {
+                error.NoMatchingPlatform => continue,
+                else => return err,
+            };
+        }
+    }
+    return error.NoMatchingPlatform;
+}
+
 pub fn inspectRemote(init: std.process.Init, raw_name: Bytes, platform: ?image.Platform, raw_mode: bool, config_only: bool) !u8 {
     const arena = init.arena.allocator();
     const stripped = mem.cutPrefix(u8, raw_name, "docker://") orelse raw_name;
@@ -131,24 +227,24 @@ pub fn inspectRemote(init: std.process.Init, raw_name: Bytes, platform: ?image.P
     var manifest_bytes = top.data;
     var doc = top_doc;
     if (top_doc.manifests) |entries| {
-        const selected = try image.Document.select(entries, platform orelse .{});
-        const sub = try client.get(.manifests, selected.digest, null, image.max_json);
-        try sub.content.check(selected.digest, selected.size);
-        manifest_digest = selected.digest;
-        manifest_bytes = sub.data;
-        doc = try parseDoc(arena, sub.data);
-        try image.verifyMediaType(sub.content_type, doc.mediaType);
+        const resolved = try resolveRemoteIndex(arena, &client, entries, platform orelse .{}, 0);
+        manifest_digest = resolved.desc.digest;
+        manifest_bytes = resolved.raw;
+        doc = resolved.doc;
     }
     if (raw_mode and !config_only) {
         return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, manifest_bytes, "\r\n")});
     }
     const cfg_desc = doc.config orelse return error.MissingConfig;
-    const cfg_res = try client.get(.blobs, cfg_desc.digest, null, image.max_json);
-    try cfg_res.content.check(cfg_desc.digest, cfg_desc.size);
+    const cfg_data = if (try cfg_desc.decodeInlineData(arena, image.max_json)) |bytes| bytes else blk: {
+        const cfg_res = try client.get(.blobs, cfg_desc.digest, null, image.max_json);
+        try cfg_res.content.check(cfg_desc.digest, cfg_desc.size);
+        break :blk cfg_res.data;
+    };
     if (config_only) {
-        return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, cfg_res.data, "\r\n")});
+        return files.stdout(init, "{s}\n", .{mem.trimEnd(u8, cfg_data, "\r\n")});
     }
-    const parsed_cfg = try std.json.parseFromSliceLeaky(image.Config, arena, cfg_res.data, .{ .ignore_unknown_fields = true });
+    const parsed_cfg = try std.json.parseFromSliceLeaky(image.Config, arena, cfg_data, .{ .ignore_unknown_fields = true });
     var defaults = parsed_cfg.config orelse image.Defaults{};
     const env = defaults.Env orelse &.{};
     const keys = try arena.alloc(Bytes, env.len);
@@ -590,8 +686,11 @@ fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingest
             store.publish_reference = false;
             store.quiet = true;
             const doc = try store.document(top.data);
+            const saved_client = store.client;
+            store.client = client;
+            defer store.client = saved_client;
             const selected_entry: ?image.Descriptor = if (doc.manifests) |entries|
-                (if (opt.all) null else try image.Document.select(entries, opt.platform orelse image.Platform{}))
+                (if (opt.all) null else try pullRemoteIndexForTarget(&store, &client, entries, opt.platform orelse image.Platform{}, 0))
             else
                 null;
             if (need_sig) {
@@ -610,20 +709,12 @@ fn ingestSource(init: std.process.Init, src: Endpoint, opt: CopyOptions) !Ingest
             if (doc.manifests) |entries| {
                 if (opt.all) {
                     for (entries) |entry| {
-                        const sub = try client.get(.manifests, entry.digest, null, image.max_json);
-                        try sub.content.check(entry.digest, entry.size);
-                        try store.save(try store.blobPath(entry.digest), sub.data);
-                        store.target = null;
-                        const img = try store.inspect(entry.digest);
-                        for (img.layers) |l| try store.ensureLayer(l);
+                        try pullRemoteEntry(&store, &client, entry, 0);
                     }
                     return .{ .digest = top_digest, .src_ref = ref };
                 }
                 const selected = selected_entry.?;
                 store.target = opt.platform orelse image.Platform{};
-                const sub = try client.get(.manifests, selected.digest, null, image.max_json);
-                try sub.content.check(selected.digest, selected.size);
-                try store.save(try store.blobPath(selected.digest), sub.data);
                 const img = try store.inspect(selected.digest);
                 for (img.layers) |l| try store.ensureLayer(l);
                 return .{ .digest = img.manifest_digest, .src_ref = ref };

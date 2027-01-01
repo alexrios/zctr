@@ -201,7 +201,8 @@ pub fn resolve(init: std.process.Init, root: Io.Dir, spec: Spec) !User {
     const data = try database(init, root, "group");
     if (group.len != 0) result.gid = try groupId(data, group);
     var ids: std.ArrayList(u32) = .empty;
-    if (spec.userns != .single and group.len == 0 and uname != null) {
+    const numeric_user = name.len != 0 and numeric(name) != null;
+    if (spec.userns != .single and !numeric_user and group.len == 0 and uname != null) {
         lines = mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             var parts = mem.splitScalar(u8, line, ':');

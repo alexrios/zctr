@@ -137,3 +137,7 @@ run = "python3 tests/oci_conformance.py zig-out/bin/zctr"
 [tasks.test-distribution]
 depends = ["build"]
 run = "python3 tests/oci_distribution.py zig-out/bin/zctr"
+
+[tasks.test-image]
+depends = ["build"]
+run = "python3 tests/oci_image.py zig-out/bin/zctr"

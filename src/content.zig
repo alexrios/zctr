@@ -58,3 +58,43 @@ pub fn resumeCopy(io: std.Io, reader: *std.Io.Reader, dest: ?std.Io.File, limit:
     }
     return .{ .size = size, .digest = formatHash(sha.finalResult()) };
 }
+
+/// Computes the OCI Image Spec ChainID for a non-empty ordered list of DiffIDs:
+/// ChainID(L0) = L0, ChainID(L0..Ln) = sha256(ChainID(L0..Ln-1) + " " + Ln).
+pub fn chainId(arena: std.mem.Allocator, diff_ids: []const []const u8) ![]const u8 {
+    if (diff_ids.len == 0) return error.EmptyDiffIds;
+    try validate(diff_ids[0]);
+    var acc: []const u8 = try arena.dupe(u8, diff_ids[0]);
+    for (diff_ids[1..]) |d| {
+        try validate(d);
+        var sha = Sha256.init(.{});
+        sha.update(acc);
+        sha.update(" ");
+        sha.update(d);
+        const next = formatHash(sha.finalResult());
+        acc = try arena.dupe(u8, &next);
+    }
+    return acc;
+}
+
+test "chainId matches OCI Image Spec formula" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const l0 = hash("layer-0");
+    const l1 = hash("layer-1");
+    const single = try chainId(arena, &.{&l0});
+    try std.testing.expectEqualStrings(&l0, single);
+
+    const combined = try chainId(arena, &.{ &l0, &l1 });
+    var sha = Sha256.init(.{});
+    sha.update(&l0);
+    sha.update(" ");
+    sha.update(&l1);
+    const expected = formatHash(sha.finalResult());
+    try std.testing.expectEqualStrings(&expected, combined);
+
+    try std.testing.expectError(error.EmptyDiffIds, chainId(arena, &.{}));
+    try std.testing.expectError(error.InvalidDigest, chainId(arena, &.{"not-a-digest"}));
+}

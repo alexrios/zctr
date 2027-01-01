@@ -98,6 +98,37 @@ bits. If `InvalidLayerCache` is reported, stop containers using the cache and
 remove the affected `layers/v1/<hex>` directory (or `layers/v1` entirely);
 the next run rebuilds it from cached blobs even with `--pull=never`.
 
+OCI Image Spec v1.1 behavior enforced during pull, load, push, inspect, GC and
+container start:
+
+- **Inline `Descriptor.data`:** embedded RFC 4648 base64 payloads on config,
+  manifest and layer descriptors are decoded, checked against exact `size` and
+  `digest` before use (rejecting malformed base64 or mismatches even when a
+  cached blob exists), and materialized into `blobs/sha256` when absent from
+  a layout or registry.
+- **Nested image indexes and unknown descriptor types:** multi-level
+  `application/vnd.oci.image.index.v1+json` (and Docker manifest list) indexes
+  are resolved recursively up to depth `4` across pull, layout load, inspect,
+  copy, catalog listing and `gc`. Unknown descriptor `mediaType` entries in
+  `index.json` or nested indexes are ignored without error (a single runnable
+  image/index alongside auxiliary descriptors loads without requiring a tag,
+  while two or more untagged platform-less runnable manifests still return
+  `TagRequired`).
+- **Non-distributable layers:** `application/vnd.oci.image.layer.nondistributable.v1.tar`,
+  `+gzip`, `+zstd` and `application/vnd.docker.image.rootfs.foreign.diff.tar.gzip`
+  layers are pulled and extracted normally, preserve their non-distributable
+  status during format conversion, and are skipped when uploading blobs to a
+  registry on `push`, `manifest push` and `copy`.
+- **OCI runtime conversion:** container `config.json` `annotations` are
+  populated from image config metadata (`org.opencontainers.image.os`,
+  `architecture`, `variant`, `os.version`, `os.features`, `author`, `created`,
+  `stopSignal` and `exposedPorts`), overridden in order by `Config.Labels` and
+  CLI `--label`. Manifest and index `annotations` are not copied into runtime
+  `config.json`, and `zctr inspect` `labels` keeps only `Config.Labels` and
+  CLI `--label`. Built-in default `PATH` is added only when `Config.Env` does
+  not define `PATH`, and automatic `/etc/group` `additionalGids` lookup is
+  skipped when `Config.User` specifies a numeric UID or an explicit group.
+
 Per-image and archive limits enforced during pull, build, load and import:
 
 - At most **128 layers** per image (`TooManyLayers`) and **4 MiB** per

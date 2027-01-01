@@ -45,7 +45,8 @@ glibc 2.36 and external crun 1.14.1, and no binary release was uploaded.
 `tests/buildah_parity.py`, `tests/skopeo_parity.py`, `tests/api.py`,
 `tests/buildkit.py`, `tests/compose_ergonomics.py`, `tests/host_gateway.py`,
 `tests/trust_ci.py`, `tests/privileged.py`, `tests/docker_compat.py`,
-`tests/caveats_proof.py`, and `tests/oci_distribution.py` (see
+`tests/caveats_proof.py`, `tests/oci_distribution.py`, and
+`tests/oci_image.py` (see
 [Release checklist](docs/release.md#build-and-test) for the canonical
 `zig build test` check count, plus live-only `tests/dind.py`, `tests/kind.py`,
 and separate OCI runtime conformance runner `mise run test-oci`).

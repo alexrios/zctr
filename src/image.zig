@@ -14,10 +14,14 @@ pub const arch = switch (@import("builtin").cpu.arch) {
     else => @compileError("unsupported image architecture"),
 };
 
+pub const max_index_depth: u8 = 4;
+
 pub const Platform = struct {
     os: Bytes = "linux",
     architecture: Bytes = arch,
     variant: ?Bytes = null,
+    @"os.version": ?Bytes = null,
+    @"os.features": ?[]const Bytes = null,
 
     pub fn parse(raw: Bytes) !Platform {
         var it = std.mem.splitScalar(u8, raw, '/');
@@ -51,26 +55,59 @@ pub const Descriptor = struct {
     mediaType: Bytes,
     digest: Bytes,
     size: usize,
+    urls: ?[]const Bytes = null,
     platform: ?Platform = null,
     artifactType: ?Bytes = null,
     annotations: ?std.json.Value = null,
+    data: ?Bytes = null,
+
+    pub fn isNonDistributable(self: Descriptor) bool {
+        const mime = self.mediaType;
+        return eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar") or
+            eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip") or
+            eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd") or
+            eq(mime, "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip");
+    }
 
     pub fn compression(self: Descriptor) !enum { gzip, none, zstd } {
         const mime = self.mediaType;
         if (eq(mime, "application/vnd.oci.image.layer.v1.tar+gzip") or
-            eq(mime, "application/vnd.docker.image.rootfs.diff.tar.gzip")) return .gzip;
-        if (eq(mime, "application/vnd.oci.image.layer.v1.tar+zstd")) return .zstd;
+            eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip") or
+            eq(mime, "application/vnd.docker.image.rootfs.diff.tar.gzip") or
+            eq(mime, "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip")) return .gzip;
+        if (eq(mime, "application/vnd.oci.image.layer.v1.tar+zstd") or
+            eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd")) return .zstd;
         if (eq(mime, "application/vnd.oci.image.layer.v1.tar") or
+            eq(mime, "application/vnd.oci.image.layer.nondistributable.v1.tar") or
             eq(mime, "application/vnd.docker.image.rootfs.diff.tar")) return .none;
         return error.UnsupportedLayerType;
     }
 
     pub fn layerMime(self: Descriptor, schema: Schema) !Bytes {
+        if (self.isNonDistributable()) {
+            return switch (try self.compression()) {
+                .none => "application/vnd.oci.image.layer.nondistributable.v1.tar",
+                .gzip => if (schema == .oci) "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip" else "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+                .zstd => if (schema == .oci) "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd" else error.DockerZstdLayerUnsupported,
+            };
+        }
         return switch (try self.compression()) {
             .none => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar" else "application/vnd.docker.image.rootfs.diff.tar",
             .gzip => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar+gzip" else "application/vnd.docker.image.rootfs.diff.tar.gzip",
             .zstd => if (schema == .oci) "application/vnd.oci.image.layer.v1.tar+zstd" else error.DockerZstdLayerUnsupported,
         };
+    }
+
+    pub fn decodeInlineData(self: Descriptor, arena: std.mem.Allocator, limit: usize) !?Bytes {
+        const raw_b64 = self.data orelse return null;
+        if (self.size > limit) return error.ContentTooLarge;
+        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(raw_b64) catch return error.InvalidInlineData;
+        if (decoded_len != self.size) return error.SizeMismatch;
+        const out = try arena.alloc(u8, decoded_len);
+        std.base64.standard.Decoder.decode(out, raw_b64) catch return error.InvalidInlineData;
+        const content = Content{ .digest = Content.hash(out), .size = out.len };
+        try content.check(self.digest, self.size);
+        return out;
     }
 };
 
@@ -137,10 +174,13 @@ pub const History = struct {
 
 pub const Config = struct {
     created: ?Bytes = null,
+    author: ?Bytes = null,
     history: ?[]const History = null,
     os: Bytes,
     architecture: Bytes,
     variant: ?Bytes = null,
+    @"os.version": ?Bytes = null,
+    @"os.features": ?[]const Bytes = null,
     config: ?Defaults = null,
     rootfs: struct { type: Bytes, diff_ids: []const Bytes },
 };
@@ -363,11 +403,12 @@ pub const Store = struct {
         if (pinned and !eq(ref.selector, top_digest)) return error.DigestMismatch;
         const doc = try self.document(top.data);
         try verifyMediaType(top.content_type, doc.mediaType);
+        try self.save(try self.blobPath(top_digest), top.data);
+        const selected_sub: ?Bytes = if (doc.manifests) |entries|
+            (try self.resolveIndexManifest(entries, self.target orelse .{}, 0)).digest
+        else
+            null;
         if (need_sig) {
-            const selected_sub: ?Bytes = if (doc.manifests) |entries|
-                (try Document.select(entries, self.target orelse .{})).digest
-            else
-                null;
             try trust.verifyPolicy(
                 self.init,
                 self.policy_path,
@@ -379,7 +420,6 @@ pub const Store = struct {
                 &.{},
             );
         }
-        try self.save(try self.blobPath(top_digest), top.data);
         return top_digest;
     }
 
@@ -558,20 +598,41 @@ pub const Store = struct {
         }, &.{});
     }
 
+    pub fn resolveIndexManifest(self: *Store, entries: []const Descriptor, target: Platform, depth: u8) anyerror!Descriptor {
+        if (depth >= max_index_depth) return error.TooManyIndexLevels;
+        for (entries) |entry| {
+            const platform = entry.platform orelse continue;
+            if (platform.matches(target) and Document.validManifest(entry.mediaType)) return entry;
+        }
+        for (entries) |entry| {
+            if (!Document.validIndex(entry.mediaType)) continue;
+            if (entry.platform) |p| if (!p.matches(target)) continue;
+            const sub_bytes = try self.metadataDescriptor(.manifests, entry);
+            const sub_doc = try self.document(sub_bytes);
+            if (sub_doc.manifests) |sub_entries| {
+                return self.resolveIndexManifest(sub_entries, target, depth + 1) catch |err| switch (err) {
+                    error.NoMatchingPlatform => continue,
+                    else => return err,
+                };
+            }
+        }
+        return error.NoMatchingPlatform;
+    }
+
     /// Reads the selected manifest and config for startup and collection.
     pub fn inspect(self: *Store, digest: Bytes) !Image {
         const top = try self.metadata(.manifests, digest, null);
         var doc = try self.document(top);
         var manifest_digest = digest;
         if (doc.manifests) |entries| {
-            const selected = try Document.select(entries, self.target orelse .{});
+            const selected = try self.resolveIndexManifest(entries, self.target orelse .{}, 0);
             manifest_digest = selected.digest;
-            doc = try self.document(try self.metadata(.manifests, selected.digest, selected.size));
+            doc = try self.document(try self.metadataDescriptor(.manifests, selected));
         }
         const desc = doc.config orelse return error.MissingConfig;
         if (!eq(desc.mediaType, "application/vnd.oci.image.config.v1+json") and
             !eq(desc.mediaType, "application/vnd.docker.container.image.v1+json")) return error.UnsupportedConfig;
-        const bytes = try self.metadata(.blobs, desc.digest, desc.size);
+        const bytes = try self.metadataDescriptor(.blobs, desc);
         const cfg = try std.json.parseFromSliceLeaky(Config, self.arena, bytes, .{ .ignore_unknown_fields = true });
         const platform = Platform{ .os = cfg.os, .architecture = cfg.architecture, .variant = cfg.variant };
         if (!eq(platform.os, "linux") or (self.target != null and !platform.matches(self.target.?))) return error.NoMatchingPlatform;
@@ -621,6 +682,23 @@ pub const Store = struct {
         defer tmp.deinit(self.io);
         try tmp.file.writeStreamingAll(self.io, bytes);
         try tmp.replace(self.io);
+    }
+
+    pub fn metadataDescriptor(self: *Store, kind: registry.Client.Kind, desc: Descriptor) !Bytes {
+        if (try desc.decodeInlineData(self.arena, max_json)) |inline_bytes| {
+            const path = try self.blobPath(desc.digest);
+            const cached = self.dir.readFileAlloc(self.io, path, self.arena, .limited(max_json + 1)) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            const valid = if (cached) |data| blk: {
+                const content = Content{ .digest = Content.hash(data), .size = data.len };
+                break :blk if (content.check(desc.digest, desc.size)) |_| true else |_| false;
+            } else false;
+            if (!valid) try self.save(path, inline_bytes);
+            return inline_bytes;
+        }
+        return self.metadata(kind, desc.digest, desc.size);
     }
 
     pub fn metadata(self: *Store, kind: registry.Client.Kind, digest: Bytes, size: ?usize) !Bytes {
@@ -729,6 +807,23 @@ pub const Store = struct {
 
     pub fn ensureLayer(self: *Store, layer: Descriptor) !void {
         const path = try self.blobPath(layer.digest);
+        if (try layer.decodeInlineData(self.arena, max_compressed)) |inline_bytes| {
+            const ok = self.cachedLayer(path, layer) catch |err| switch (err) {
+                error.DigestMismatch, error.SizeMismatch => false,
+                else => return err,
+            };
+            if (!ok) {
+                try self.save(path, inline_bytes);
+                const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
+                defer file.close(self.io);
+                const stamp = try Stamp.ofFile(self.io, file);
+                try self.writeStamp(layer.digest[7..], stamp);
+                if (self.verified) |verified| {
+                    try verified.put(self.arena, layer.digest, stamp);
+                }
+            }
+            return;
+        }
         if (try self.cachedLayer(path, layer)) return;
         if (self.policy == .never) return error.ImageNotCached;
         const part = try self.arena.print("{s}.part", .{path});
@@ -807,4 +902,62 @@ test "Stamp encode and decode round-trip and validation" {
     var bad_magic = encoded;
     bad_magic[0] ^= 1;
     try std.testing.expect(Store.Stamp.decode(&bad_magic) == null);
+}
+
+test "Descriptor supports non-distributable layers and preserves media type" {
+    const oci_tar = Descriptor{ .mediaType = "application/vnd.oci.image.layer.nondistributable.v1.tar", .digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000", .size = 0 };
+    const oci_gz = Descriptor{ .mediaType = "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip", .digest = oci_tar.digest, .size = 0 };
+    const oci_zstd = Descriptor{ .mediaType = "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd", .digest = oci_tar.digest, .size = 0 };
+    const docker_foreign = Descriptor{ .mediaType = "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip", .digest = oci_tar.digest, .size = 0 };
+    const normal_gz = Descriptor{ .mediaType = "application/vnd.oci.image.layer.v1.tar+gzip", .digest = oci_tar.digest, .size = 0 };
+
+    try std.testing.expect(oci_tar.isNonDistributable());
+    try std.testing.expect(oci_gz.isNonDistributable());
+    try std.testing.expect(oci_zstd.isNonDistributable());
+    try std.testing.expect(docker_foreign.isNonDistributable());
+    try std.testing.expect(!normal_gz.isNonDistributable());
+
+    try std.testing.expectEqual(.none, try oci_tar.compression());
+    try std.testing.expectEqual(.gzip, try oci_gz.compression());
+    try std.testing.expectEqual(.zstd, try oci_zstd.compression());
+    try std.testing.expectEqual(.gzip, try docker_foreign.compression());
+
+    try std.testing.expectEqualStrings("application/vnd.oci.image.layer.nondistributable.v1.tar", try oci_tar.layerMime(.oci));
+    try std.testing.expectEqualStrings("application/vnd.oci.image.layer.nondistributable.v1.tar+gzip", try oci_gz.layerMime(.oci));
+    try std.testing.expectEqualStrings("application/vnd.docker.image.rootfs.foreign.diff.tar.gzip", try oci_gz.layerMime(.docker));
+    try std.testing.expectEqualStrings("application/vnd.oci.image.layer.nondistributable.v1.tar+gzip", try docker_foreign.layerMime(.oci));
+    try std.testing.expectError(error.DockerZstdLayerUnsupported, oci_zstd.layerMime(.docker));
+}
+
+test "Descriptor decodeInlineData validates base64, size, and digest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const empty_json = "{}";
+    const empty_digest = Content.hash(empty_json);
+    const valid = Descriptor{
+        .mediaType = "application/vnd.oci.empty.v1+json",
+        .digest = &empty_digest,
+        .size = empty_json.len,
+        .data = "e30=",
+    };
+    const decoded = (try valid.decodeInlineData(arena, max_json)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("{}", decoded);
+
+    var bad_b64 = valid;
+    bad_b64.data = "!!!";
+    try std.testing.expectError(error.InvalidInlineData, bad_b64.decodeInlineData(arena, max_json));
+
+    var bad_size = valid;
+    bad_size.size = 3;
+    try std.testing.expectError(error.SizeMismatch, bad_size.decodeInlineData(arena, max_json));
+
+    var bad_digest = valid;
+    bad_digest.digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expectError(error.DigestMismatch, bad_digest.decodeInlineData(arena, max_json));
+
+    var no_data = valid;
+    no_data.data = null;
+    try std.testing.expect((try no_data.decodeInlineData(arena, max_json)) == null);
 }

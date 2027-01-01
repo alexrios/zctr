@@ -41,8 +41,8 @@ separate.
   unprivileged user namespaces,
   `/dev/net/tun` and a delegated cgroup v2 subtree (`cpu`, `cpuset`, `io`,
   `memory`, `pids`) on GitHub-hosted `ubuntu-24.04` (`x86_64`) and
-  `ubuntu-24.04-arm` (`aarch64`) runners to execute all `25` `zig build test`
-  build steps (`35` Zig unit tests, `test.sh`, and `23` Python suites = `59`
+  `ubuntu-24.04-arm` (`aarch64`) runners to execute all `26` `zig build test`
+  build steps (`38` Zig unit tests, `test.sh`, and `24` Python suites = `63`
   total checks; failing loudly if prerequisites are unavailable on hosted
   runners).
   Inspect skipped steps and record each host limitation.
@@ -50,9 +50,9 @@ separate.
   runs a smaller rootfs and OCI suite on Ubuntu 22.04 runners with working
   user namespaces, building a static `musl` binary on each runner.
 - [ ] Run `mise run test-runtime` for rootfs and imported image execution
-  without pasta. Run `mise run test` for the full offline suite (`25`
-  `zig build test` build steps: `35` Zig unit tests, `test.sh`, and `23` Python
-  suites = `59` total checks). See [ROADMAP.md](../ROADMAP.md) for per-suite
+  without pasta. Run `mise run test` for the full offline suite (`26`
+  `zig build test` build steps: `38` Zig unit tests, `test.sh`, and `24` Python
+  suites = `63` total checks). See [ROADMAP.md](../ROADMAP.md) for per-suite
   coverage including Buildah/Skopeo parity, Engine API, BuildKit, Compose,
   dual-stack IPv6, signing, `docker` shim, rootless `--privileged`, and Go
   templates. Run once in a normal session with `buildah` and `skopeo` (or
@@ -81,6 +81,11 @@ separate.
   of `zig build test`) and optionally pass `--distribution-spec DIR` to run
   the upstream `opencontainers/distribution-spec` v1.1 conformance suite
   against the built-in loopback reference registry.
+- [ ] Run `mise run test-image` (`tests/oci_image.py`, also part of
+  `zig build test`) and optionally pass `--image-spec DIR` (or set
+  `OCI_IMAGE_SPEC`) to validate emitted layouts, indexes, manifests, configs
+  and descriptors with the upstream `opencontainers/image-spec/schema`
+  validators.
 - [ ] Run `mise run test-oci` (`tests/oci_conformance.py`, separate from
   `zig build test`) with `opencontainers/runtime-tools` to exercise generated
   `config.json` profiles, `runtimetest`, and the internal `zctr __oci` test

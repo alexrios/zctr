@@ -131,20 +131,26 @@ fn inspect(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !ima
     return reader.inspect(digest);
 }
 
-fn indexSummary(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !struct { layers: usize, bytes: usize } {
-    _ = scratch.reset(.retain_capacity);
-    var reader = store.*;
-    reader.arena = scratch.allocator();
-    reader.target = null;
+const IndexSummary = struct { layers: usize, bytes: usize };
+
+fn indexSummaryAt(reader: *Store, digest: Bytes, depth: u8) anyerror!IndexSummary {
+    if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
     const doc = try reader.document(try reader.metadata(.manifests, digest, null));
     const entries = doc.manifests orelse return error.NoMatchingPlatform;
     var layers_count: usize = 0;
     var bytes_count: usize = 0;
     for (entries) |entry| {
+        if (!image.Document.validManifest(entry.mediaType) and !image.Document.validIndex(entry.mediaType)) continue;
         reader.dir.access(reader.io, try reader.blobPath(entry.digest), .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
+        if (image.Document.validIndex(entry.mediaType)) {
+            const sub = try indexSummaryAt(reader, entry.digest, depth + 1);
+            layers_count += sub.layers;
+            bytes_count += sub.bytes;
+            continue;
+        }
         const img = try reader.inspect(entry.digest);
         layers_count += img.layers.len;
         for (img.layers) |l| bytes_count += l.size;
@@ -152,11 +158,16 @@ fn indexSummary(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes)
     return .{ .layers = layers_count, .bytes = bytes_count };
 }
 
-fn retainGraph(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes, blobs: *std.BufSet, layers: *std.BufSet) !void {
+fn indexSummary(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes) !IndexSummary {
     _ = scratch.reset(.retain_capacity);
     var reader = store.*;
     reader.arena = scratch.allocator();
     reader.target = null;
+    return indexSummaryAt(&reader, digest, 0);
+}
+
+fn retainGraphAt(reader: *Store, digest: Bytes, blobs: *std.BufSet, layers: *std.BufSet, depth: u8) anyerror!void {
+    if (depth >= image.max_index_depth) return error.TooManyIndexLevels;
     const doc = try reader.document(try reader.metadata(.manifests, digest, null));
     try blobs.insert(digest[7..]);
     if (doc.manifests) |entries| {
@@ -166,7 +177,15 @@ fn retainGraph(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes, 
                 error.FileNotFound => continue,
                 else => return err,
             };
+            if (!image.Document.validManifest(entry.mediaType) and !image.Document.validIndex(entry.mediaType)) {
+                try blobs.insert(entry.digest[7..]);
+                continue;
+            }
             found_member = true;
+            if (image.Document.validIndex(entry.mediaType)) {
+                try retainGraphAt(reader, entry.digest, blobs, layers, depth + 1);
+                continue;
+            }
             const img = try reader.inspect(entry.digest);
             try blobs.insert(img.manifest_digest[7..]);
             try blobs.insert(img.config_digest[7..]);
@@ -187,6 +206,14 @@ fn retainGraph(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes, 
         try blobs.insert(desc.digest[7..]);
         try layers.insert(diff_id[7..]);
     }
+}
+
+fn retainGraph(store: *Store, scratch: *std.heap.ArenaAllocator, digest: Bytes, blobs: *std.BufSet, layers: *std.BufSet) !void {
+    _ = scratch.reset(.retain_capacity);
+    var reader = store.*;
+    reader.arena = scratch.allocator();
+    reader.target = null;
+    return retainGraphAt(&reader, digest, blobs, layers, 0);
 }
 
 const ImageRow = struct {

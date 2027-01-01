@@ -343,6 +343,7 @@ pub fn writeConsole(
         .root = .{ .path = path, .readonly = spec.rootfs != null or spec.read_only },
         .process = try process(arena, spec, user),
         .mounts = mounts.items,
+        .annotations = try buildAnnotations(arena, spec),
         .linux = .{
             .namespaces = ns.items,
             .cgroupsPath = cgroup,
@@ -358,6 +359,21 @@ pub fn writeConsole(
     const json_bytes = try std.json.Stringify.valueAlloc(arena, config, .{ .emit_null_optional_fields = false });
     if (json_bytes.len > 4 * 1024 * 1024) return error.MetadataTooLarge;
     try files.atomic(io, .cwd(), "config.json", json_bytes);
+}
+
+fn buildAnnotations(arena: mem.Allocator, spec: Options.Spec) !?std.json.Value {
+    const pairs = if (spec.annotations.len != 0) spec.annotations else spec.labels;
+    if (pairs.len == 0) return null;
+    var obj = std.json.ObjectMap.empty;
+    for (pairs) |raw| {
+        const pair = mem.cutScalar(u8, raw, '=');
+        const k = if (pair) |p| p[0] else raw;
+        const v = if (pair) |p| p[1] else "";
+        if (k.len == 0) continue;
+        try obj.put(arena, k, .{ .string = v });
+    }
+    if (obj.count() == 0) return null;
+    return .{ .object = obj };
 }
 
 const Caps = struct {

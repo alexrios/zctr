@@ -78,6 +78,7 @@ pub const Spec = struct {
     caps_add: []const Bytes = &.{},
     caps_drop: []const Bytes = &.{},
     labels: []const Bytes = &.{},
+    annotations: []const Bytes = &.{},
     shm_size: ?Bytes = null,
     extra_hosts: []const Bytes = &.{},
     build_mounts: []const @import("buildmounts.zig").Spec = &.{},
@@ -503,8 +504,49 @@ pub fn resolve(self: *Options, init: std.process.Init, defaults: image.Defaults)
     spec.stop_signal = self.stop_signal orelse if (stop.len != 0) try signal(stop) else 15;
     spec.health = try self.health.resolve(arena, defaults);
     try volumes.resolve(init, spec, defaults);
-    spec.env = try self.environment(init, defaults.Env orelse &.{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"});
+    spec.env = try self.environment(init, defaults.Env orelse &.{});
     spec.labels = try mergeLabels(arena, defaults.Labels, spec.labels);
+}
+
+pub fn resolveImageAnnotations(arena: std.mem.Allocator, img: ?image.Image, merged_labels: []const Bytes) ![]const Bytes {
+    var map = std.StringArrayHashMapUnmanaged(Bytes).empty;
+    if (img) |i| {
+        const cfg = i.config;
+        const defs = i.defaults;
+        if (cfg.os.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.os", cfg.os);
+        if (cfg.architecture.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.architecture", cfg.architecture);
+        if (cfg.variant) |v| if (v.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.variant", v);
+        if (cfg.@"os.version") |v| if (v.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.os.version", v);
+        if (cfg.@"os.features") |feats| if (feats.len != 0) {
+            try putAnnotation(arena, &map, "org.opencontainers.image.os.features", try std.mem.join(arena, ",", feats));
+        };
+        if (cfg.author) |v| if (v.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.author", v);
+        if (cfg.created) |v| if (v.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.created", v);
+        if (defs.StopSignal) |v| if (v.len != 0) try putAnnotation(arena, &map, "org.opencontainers.image.stopSignal", v);
+        if (defs.ExposedPorts) |ep| {
+            if (ep == .object and ep.object.count() > 0) {
+                try putAnnotation(arena, &map, "org.opencontainers.image.exposedPorts", try std.mem.join(arena, ",", ep.object.keys()));
+            }
+        }
+    }
+    for (merged_labels) |raw| {
+        const pair = std.mem.cutScalar(u8, raw, '=');
+        const k = if (pair) |p| p[0] else raw;
+        const v = if (pair) |p| p[1] else "";
+        try putAnnotation(arena, &map, k, v);
+    }
+    const out = try arena.alloc(Bytes, map.count());
+    for (map.keys(), map.values(), out) |k, v, *slot| {
+        slot.* = try arena.print("{s}={s}", .{ k, v });
+    }
+    return out;
+}
+
+fn putAnnotation(arena: std.mem.Allocator, map: *std.StringArrayHashMapUnmanaged(Bytes), k: Bytes, v: Bytes) !void {
+    if (k.len == 0 or k.len > 255 or v.len > 4096) return error.InvalidLabel;
+    if (std.mem.findAny(u8, k, "\x00\r\n=") != null or std.mem.findAny(u8, v, "\x00\r\n") != null) return error.InvalidLabel;
+    if (!map.contains(k) and map.count() >= 256) return error.TooManyLabels;
+    try map.put(arena, k, v);
 }
 
 pub fn mergeLabels(arena: std.mem.Allocator, base: ?std.json.Value, cli_labels: []const Bytes) ![]const Bytes {
@@ -540,6 +582,7 @@ pub fn environment(self: Options, init: std.process.Init, base_env: []const Byte
     const arena = init.arena.allocator();
     var env = std.StringArrayHashMapUnmanaged(Bytes).empty;
     for (base_env) |item| try setEnv(init, &env, item, false);
+    if (!env.contains("PATH")) try env.put(arena, "PATH", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     for (self.default_env) |item| try setEnv(init, &env, item, false);
     if (self.spec.tty and !env.contains("TERM")) try env.put(arena, "TERM", "TERM=xterm");
     for (self.env_files.items) |path| {
